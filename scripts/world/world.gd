@@ -40,9 +40,9 @@ var notice_until := 0
 ## How far away you can sculpt, in voxels.
 @export var reach := 300.0
 ## Player height in voxels (the camera is at the top).
-@export var player_height := 16.0
+@export var player_height := 40.0
 ## Player width: the radius of its capsule, in voxels.
-@export var player_radius := 4.0
+@export var player_radius := 5.0
 ## Voxels per second squared.
 @export var gravity := 120.0
 ## Upward speed a jump starts with, voxels per second.
@@ -297,7 +297,7 @@ var box_select_add := true  # Select box: dragged with the left button (adds) or
 const SETTINGS_PATH := "user://brush_settings.cfg"
 ## The player's size the speeds above are for: shift + wheel scales the
 ## player, and its width, speed, jump and step with it.
-const BASE_PLAYER_HEIGHT := 16.0
+const BASE_PLAYER_HEIGHT := 40.0
 ## How high a ledge the player steps up onto, at BASE_PLAYER_HEIGHT.
 const STEP_HEIGHT := 3.0
 ## Select fill reaches this many brush radii from where you click (at most
