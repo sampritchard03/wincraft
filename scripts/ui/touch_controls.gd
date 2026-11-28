@@ -1,5 +1,5 @@
 extends Control
-## Touch screen controls: a phone or tablet with no headset (world.gd makes
+## Touch screen controls: a phone or tablet (world.gd makes
 ## this when TouchControls.wanted(); try it on a computer with `-- --touch`,
 ## the mouse standing in for a finger). Drawn over the HUD, in its units
 ## (laid out for 720 high, scaled to the screen; see hud.gd).

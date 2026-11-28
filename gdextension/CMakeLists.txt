@@ -25,7 +25,7 @@ target_link_libraries(wincraft_native PRIVATE godot-cpp Threads::Threads)
 
 set(WINCRAFT_ARCH x86_64)
 if(ANDROID)
-    # Meta Quest (and other Android XR headsets): arm64. Built with the NDK's
+    # Android phones: arm64. Built with the NDK's
     # toolchain file and ANDROID_STL=c++_static (see build.sh), so the APK
     # needs no libc++_shared.so beside it.
     set(WINCRAFT_PLATFORM android)

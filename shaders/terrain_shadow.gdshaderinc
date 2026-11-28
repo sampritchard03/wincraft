@@ -18,18 +18,21 @@ uniform vec4 body_colors[MAX_BODY_SPHERES]; // rgb, w: block texture layer, or -
 uniform int body_sphere_count = 0;
 
 // Density grids (bodies with a DensityShape), marched like the terrain.
-// Each pose key of a grid is a run of body_atlas's 64x64 layers, one per z
-// from its first, its texels like the clipmap's (R density in 1/16 voxels +
-// 128, G B material).
+// body_atlas's layers are 128x128, each four 64x64 cells (2 x 2); each frame
+// of a grid's shape is a run of layers of one cell, one per z from its first,
+// its texels like the clipmap's (R density in 1/16 voxels + 128, G B
+// material). A frame's slot is cell * ATLAS_SLOT_STRIDE + its first layer.
 const int MAX_GRID_BODIES = 48; // SculptTerrain::MAX_GRID_BODIES
 const float GRID_SLOT = 64.0; // DensityShape::MAX_SIZE
+const float ATLAS_SIDE = 128.0; // SculptTerrain::ATLAS_SIDE
+const float ATLAS_SLOT_STRIDE = 2048.0; // SculptTerrain::ATLAS_SLOT_STRIDE
 uniform sampler2DArray body_atlas : filter_linear;
 // World point -> grid point (in voxels of the grid): dot(row, vec4(p, 1)).
 uniform vec4 grid_rows0[MAX_GRID_BODIES];
 uniform vec4 grid_rows1[MAX_GRID_BODIES];
 uniform vec4 grid_rows2[MAX_GRID_BODIES];
 uniform vec4 grid_size[MAX_GRID_BODIES]; // points a side, w: world size of a grid voxel
-uniform vec4 grid_pose[MAX_GRID_BODIES]; // first layer of each of up to 4 frames blended (the heaviest first)
+uniform vec4 grid_pose[MAX_GRID_BODIES]; // slot of each of up to 4 frames blended (the heaviest first)
 uniform vec4 grid_blend[MAX_GRID_BODIES]; // their weights (summing to 1; 0: unused)
 uniform float grid_highlight[MAX_GRID_BODIES]; // 1: a selected body (tinted like selected ground)
 uniform vec4 grid_bound[MAX_GRID_BODIES]; // bounding sphere: centre, radius
@@ -39,12 +42,21 @@ vec3 grid_point(int i, vec3 p) {
 	return vec3(dot(grid_rows0[i], p4), dot(grid_rows1[i], p4), dot(grid_rows2[i], p4));
 }
 
-// One key's density at grid point c (inside the grid), grid voxels.
-float grid_slot_density(vec3 c, float layer0, float z_last) {
+// A slot's cell corner (texels) and first layer.
+vec3 atlas_slot(float slot) {
+	float cell = floor(slot / ATLAS_SLOT_STRIDE);
+	float half_cell = floor(cell * 0.5);
+	return vec3(cell - half_cell * 2.0, half_cell, 0.0) * GRID_SLOT + vec3(0.0, 0.0, slot - cell * ATLAS_SLOT_STRIDE);
+}
+
+// One frame's density at grid point c (inside the grid), grid voxels.
+float grid_slot_density(vec3 c, float slot, float z_last) {
+	vec3 at = atlas_slot(slot);
 	float z0 = floor(c.z);
-	vec2 uv = (c.xy + 0.5) / GRID_SLOT;
-	float below = textureLod(body_atlas, vec3(uv, layer0 + z0), 0.0).r;
-	float above = textureLod(body_atlas, vec3(uv, layer0 + min(z0 + 1.0, z_last)), 0.0).r;
+	// (c is within the grid, so a sample never reaches the next cell.)
+	vec2 uv = (c.xy + at.xy + 0.5) / ATLAS_SIDE;
+	float below = textureLod(body_atlas, vec3(uv, at.z + z0), 0.0).r;
+	float above = textureLod(body_atlas, vec3(uv, at.z + min(z0 + 1.0, z_last)), 0.0).r;
 	return (mix(below, above, c.z - z0) * 255.0 - 128.0) / 16.0;
 }
 
@@ -92,14 +104,14 @@ vec4 grid_material(int i, vec3 q_point) {
 	vec3 b = floor(q);
 	vec3 f = q - b;
 	vec3 last = grid_size[i].xyz - 1.0;
-	float layer0 = grid_pose[i].x;
+	vec3 at = atlas_slot(grid_pose[i].x);
 	int kinds[8];
 	vec3 colors[8];
 	float votes[8];
 	for (int k = 0; k < 8; k++) {
 		vec3 o = vec3(float(k & 1), float((k >> 1) & 1), float((k >> 2) & 1));
 		vec3 c = min(b + o, last);
-		vec3 texel = texelFetch(body_atlas, ivec3(int(c.x), int(c.y), int(layer0 + c.z)), 0).rgb;
+		vec3 texel = texelFetch(body_atlas, ivec3(int(c.x + at.x), int(c.y + at.y), int(at.z + c.z)), 0).rgb;
 		vec3 tw = mix(1.0 - f, f, o);
 		float solid = texel.r * 255.0 > 128.5 ? 1.0 : 0.15;
 		int g = int(texel.g * 255.0 + 0.5);

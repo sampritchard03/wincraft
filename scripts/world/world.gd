@@ -70,11 +70,8 @@ var editor: ObjectEditor
 ## Multiplayer (network.gd): hosting or joining, from the command line.
 const Network := preload("res://scripts/world/network.gd")
 var network: Network
-## VR (vr.gd): a headset, if one is running (Meta Quest through OpenXR).
-const VR := preload("res://scripts/vr/vr.gd")
-var vr: VR
-## Touch screen controls (touch_controls.gd): a phone or tablet without a
-## headset (or --touch on the command line, to try them with the mouse).
+## Touch screen controls (touch_controls.gd): a phone or tablet (or --touch
+## on the command line, to try them with the mouse).
 const TouchControls := preload("res://scripts/ui/touch_controls.gd")
 var touch: TouchControls
 ## The HUD (hud.gd): the bar of tool / material / brush slots, the status
@@ -504,12 +501,7 @@ func _finish_ready(p_start: int) -> void:
 	get_viewport().size_changed.connect(_fit_screen)
 	_fit_screen()
 	_make_symmetry_visuals()
-	vr = VR.new()
-	vr.name = "VR"
-	vr.world = self
-	add_child(vr)
-	vr.start()
-	if not vr.active and TouchControls.wanted():
+	if TouchControls.wanted():
 		assume_captured = true  # no mouse to capture: the on-screen buttons sculpt
 		touch = TouchControls.new(self)
 		hud.add_child(touch)
@@ -668,7 +660,7 @@ func _fit_screen() -> void:
 	var sub := camera.get_viewport() as SubViewport
 	if _view_height == 0:
 		_view_height = sub.size.y
-	if window.y > 0.0 and (vr == null or not vr.active):
+	if window.y > 0.0:
 		var width := maxi(roundi(_view_height * window.x / window.y), 1)
 		if sub.size.x != width:
 			sub.size = Vector2i(width, _view_height)
@@ -679,7 +671,7 @@ func _fit_screen() -> void:
 	screen.scale = Vector2(fit, fit)
 	screen.position = (window - view * fit) * 0.5
 
-	hud.fit(vr.ui.hud_size() if vr != null and vr.active else window)
+	hud.fit(window)
 	if color_panel != null:
 		var area := hud.size  # (the HUD's own units: it's scaled to the window)
 		var need := color_panel.get_combined_minimum_size()
@@ -930,10 +922,10 @@ func _shift_held() -> bool:
 func _alt_held() -> bool:
 	return Input.is_key_pressed(KEY_ALT) or (touch != null and touch.alt)
 
-## Whether opening a panel frees the mouse (not in a headset or on a touch
-## screen, where there's no captured mouse to free).
+## Whether opening a panel frees the mouse (not on a touch screen, where
+## there's no captured mouse to free).
 func _frees_mouse() -> bool:
-	return (vr == null or not vr.active) and touch == null
+	return touch == null
 
 ## The color picker (C, or the HUD's material slot): on or off, freeing
 ## the mouse for it on a screen.
@@ -1219,7 +1211,7 @@ func _basis_along(p_dir: Vector3) -> Basis:
 	return Basis(x, y, x.cross(y))
 
 ## The slowest time (ms) each part of _process took since the last
-## take_step_times() (vr.gd logs them on the headset).
+## take_step_times().
 var step_times := {}
 
 ## Prints, once a second, the slowest frame and what took the time in it
@@ -1293,9 +1285,6 @@ func _process(delta: float) -> void:
 	else:
 		_fly(delta)
 	var t := Time.get_ticks_usec()
-	if vr != null and vr.active:
-		vr.follow(player.global_position)  # the headset decides where the camera is
-	t = _time_step("vr", t)
 
 	_ease_brush(delta)
 	_sculpt(delta)
@@ -1398,8 +1387,6 @@ func _fly(delta: float) -> void:
 
 ## V: walking -> freecam -> orbit cam -> walking.
 func _cycle_move_mode() -> void:
-	if vr != null and vr.active:
-		return  # (the headset decides where the camera is)
 	hoisting = false
 	move_mode = ((move_mode + 1) % MOVE_MODE_NAMES.size()) as MoveMode
 	player.collide_with_bodies = move_mode == MoveMode.WALK
@@ -1421,7 +1408,7 @@ func _cycle_move_mode() -> void:
 ## Shift + RMB: takes hold of the ground under the crosshair (walking).
 ## False if there's none, so the click goes to the tool.
 func _begin_hoist() -> bool:
-	if move_mode != MoveMode.WALK or (vr != null and vr.active):
+	if move_mode != MoveMode.WALK:
 		return false
 	var hit = terrain.raycast(camera.global_position, -camera.global_basis.z, reach)
 	if hit == null:

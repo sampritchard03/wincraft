@@ -47,8 +47,7 @@ func open(p_current_tool: int) -> void:
 func move(p_relative: Vector2) -> void:
 	set_pointer(pointer + p_relative)
 
-## Where the pointer is, from the middle (full-size pixels; a headset's
-## hand or thumbstick sets it directly, vr_ui.gd).
+## Where the pointer is, from the middle (full-size pixels).
 func set_pointer(p_pointer: Vector2) -> void:
 	pointer = p_pointer
 	if pointer.length() > POINTER_REACH:

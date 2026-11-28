@@ -160,11 +160,24 @@ int DensityBody3D::nearest_frame() const {
 	return get_blend().frames[0];
 }
 
+uint64_t DensityBody3D::blend_tick = 1;
+
 const DensityShape::Blend &DensityBody3D::get_blend() const {
 	if (shape.is_null() || shape->get_key_count() == 0) {
 		shown = DensityShape::Blend();
+		shown_tick = 0;
 		return shown;
 	}
+	if (shown_tick == blend_tick && shown_shape == shape.ptr() && shown_version == shape->get_version()) {
+		return shown;
+	}
+	const DensityShape::Blend &b = work_out_blend();
+	shown_tick = blend_tick;
+	shown_version = shape->get_version();
+	return b;
+}
+
+const DensityShape::Blend &DensityBody3D::work_out_blend() const {
 	DensityShape::Blend want;
 	shape->pose_blend(pose, key_weights, want);
 	// Frames not worked out yet are worked out in the background; meanwhile
@@ -212,7 +225,21 @@ const DensityShape::Blend &DensityBody3D::get_blend() const {
 		}
 		shown = ready;
 	} else {
-		shown = want; // nothing to show yet: worked out now, when drawn
+		// Nothing of this look is worked out (a new key weight mix, or a body
+		// just made): the pose without key weights, if that's there (asked
+		// for, else), rather than working one out now on the main thread (a
+		// big creature's frame takes tens of milliseconds). Only when there's
+		// nothing at all yet is it worked out now, when drawn.
+		DensityShape::Blend plain;
+		shape->pose_blend(pose, PackedFloat32Array(), plain);
+		bool plain_there = true;
+		for (int i = 0; i < plain.count; i++) {
+			if (shape->frame_version(plain.frames[i]) < 0) {
+				shape->request_frame(plain.frames[i]);
+				plain_there = false;
+			}
+		}
+		shown = plain_there ? plain : want;
 	}
 	shown_shape = shape.ptr();
 	return shown;
@@ -576,6 +603,7 @@ void DensityBody3D::step_all(SculptTerrain *p_terrain, double p_delta, const Vec
 	if (bodies.empty() || p_delta <= 0.0) {
 		return;
 	}
+	next_blend_tick();
 	for (DensityBody3D *b : bodies) {
 		// A sleeper keeps the contacts it fell asleep with: it is still
 		// lying on that ground (scripts asking "am I on the ground?" see it).
@@ -853,6 +881,7 @@ Vector3 DensityBody3D::to_local(const Vector3 &p_point) const {
 
 void DensityBody3D::set_shape(const Ref<DensityShape> &p_shape) {
 	shape = p_shape;
+	shown_tick = 0;
 	own_shape = false; // shared until sculpted
 	inertia_dirty = true;
 	wake();
@@ -860,11 +889,13 @@ void DensityBody3D::set_shape(const Ref<DensityShape> &p_shape) {
 
 void DensityBody3D::set_pose(double p_value) {
 	pose = std::max(p_value, 0.0);
+	shown_tick = 0;
 	// A new nearest key's probes: the next step picks them up (shape_changed()).
 }
 
 void DensityBody3D::set_key_weights(const PackedFloat32Array &p_weights) {
 	key_weights = p_weights;
+	shown_tick = 0;
 }
 
 void DensityBody3D::set_key_weight(int p_key, double p_weight) {
@@ -876,6 +907,7 @@ void DensityBody3D::set_key_weight(int p_key, double p_weight) {
 		key_weights.resize(p_key + 1); // (new ones 0)
 	}
 	key_weights.set(p_key, (float)p_weight);
+	shown_tick = 0;
 }
 
 double DensityBody3D::get_key_weight(int p_key) const {

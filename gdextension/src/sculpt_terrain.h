@@ -320,12 +320,24 @@ public:
 	// The SculptTerrain in the tree (the last to enter), for bodies.
 	static SculptTerrain *get_singleton() { return singleton; }
 	static constexpr int MAX_BODY_SPHERES = 32; // terrain_shadow.gdshaderinc
-	// Bodies with a DensityShape: at most MAX_GRID_BODIES grids drawn, each
-	// pose key a run of layers (one per z) of a texture array GRID_SLOT
-	// square, GRID_SLOTS * GRID_SLOT deep.
+	// Bodies with a DensityShape: at most MAX_GRID_BODIES grids drawn. The
+	// atlas is a texture array of ATLAS_SIDE square layers, each four
+	// GRID_SLOT square cells (2 x 2); each frame of a shape (keys,
+	// in-betweens, key weight mixes) is a run of layers (one per z) of one
+	// cell. It grows (twice the layers) as it fills, up to MAX_ATLAS_LAYERS,
+	// so every pose frame of the shapes drawn stays on the GPU (a 64^3
+	// creature's 44 frames are 2816 cell layers).
+	// (Not a 3D texture: Godot updates one only whole. And one sampler, not
+	// several arrays: a sampler picked by branches hung an Intel HD 4400.
+	// A layer is uploaded whole, from atlas_mirror.)
 	static constexpr int MAX_GRID_BODIES = 48; // terrain_shadow.gdshaderinc
 	static constexpr int GRID_SLOT = DensityShape::MAX_SIZE;
-	static constexpr int GRID_SLOTS = 31; // (31 x 64 layers: under the 2048 a texture array may have)
+	static constexpr int ATLAS_SIDE = 2 * GRID_SLOT;
+	static constexpr int ATLAS_CELLS = 4;
+	static constexpr int MIN_ATLAS_LAYERS = 256; // 16 MB
+	static constexpr int MAX_ATLAS_LAYERS = 1024; // 64 MB
+	// A slot as the shader is sent it: cell * ATLAS_SLOT_STRIDE + first layer.
+	static constexpr int ATLAS_SLOT_STRIDE = 2048; // terrain_shadow.gdshaderinc
 
 	// Selection (selection.cpp): a set of points of the terrain, shown
 	// tinted. While anything is selected, brushes change only selected
@@ -511,28 +523,49 @@ private:
 	// Sends the drawn bodies nearest p_camera to `material`.
 	void bind_bodies(const Vector3 &p_camera);
 	Ref<Texture2DArray> body_atlas;
+	int atlas_layers = 0;
+	std::vector<uint8_t> atlas_mirror; // the atlas's texels (RGBA8, layer after layer)
+	// Makes the atlas (MIN_ATLAS_LAYERS), or twice as deep with what it
+	// holds (false: it's MAX_ATLAS_LAYERS already).
+	bool grow_atlas();
 	struct GridSlot {
 		uint64_t shape = 0; // its instance id
 		int key = -1; // frame
 		int64_t version = -1;
 		uint64_t uploaded_ms = 0; // when its look was last uploaded
 		uint64_t used = 0;
-		int base = 0, count = 0; // its layers
+		int cell = 0;
+		int base = 0, count = 0; // its layers (of that cell)
+		int slot() const { return cell * ATLAS_SLOT_STRIDE + base; }
 	};
+	// The first layer of a free run of p_layers in cell p_cell, or -1.
+	int free_run(int p_cell, int p_layers) const;
+	// A free run anywhere: its cell and first layer (false: none).
+	bool find_room(int p_layers, int &r_cell, int &r_base) const;
 	std::vector<GridSlot> grid_slots;
 	std::vector<uint8_t> slice_bytes; // (a frame's layers, filled at once)
 	uint64_t slot_clock = 0;
 	uint64_t frame_clock = 0; // slot_clock when this frame's binding began
-	// The first atlas layer holding p_body's p_shape's key p_key, uploading
-	// it if it isn't there or is out of date; -1 if there's no room (what
-	// this frame already uses stays), or (unless p_force) this frame has
-	// uploaded as much as it may (upload_budget).
-	int grid_slot(DensityBody3D *p_body, const Ref<DensityShape> &p_shape, int p_key, bool p_force = false);
+	// The atlas slot (GridSlot::slot()) holding p_shape's frame p_key,
+	// uploading it if it isn't there or is out of date; -1 if there's no room
+	// (what this frame already uses stays), or (unless p_force) this frame
+	// has uploaded as much as it may (upload_budget).
+	int grid_slot(const Ref<DensityShape> &p_shape, int p_key, bool p_force = false);
+	// With the upload budget left: the pose frames (keys and in-betweens) of
+	// the shapes drawn that aren't in the atlas yet, into free room only
+	// (nothing is dropped for them), worked out in the background first. So
+	// an animation finds its frames there rather than waiting for uploads.
+	void prefetch_frames(const std::vector<Ref<DensityShape>> &p_shapes);
+	// Shapes (instance id) whose pose frames were all in the atlas, and the
+	// shape version then (forgotten when anything is dropped for room).
+	std::unordered_map<uint64_t, int64_t> prefetched;
 	// Atlas layers a frame may still upload: animated creatures' new frames
 	// beyond it wait a frame or two (each shows the frames it has), so many
 	// at once don't stall the frame.
 	int upload_budget = 0;
-	static constexpr int UPLOAD_LAYERS = 2 * DensityShape::MAX_SIZE;
+	// (Layers of a cell; each uploads its whole atlas layer, four cells: one
+	// biggest frame, about 4 MB.)
+	static constexpr int UPLOAD_LAYERS = DensityShape::MAX_SIZE;
 	// The atlas slot of p_shape's frame p_key if it's there and up to date
 	// (marked used), else -1; uploads nothing.
 	int resident_slot(const Ref<DensityShape> &p_shape, int p_key);

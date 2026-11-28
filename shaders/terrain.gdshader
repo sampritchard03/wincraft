@@ -273,9 +273,7 @@ void vertex() {
 
 void fragment() {
 	vec3 rd = view_ray(SCREEN_UV, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX);
-	// In VR each eye's rays start at that eye (EYE_OFFSET, view space; zero
-	// without multiview), so the two views have the right parallax.
-	vec3 ro = CAMERA_POSITION_WORLD + mat3(INV_VIEW_MATRIX) * EYE_OFFSET;
+	vec3 ro = CAMERA_POSITION_WORLD;
 	vec3 sun = normalize(sun_direction);
 
 	// Projection [1][1] = 1 / tan(fov / 2): a pixel spans 2 / ([1][1] * height).

@@ -21,8 +21,6 @@ const ICON := 32.0  # icon size in the bar, before scaling
 const DESIGN_HEIGHT := 720.0
 
 var world: Node  # world.gd
-## In a headset (vr_ui.gd) the HUD is a panel on the wrist: no crosshair.
-var vr_mode := false
 
 ## The material slot was clicked (the color picker), and the help slot;
 ## on a touch screen, the tool slot (the wheel).
@@ -149,7 +147,7 @@ func toggle_help() -> void:
 
 func _process(_delta: float) -> void:
 	update_status()  # (the editor and the connection set it too)
-	crosshair.visible = not radial.visible and not vr_mode
+	crosshair.visible = not radial.visible
 
 
 # --- Building it ----------------------------------------------------------------------
@@ -231,8 +229,7 @@ func _make_bar() -> void:
 	_clickable("help", help_pressed)
 	_clickable("tool", tool_pressed)
 
-## A slot that does something when clicked (with the mouse free, or a
-## headset's laser).
+## A slot that does something when clicked (with the mouse free).
 func _clickable(p_name: String, p_signal: Signal) -> void:
 	var panel := slots[p_name].panel as PanelContainer
 	panel.mouse_filter = Control.MOUSE_FILTER_STOP

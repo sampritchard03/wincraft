@@ -198,7 +198,11 @@ public:
 	// How its shape looks now: the frames of its pose and key weights that
 	// are worked out (DensityShape::pose_blend(); the rest are worked out in
 	// the background, and until then it keeps the look it had).
+	// (Worked out once per physics step and per draw, not at every density
+	// sample: collision samples it hundreds of times a step.)
 	const DensityShape::Blend &get_blend() const;
+	// A new physics step or drawn frame: blends are worked out again.
+	static void next_blend_tick() { blend_tick++; }
 
 	// --- Used by SculptTerrain ---------------------------------------------
 	// Every body in the tree (any viewport).
@@ -257,6 +261,11 @@ protected:
 	int nearest_frame() const;
 	mutable DensityShape::Blend shown;
 	mutable const DensityShape *shown_shape = nullptr;
+	// get_blend()'s cache: of tick shown_tick (0: none), shape version shown_version.
+	static uint64_t blend_tick;
+	mutable uint64_t shown_tick = 0;
+	mutable int64_t shown_version = -1;
+	const DensityShape::Blend &work_out_blend() const;
 	bool stepped = false; // the step state below has been filled in
 	Vector3 com_local; // centre of mass in the node's space (unscaled)
 

@@ -2,7 +2,7 @@
 # Builds the native extension into gdextension/bin/.
 # Usage: ./build.sh [template_debug|template_release] [linux|windows|android]
 # Windows builds cross-compile with MinGW-w64 (sudo apt install mingw-w64).
-# Android (Meta Quest, arm64) builds with the NDK: set ANDROID_NDK_ROOT, or it
+# Android (arm64) builds with the NDK: set ANDROID_NDK_ROOT, or it
 # uses the newest under ~/Android/Sdk/ndk.
 set -e
 cd "$(dirname "$0")"

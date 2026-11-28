@@ -1,7 +1,7 @@
 extends Node
 ## Sun shadows from two shadow maps instead of a ray to the sun from every
 ## pixel of every frame (which was about a quarter of the frame on a laptop
-## GPU, and far more for a headset's two big views).
+## GPU).
 ##
 ## Each map is a square of the plane facing the sun, centred near the
 ## camera: terrain_sun_map.gdshader marches one ray per texel from above it

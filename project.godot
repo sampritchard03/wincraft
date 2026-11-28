@@ -76,12 +76,3 @@ rendering_device/driver.windows="d3d12"
 renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
 textures/vram_compression/import_etc2_astc=true
-
-[xr]
-
-openxr/foveation_level=3
-openxr/foveation_dynamic=true
-openxr/extensions/hand_tracking=true
-openxr/extensions/hand_interaction_profile=true
-shaders/enabled=true
-openxr/enabled.android=true

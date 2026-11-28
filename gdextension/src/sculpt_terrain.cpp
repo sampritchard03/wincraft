@@ -988,14 +988,74 @@ int SculptTerrain::resident_slot(const Ref<DensityShape> &p_shape, int p_key) {
 				return -1;
 			}
 			s.used = ++slot_clock;
-			return s.base;
+			return s.slot();
 		}
 	}
 	return -1;
 }
 
-int SculptTerrain::grid_slot(DensityBody3D *p_body, const Ref<DensityShape> &p_shape, int p_key, bool p_force) {
-	// Shared by every body drawing this shape in this frame (frogs share one).
+bool SculptTerrain::grow_atlas() {
+	const int layers = atlas_layers == 0 ? MIN_ATLAS_LAYERS : atlas_layers * 2;
+	if (layers > MAX_ATLAS_LAYERS) {
+		return false;
+	}
+	const size_t layer_bytes = (size_t)ATLAS_SIDE * ATLAS_SIDE * 4;
+	const size_t had = atlas_mirror.size();
+	atlas_mirror.resize(layer_bytes * layers);
+	for (size_t i = had; i < atlas_mirror.size(); i += 4) {
+		atlas_mirror[i] = (uint8_t)(128 - DENSITY_LIMIT); // air
+		atlas_mirror[i + 1] = (uint8_t)MAT_STONE;
+		atlas_mirror[i + 2] = 0;
+		atlas_mirror[i + 3] = 255;
+	}
+	TypedArray<Image> images;
+	images.resize(layers);
+	PackedByteArray bytes;
+	bytes.resize((int64_t)layer_bytes);
+	for (int z = 0; z < layers; z++) {
+		memcpy(bytes.ptrw(), atlas_mirror.data() + layer_bytes * z, layer_bytes);
+		images[z] = Image::create_from_data(ATLAS_SIDE, ATLAS_SIDE, false, Image::FORMAT_RGBA8, bytes);
+	}
+	body_atlas.instantiate();
+	body_atlas->create_from_images(images);
+	atlas_layers = layers;
+	material->set_shader_parameter("body_atlas", body_atlas);
+	return true;
+}
+
+int SculptTerrain::free_run(int p_cell, int p_layers) const {
+	// First fit among the cell's slots, in layer order.
+	std::vector<std::pair<int, int>> taken; // (base, count)
+	for (const GridSlot &s : grid_slots) {
+		if (s.cell == p_cell) {
+			taken.push_back({ s.base, s.count });
+		}
+	}
+	std::sort(taken.begin(), taken.end());
+	int at = 0;
+	for (const auto &t : taken) {
+		if (t.first - at >= p_layers) {
+			return at;
+		}
+		at = std::max(at, t.first + t.second);
+	}
+	return atlas_layers - at >= p_layers ? at : -1;
+}
+
+bool SculptTerrain::find_room(int p_layers, int &r_cell, int &r_base) const {
+	for (int c = 0; c < ATLAS_CELLS; c++) {
+		const int base = free_run(c, p_layers);
+		if (base >= 0) {
+			r_cell = c;
+			r_base = base;
+			return true;
+		}
+	}
+	return false;
+}
+
+int SculptTerrain::grid_slot(const Ref<DensityShape> &p_shape, int p_key, bool p_force) {
+	// Shared by every body drawing this shape (frogs share one).
 	const uint64_t id = p_shape->get_instance_id();
 	const int layers = std::clamp(p_shape->get_size().z, 1, GRID_SLOT);
 	int found = -1;
@@ -1024,24 +1084,15 @@ int SculptTerrain::grid_slot(DensityBody3D *p_body, const Ref<DensityShape> &p_s
 		return -1; // (next frame)
 	}
 	if (found < 0) {
-		// A run of free layers (first fit), making room by dropping what
-		// was used longest ago (not this frame).
-		const int total = GRID_SLOTS * GRID_SLOT;
-		int base = -1;
+		// A free run of layers in a cell, else in the atlas grown, else
+		// making room by dropping what was used longest ago (not this frame).
+		int cell = 0, base = 0;
 		while (true) {
-			std::sort(grid_slots.begin(), grid_slots.end(), [](const GridSlot &a, const GridSlot &b) { return a.base < b.base; });
-			int at = 0;
-			bool fits = false;
-			for (const GridSlot &s : grid_slots) {
-				if (s.base - at >= layers) {
-					fits = true; // the gap before this one
-					break;
-				}
-				at = std::max(at, s.base + s.count);
-			}
-			if (fits || total - at >= layers) {
-				base = at;
+			if (find_room(layers, cell, base)) {
 				break;
+			}
+			if (grow_atlas()) {
+				continue;
 			}
 			int oldest = -1;
 			for (int i = 0; i < (int)grid_slots.size(); i++) {
@@ -1053,8 +1104,10 @@ int SculptTerrain::grid_slot(DensityBody3D *p_body, const Ref<DensityShape> &p_s
 				return -1; // all in use this frame
 			}
 			grid_slots.erase(grid_slots.begin() + oldest);
+			prefetched.clear(); // (what was dropped may be wanted again)
 		}
 		GridSlot s;
+		s.cell = cell;
 		s.base = base;
 		s.count = layers;
 		s.key = p_key;
@@ -1064,22 +1117,27 @@ int SculptTerrain::grid_slot(DensityBody3D *p_body, const Ref<DensityShape> &p_s
 	}
 	GridSlot &s = grid_slots[found];
 	if (upload) {
-		const size_t layer_bytes = (size_t)GRID_SLOT * GRID_SLOT * 3;
-		slice_bytes.resize(layer_bytes * layers);
-		int64_t look_version;
-		{
-			look_version = p_shape->fill_slices(p_key, layers, slice_bytes.data());
-		}
+		const size_t cell_bytes = (size_t)GRID_SLOT * GRID_SLOT * 4; // RGBA8 (see fill_slices())
+		const size_t layer_bytes = (size_t)ATLAS_SIDE * ATLAS_SIDE * 4;
+		slice_bytes.resize(cell_bytes * layers);
+		const int64_t look_version = p_shape->fill_slices(p_key, layers, slice_bytes.data());
 		const auto upload_start = std::chrono::steady_clock::now();
+		// Into the mirror's cell, then each layer (all four cells) uploaded.
+		const int cell_x = (s.cell & 1) * GRID_SLOT, cell_y = (s.cell >> 1) * GRID_SLOT;
 		PackedByteArray bytes;
 		bytes.resize((int64_t)layer_bytes);
 		Ref<Image> image;
 		for (int z = 0; z < layers; z++) {
-			memcpy(bytes.ptrw(), slice_bytes.data() + layer_bytes * z, layer_bytes);
+			uint8_t *layer = atlas_mirror.data() + layer_bytes * (s.base + z);
+			const uint8_t *from = slice_bytes.data() + cell_bytes * z;
+			for (int y = 0; y < GRID_SLOT; y++) {
+				memcpy(layer + ((size_t)(cell_y + y) * ATLAS_SIDE + cell_x) * 4, from + (size_t)y * GRID_SLOT * 4, (size_t)GRID_SLOT * 4);
+			}
+			memcpy(bytes.ptrw(), layer, layer_bytes);
 			if (image.is_null()) {
-				image = Image::create_from_data(GRID_SLOT, GRID_SLOT, false, Image::FORMAT_RGB8, bytes);
+				image = Image::create_from_data(ATLAS_SIDE, ATLAS_SIDE, false, Image::FORMAT_RGBA8, bytes);
 			} else {
-				image->set_data(GRID_SLOT, GRID_SLOT, false, Image::FORMAT_RGB8, bytes);
+				image->set_data(ATLAS_SIDE, ATLAS_SIDE, false, Image::FORMAT_RGBA8, bytes);
 			}
 			body_atlas->update_layer(image, s.base + z);
 		}
@@ -1089,7 +1147,57 @@ int SculptTerrain::grid_slot(DensityBody3D *p_body, const Ref<DensityShape> &p_s
 		grid_frame_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - upload_start).count();
 	}
 	s.used = ++slot_clock;
-	return s.base;
+	return s.slot();
+}
+
+void SculptTerrain::prefetch_frames(const std::vector<Ref<DensityShape>> &p_shapes) {
+	for (const Ref<DensityShape> &shape : p_shapes) {
+		const uint64_t id = shape->get_instance_id();
+		auto done = prefetched.find(id);
+		if (done != prefetched.end() && done->second == shape->get_version()) {
+			continue;
+		}
+		const int layers = std::clamp(shape->get_size().z, 1, GRID_SLOT);
+		const int frames = shape->get_frame_count();
+		bool all = true;
+		for (int f = 0; f < frames; f++) {
+			bool there = false;
+			for (const GridSlot &s : grid_slots) {
+				if (s.shape == id && s.key == f && s.count == layers) {
+					there = true; // (if out of date, brought up to date when it's shown)
+					break;
+				}
+			}
+			if (there) {
+				continue;
+			}
+			all = false;
+			if (shape->frame_version(f) < 0) {
+				shape->request_frame(f); // (worked out in the background first)
+				continue;
+			}
+			if (upload_budget < layers) {
+				continue;
+			}
+			// Into free room only (the atlas grown if it can be).
+			int cell, base;
+			if (!find_room(layers, cell, base) && !(grow_atlas() && find_room(layers, cell, base))) {
+				return; // full: what's shown streams in as before
+			}
+			const uint64_t before = slot_clock;
+			grid_slot(shape, f, false);
+			// (Not "used this frame": a prefetched frame can be dropped for one
+			// that's shown, it isn't kept at its expense.)
+			for (GridSlot &s : grid_slots) {
+				if (s.shape == id && s.key == f) {
+					s.used = std::min(s.used, before);
+				}
+			}
+		}
+		if (all) {
+			prefetched[id] = shape->get_version();
+		}
+	}
 }
 
 void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
@@ -1103,6 +1211,7 @@ void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
 		DensityBody3D *body;
 	};
 	std::vector<Drawn> sphere_bodies, grid_bodies;
+	DensityBody3D::next_blend_tick(); // (frames the background has done since are shown)
 	for (DensityBody3D *b : DensityBody3D::all()) {
 		if (!b->is_inside_tree() || !b->is_drawn() || !b->is_visible_in_tree()) {
 			continue;
@@ -1140,25 +1249,11 @@ void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
 	material->set_shader_parameter("body_sphere_count", sphere_count);
 
 	// Grids: each pose frame in a slot of the atlas (uploaded when new or
-	// sculpted), the two frames around the body's pose blended by the shader.
+	// sculpted), the frames around the body's pose blended by the shader.
 	if (body_atlas.is_null()) {
-		TypedArray<Image> layers;
-		layers.resize(GRID_SLOTS * GRID_SLOT);
-		PackedByteArray air;
-		air.resize(GRID_SLOT * GRID_SLOT * 3);
-		for (int64_t i = 0; i < air.size(); i += 3) {
-			air.set(i, (uint8_t)(128 - DENSITY_LIMIT));
-			air.set(i + 1, (uint8_t)MAT_STONE);
-			air.set(i + 2, 0);
-		}
-		const Ref<Image> blank = Image::create_from_data(GRID_SLOT, GRID_SLOT, false, Image::FORMAT_RGB8, air);
-		for (int i = 0; i < GRID_SLOTS * GRID_SLOT; i++) {
-			layers[i] = blank;
-		}
-		body_atlas.instantiate();
-		body_atlas->create_from_images(layers);
 		grid_slots.clear();
-		material->set_shader_parameter("body_atlas", body_atlas);
+		prefetched.clear();
+		grow_atlas();
 	}
 	PackedVector4Array rows0, rows1, rows2, sizes, poses, blends, bounds;
 	for (PackedVector4Array *a : { &rows0, &rows1, &rows2, &sizes, &poses, &blends, &bounds }) {
@@ -1191,7 +1286,7 @@ void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
 		float total = 0.0f;
 		int keys[DensityShape::MAX_BLEND] = { -1, -1, -1, -1 };
 		for (int f = 0; f < blend.count; f++) {
-			const int slot = grid_slot(d.body, shape, blend.frames[f], false);
+			const int slot = grid_slot(shape, blend.frames[f], false);
 			if (slot < 0) {
 				if (f == 0) {
 					break;
@@ -1224,7 +1319,7 @@ void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
 				total = 1.0f;
 			}
 			if (placed == 0 && blend.count > 0) {
-				const int slot = grid_slot(d.body, shape, blend.frames[0], true);
+				const int slot = grid_slot(shape, blend.frames[0], true);
 				if (slot >= 0) {
 					slots[0] = (float)slot;
 					weights[0] = 1.0f;
@@ -1282,6 +1377,19 @@ void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
 	material->set_shader_parameter("grid_bound", bounds);
 	material->set_shader_parameter("grid_count", grid_count);
 	drawn_frames.swap(drawn_now);
+	// Then, with what upload budget is left, the rest of their pose frames
+	// (each shape once, the nearest bodies' first).
+	{
+		std::vector<Ref<DensityShape>> shapes;
+		std::unordered_set<uint64_t> seen;
+		for (const Drawn &d : grid_bodies) {
+			const Ref<DensityShape> shape = d.body->get_shape();
+			if (shape.is_valid() && shape->get_key_count() > 0 && seen.insert(shape->get_instance_id()).second) {
+				shapes.push_back(shape);
+			}
+		}
+		prefetch_frames(shapes);
+	}
 	grid_upload_ms = std::max(grid_upload_ms, grid_frame_ms);
 }
 

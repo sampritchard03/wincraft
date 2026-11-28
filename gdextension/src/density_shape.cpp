@@ -945,6 +945,7 @@ void DensityShape::update_layout() const {
 	frames.resize(total);
 	cancel_jobs(-1);
 	combos.clear();
+	index_combos();
 	next_combo = COMBO_BASE;
 }
 
@@ -980,12 +981,34 @@ bool DensityShape::pose_weights(double p_pose, const PackedFloat32Array &p_weigh
 	return any;
 }
 
+size_t DensityShape::StepsHash::operator()(const std::vector<int16_t> &p_steps) const {
+	uint64_t h = 1469598103934665603ull;
+	for (int16_t v : p_steps) {
+		h = (h ^ (uint16_t)v) * 1099511628211ull;
+	}
+	return (size_t)h;
+}
+
+void DensityShape::index_combos() const {
+	combo_by_id.clear();
+	combo_by_steps.clear();
+	for (size_t i = 0; i < combos.size(); i++) {
+		combo_by_id[combos[i].id] = i;
+		combo_by_steps[combos[i].steps] = i;
+	}
+}
+
+DensityShape::Combo *DensityShape::find_combo(int p_id) const {
+	auto it = combo_by_id.find(p_id);
+	return it == combo_by_id.end() ? nullptr : &combos[it->second];
+}
+
 int DensityShape::combo_frame(const std::vector<int16_t> &p_steps) const {
-	for (Combo &c : combos) {
-		if (c.steps == p_steps) {
-			c.used = ++combo_clock;
-			return c.id;
-		}
+	auto found = combo_by_steps.find(p_steps);
+	if (found != combo_by_steps.end()) {
+		Combo &c = combos[found->second];
+		c.used = ++combo_clock;
+		return c.id;
 	}
 	// Room: as many as about 256 MB holds, 32 to 1024 (several weights
 	// animated at once visit many mixes, over and over: a walk with a head
@@ -1003,6 +1026,7 @@ int DensityShape::combo_frame(const std::vector<int16_t> &p_steps) const {
 		}
 		cancel_jobs(combos[oldest].id);
 		combos.erase(combos.begin() + oldest);
+		index_combos();
 	}
 	Combo c;
 	c.steps = p_steps;
@@ -1013,6 +1037,8 @@ int DensityShape::combo_frame(const std::vector<int16_t> &p_steps) const {
 	c.id = next_combo++;
 	c.used = ++combo_clock;
 	combos.push_back(std::move(c));
+	combo_by_id[combos.back().id] = combos.size() - 1;
+	combo_by_steps[combos.back().steps] = combos.size() - 1;
 	return combos.back().id;
 }
 
@@ -1127,12 +1153,8 @@ void DensityShape::pose_blend(double p_pose, const PackedFloat32Array &p_weights
 
 DensityShape::Frame *DensityShape::frame_slot(int p_frame) const {
 	if (p_frame >= COMBO_BASE) {
-		for (Combo &c : combos) {
-			if (c.id == p_frame) {
-				return &c.frame;
-			}
-		}
-		return nullptr; // (dropped for room)
+		Combo *c = find_combo(p_frame);
+		return c != nullptr ? &c->frame : nullptr; // (null: dropped for room)
 	}
 	if (frames.empty()) {
 		return nullptr;
@@ -1142,12 +1164,8 @@ DensityShape::Frame *DensityShape::frame_slot(int p_frame) const {
 
 std::vector<float> DensityShape::frame_weights(int p_frame) const {
 	if (p_frame >= COMBO_BASE) {
-		for (const Combo &c : combos) {
-			if (c.id == p_frame) {
-				return c.weights;
-			}
-		}
-		return std::vector<float>(keys.size(), 0.0f);
+		const Combo *c = find_combo(p_frame);
+		return c != nullptr ? c->weights : std::vector<float>(keys.size(), 0.0f);
 	}
 	int a, b;
 	float t;
@@ -1205,11 +1223,7 @@ bool DensityShape::frame_ready(int p_frame) const {
 	collect_jobs();
 	const Frame *f = frame_slot(p_frame);
 	if (f != nullptr && p_frame >= COMBO_BASE) {
-		for (Combo &c : combos) {
-			if (c.id == p_frame) {
-				c.used = ++combo_clock; // (shown: kept)
-			}
-		}
+		find_combo(p_frame)->used = ++combo_clock; // (shown: kept)
 	}
 	return f != nullptr && f->version == version;
 }
@@ -1311,6 +1325,7 @@ void DensityShape::request_frame(int p_frame) const {
 		}
 		copy->materials = materials;
 		copy->origin = origin;
+		copy->voxel_size = voxel_size;
 		copy->version = version;
 		source = copy;
 	}
@@ -1325,6 +1340,12 @@ void DensityShape::request_frame(int p_frame) const {
 		}
 		const Source &src = *job->source;
 		resolve_source(src.size, src.rest, src.keys, src.materials, job->weights, true, job->result);
+		// (Its probes too: a scan of the whole grid, too slow for the main
+		// thread at every new key weight mix of a big creature.)
+		if (!job->cancelled.load(std::memory_order_acquire)) {
+			job->result.probes = thin_probes(skin_of(src.size, src.origin, src.voxel_size, job->result.density));
+			job->result.has_probes = true;
+		}
 		job->done.store(true, std::memory_order_release);
 	});
 }
@@ -1390,6 +1411,8 @@ void DensityShape::resolve_source(const Vector3i &p_size, const std::vector<floa
 	r_frame.density.assign(n, -C);
 	r_frame.materials.clear();
 	r_frame.to_rest.clear();
+	r_frame.probes.clear();
+	r_frame.has_probes = false;
 	if (p_keys.empty() || p_rest.size() != n) {
 		return;
 	}
@@ -1631,14 +1654,48 @@ float DensityShape::sample_pose(const Vector3 &p_grid, double p_pose, const Pack
 	return sample_blend(p_grid, blend);
 }
 
+int DensityShape::blend_grids(const Blend &p_blend, const std::vector<float> *r_grids[MAX_BLEND], float r_weights[MAX_BLEND]) const {
+	// (Each frame looked up once: recent_frame() locks, and finds a key weight
+	// mix's frame among hundreds. A frame dropped for room since the blend was
+	// made is left out, the others weighed up to make up for it.)
+	// First each as recent_frame() has it (which collects finished background
+	// work, replacing frames' grids), then the grids, collecting nothing.
+	for (int i = 0; i < p_blend.count; i++) {
+		recent_frame(p_blend.frames[i]);
+	}
+	int n = 0;
+	float total = 0.0f;
+	for (int i = 0; i < p_blend.count; i++) {
+		const Frame *f = frame_slot(p_blend.frames[i]);
+		if (f != nullptr && usable(*f) && !f->density.empty()) {
+			r_grids[n] = &f->density;
+			r_weights[n] = p_blend.weights[i];
+			total += p_blend.weights[i];
+			n++;
+		}
+	}
+	if (n > 0 && std::abs(total - 1.0f) > 1e-4f) {
+		for (int i = 0; i < n; i++) {
+			r_weights[i] = total > 1e-6f ? r_weights[i] / total : 1.0f / (float)n;
+		}
+	}
+	return n;
+}
+
 float DensityShape::sample_blend(const Vector3 &p_grid, const Blend &p_blend) const {
 	if (keys.empty()) {
 		return -DENSITY_CLAMP;
 	}
 	std::lock_guard<std::recursive_mutex> lock(frame_mutex);
+	const std::vector<float> *grids[MAX_BLEND];
+	float weights[MAX_BLEND];
+	const int n = blend_grids(p_blend, grids, weights);
+	if (n == 0) {
+		return -DENSITY_CLAMP;
+	}
 	float d = 0.0f;
-	for (int i = 0; i < p_blend.count; i++) {
-		d += sample_grid(recent_frame(p_blend.frames[i]).density, p_grid) * p_blend.weights[i];
+	for (int i = 0; i < n; i++) {
+		d += sample_grid(*grids[i], p_grid) * weights[i];
 	}
 	return d;
 }
@@ -1648,11 +1705,28 @@ double DensityShape::get_blend_density(const Vector3 &p_local, const Blend &p_bl
 }
 
 Vector3 DensityShape::get_blend_normal(const Vector3 &p_local, const Blend &p_blend) const {
+	if (keys.empty()) {
+		return Vector3(0, 1, 0);
+	}
+	std::lock_guard<std::recursive_mutex> lock(frame_mutex);
+	const std::vector<float> *grids[MAX_BLEND];
+	float weights[MAX_BLEND];
+	const int n = blend_grids(p_blend, grids, weights);
+	if (n == 0) {
+		return Vector3(0, 1, 0);
+	}
+	auto at = [&](const Vector3 &p_grid) {
+		float d = 0.0f;
+		for (int i = 0; i < n; i++) {
+			d += sample_grid(*grids[i], p_grid) * weights[i];
+		}
+		return d;
+	};
 	const Vector3 g = (p_local - origin) / (float)voxel_size;
 	const float h = 0.5f;
-	const Vector3 grad(sample_blend(g + Vector3(h, 0, 0), p_blend) - sample_blend(g - Vector3(h, 0, 0), p_blend),
-			sample_blend(g + Vector3(0, h, 0), p_blend) - sample_blend(g - Vector3(0, h, 0), p_blend),
-			sample_blend(g + Vector3(0, 0, h), p_blend) - sample_blend(g - Vector3(0, 0, h), p_blend));
+	const Vector3 grad(at(g + Vector3(h, 0, 0)) - at(g - Vector3(h, 0, 0)),
+			at(g + Vector3(0, h, 0)) - at(g - Vector3(0, h, 0)),
+			at(g + Vector3(0, 0, h)) - at(g - Vector3(0, 0, h)));
 	return grad.length_squared() > 1e-12f ? -grad.normalized() : Vector3(0, 1, 0);
 }
 
@@ -2539,7 +2613,10 @@ int DensityShape::paint_fill(const Vector3 &p_center, double p_threshold, int p_
 
 const std::vector<Vector4> &DensityShape::probes(int p_frame) const {
 	std::lock_guard<std::recursive_mutex> lock(frame_mutex);
-	if (probe_cache.size() > 256) {
+	// (Room for every frame and key weight mix a shape keeps: clearing it at
+	// 256 had a creature walking through hundreds of mixes find its skin
+	// again, a scan of the whole grid, at every new one.)
+	if (probe_cache.size() > 2048) {
 		probe_cache.clear();
 	}
 	static const std::vector<Vector4> none;
@@ -2547,35 +2624,49 @@ const std::vector<Vector4> &DensityShape::probes(int p_frame) const {
 		return none;
 	}
 	// (Of the frame as it last was: while brushing, one a little behind.)
-	const int64_t of = recent_frame(p_frame).version;
+	const Frame &f = recent_frame(p_frame);
+	const int64_t of = f.version;
 	auto &entry = probe_cache[p_frame];
 	std::vector<Vector4> &list = entry.second;
 	if (entry.first == of && !list.empty()) {
 		return list;
 	}
 	entry.first = of;
-	list.clear();
-	const std::vector<Vector4> skin = skin_points(p_frame);
+	list = f.has_probes && f.density.size() == count() ? f.probes : thin_probes(skin_points(p_frame));
+	return list;
+}
+
+std::vector<Vector4> DensityShape::thin_probes(const std::vector<Vector4> &p_skin) {
 	// At most ~256: every n-th (in grid order, which spreads them evenly enough).
-	const size_t step = std::max<size_t>(1, (skin.size() + 255) / 256);
-	for (size_t i = 0; i < skin.size(); i += step) {
-		list.push_back(skin[i]);
+	std::vector<Vector4> list;
+	const size_t step = std::max<size_t>(1, (p_skin.size() + 255) / 256);
+	for (size_t i = 0; i < p_skin.size(); i += step) {
+		list.push_back(p_skin[i]);
 	}
 	return list;
 }
 
 std::vector<Vector4> DensityShape::skin_points(int p_frame) const {
-	std::vector<Vector4> skin;
 	if (keys.empty()) {
-		return skin;
+		return std::vector<Vector4>();
 	}
-	// Solid points next to air (the skin), each a sphere as big as its
-	// distance to the surface, so together they stand in for the surface.
 	std::lock_guard<std::recursive_mutex> lock(frame_mutex);
 	const std::vector<float> &v = recent_frame(p_frame).density;
 	if (v.size() != count()) {
+		return std::vector<Vector4>();
+	}
+	return skin_of(size, origin, voxel_size, v);
+}
+
+std::vector<Vector4> DensityShape::skin_of(const Vector3i &p_size, const Vector3 &p_origin, double p_voxel_size, const std::vector<float> &v) {
+	// Solid points next to air (the skin), each a sphere as big as its
+	// distance to the surface, so together they stand in for the surface.
+	std::vector<Vector4> skin;
+	const Vector3i size = p_size;
+	if (v.size() != (size_t)size.x * size.y * size.z) {
 		return skin;
 	}
+	auto index = [&](int x, int y, int z) { return ((size_t)z * size.y + y) * size.x + x; };
 	auto solid = [&](int x, int y, int z) {
 		return x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z && v[index(x, y, z)] > 0.0f;
 	};
@@ -2589,8 +2680,8 @@ std::vector<Vector4> DensityShape::skin_points(int p_frame) const {
 				if (solid(x - 1, y, z) && solid(x + 1, y, z) && solid(x, y - 1, z) && solid(x, y + 1, z) && solid(x, y, z - 1) && solid(x, y, z + 1)) {
 					continue;
 				}
-				const Vector3 p = origin + Vector3((float)x, (float)y, (float)z) * (float)voxel_size;
-				skin.push_back(Vector4(p.x, p.y, p.z, std::max(d, 0.5f) * (float)voxel_size));
+				const Vector3 p = p_origin + Vector3((float)x, (float)y, (float)z) * (float)p_voxel_size;
+				skin.push_back(Vector4(p.x, p.y, p.z, std::max(d, 0.5f) * (float)p_voxel_size));
 			}
 		}
 	}
@@ -2671,23 +2762,25 @@ int64_t DensityShape::fill_slices(int p_frame, int p_layers, uint8_t *r_texels) 
 	}
 	const std::vector<MaterialId> &mats = f != nullptr && f->materials.size() == count() ? f->materials : materials;
 	const bool mats_ok = mats.size() == count();
-	const size_t layer_bytes = (size_t)MAX_SIZE * MAX_SIZE * 3;
+	const size_t layer_bytes = (size_t)MAX_SIZE * MAX_SIZE * 4;
 	for (int z = 0; z < p_layers; z++) {
 		uint8_t *layer = r_texels + layer_bytes * z;
 		for (int y = 0; y < MAX_SIZE; y++) {
-			uint8_t *t = layer + (size_t)y * MAX_SIZE * 3;
+			uint8_t *t = layer + (size_t)y * MAX_SIZE * 4;
 			int x = 0;
 			if (f != nullptr && y < size.y && z < size.z) {
 				const size_t row = index(0, y, z);
-				for (; x < size.x; x++, t += 3) {
+				for (; x < size.x; x++, t += 4) {
 					t[0] = (uint8_t)(quantize_density(f->density[row + x]) + 128);
 					render_bytes(mats_ok ? mats[row + x] : (MaterialId)MAT_STONE, t + 1);
+					t[3] = 255;
 				}
 			}
-			for (; x < MAX_SIZE; x++, t += 3) {
+			for (; x < MAX_SIZE; x++, t += 4) {
 				t[0] = (uint8_t)(128 - DENSITY_LIMIT);
 				t[1] = (uint8_t)MAT_STONE;
 				t[2] = 0;
+				t[3] = 255;
 			}
 		}
 	}

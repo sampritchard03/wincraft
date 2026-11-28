@@ -204,11 +204,13 @@ public:
 	// Solid points of the rest shape: their centroid, and the inertia tensor
 	// per unit mass about it (body space).
 	void mass_properties(Vector3 &r_centroid, Basis &r_inertia) const;
-	// One z slice of frame p_frame for the atlas: MAX_SIZE^2 RGB8 texels like
-	// the clipmap's (R density + 128, G B material, see render_bytes()).
+	// One z slice of frame p_frame: MAX_SIZE^2 RGB8 texels like the
+	// clipmap's (R density + 128, G B material, see render_bytes()).
 	void fill_slice(int p_frame, int p_z, uint8_t *r_texels) const;
-	// Layers [0, p_layers) at once (MAX_SIZE * MAX_SIZE * 3 bytes each), and the
-	// version of the shape the look is of.
+	// Layers [0, p_layers) at once for the atlas, as fill_slice() but RGBA8
+	// (A unused: MAX_SIZE * MAX_SIZE * 4 bytes each; RGB8 uploads are over
+	// twice as slow, drivers padding every texel), and the version of the
+	// shape the look is of.
 	int64_t fill_slices(int p_frame, int p_layers, uint8_t *r_texels) const;
 	// How the shape looks in a pose (and key weights): up to MAX_BLEND
 	// frames, their densities blended by weight (summing to 1), the heaviest
@@ -259,7 +261,14 @@ private:
 		std::vector<Vector3> to_rest; // the rest point (grid units) shown at each point; empty: the same point
 		Vector3i size; // the grid it's of (an edit since may have moved or resized it)
 		Vector3 origin;
+		// Its collision probes (see probes()), when worked out with it in the
+		// background (else probes() finds them on the main thread).
+		std::vector<Vector4> probes;
+		bool has_probes = false;
 	};
+	// A frame's skin (see skin_points()), and every n-th of it as probes.
+	static std::vector<Vector4> skin_of(const Vector3i &p_size, const Vector3 &p_origin, double p_voxel_size, const std::vector<float> &p_density);
+	static std::vector<Vector4> thin_probes(const std::vector<Vector4> &p_skin);
 
 	Vector3i size;
 	Vector3 origin;
@@ -303,6 +312,15 @@ private:
 		Frame frame;
 	};
 	mutable std::vector<Combo> combos;
+	// Where each is in `combos`, by id and by steps (index_combos() after
+	// removing any).
+	struct StepsHash {
+		size_t operator()(const std::vector<int16_t> &p_steps) const;
+	};
+	mutable std::unordered_map<int, size_t> combo_by_id;
+	mutable std::unordered_map<std::vector<int16_t>, size_t, StepsHash> combo_by_steps;
+	void index_combos() const;
+	Combo *find_combo(int p_id) const;
 	mutable int next_combo = COMBO_BASE;
 	mutable uint64_t combo_clock = 0;
 	mutable std::recursive_mutex frame_mutex;
@@ -315,6 +333,7 @@ private:
 		std::vector<Key> keys;
 		std::vector<MaterialId> materials;
 		Vector3 origin;
+		double voxel_size = 1.0;
 		int64_t version = -1;
 	};
 	struct Job {
@@ -337,6 +356,9 @@ private:
 	static void resolve_source(const Vector3i &p_size, const std::vector<float> &p_rest, const std::vector<Key> &p_keys,
 			const std::vector<MaterialId> &p_materials, const std::vector<float> &p_weights, bool p_residual, Frame &r_frame);
 	float sample_blend(const Vector3 &p_grid, const Blend &p_blend) const;
+	// A blend's frames' densities (those there: one dropped for room is left
+	// out) and weights summing to 1; returns how many. Under frame_mutex.
+	int blend_grids(const Blend &p_blend, const std::vector<float> *r_grids[MAX_BLEND], float r_weights[MAX_BLEND]) const;
 	// Each key's weight in a pose with key weights: r_weights (one per key).
 	// Returns whether any key weight is in use.
 	bool pose_weights(double p_pose, const PackedFloat32Array &p_weights, std::vector<float> &r_weights) const;

@@ -16,7 +16,7 @@ gdextension/build/
 *.old
 ~*
 
-# Exported Android packages (Meta Quest)
+# Exported Android packages
 /build/
 *.apk
 *.aab
