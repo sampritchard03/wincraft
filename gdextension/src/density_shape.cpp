@@ -2637,11 +2637,38 @@ const std::vector<Vector4> &DensityShape::probes(int p_frame) const {
 }
 
 std::vector<Vector4> DensityShape::thin_probes(const std::vector<Vector4> &p_skin) {
-	// At most ~256: every n-th (in grid order, which spreads them evenly enough).
+	// MAX_PROBES spread evenly over the skin (farthest point sampling: each
+	// next one the skin point farthest from those taken), from the lowest, so
+	// feet, tips and edges are among them. (Every n-th in grid order bunched
+	// them in stripes across z.)
 	std::vector<Vector4> list;
-	const size_t step = std::max<size_t>(1, (p_skin.size() + 255) / 256);
-	for (size_t i = 0; i < p_skin.size(); i += step) {
-		list.push_back(p_skin[i]);
+	if (p_skin.size() <= (size_t)MAX_PROBES) {
+		return p_skin;
+	}
+	size_t first = 0;
+	for (size_t i = 1; i < p_skin.size(); i++) {
+		if (p_skin[i].y < p_skin[first].y) {
+			first = i;
+		}
+	}
+	std::vector<float> nearest(p_skin.size(), INFINITY); // squared distance to the nearest taken
+	size_t next = first;
+	while ((int)list.size() < MAX_PROBES) {
+		const Vector4 &t = p_skin[next];
+		list.push_back(t);
+		float farthest = -1.0f;
+		for (size_t i = 0; i < p_skin.size(); i++) {
+			const Vector4 &q = p_skin[i];
+			const float d = (q.x - t.x) * (q.x - t.x) + (q.y - t.y) * (q.y - t.y) + (q.z - t.z) * (q.z - t.z);
+			nearest[i] = std::min(nearest[i], d);
+			if (nearest[i] > farthest) {
+				farthest = nearest[i];
+				next = i;
+			}
+		}
+		if (farthest <= 0.0f) {
+			break; // (all taken)
+		}
 	}
 	return list;
 }

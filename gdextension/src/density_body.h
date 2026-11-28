@@ -302,6 +302,13 @@ protected:
 	Transform3D written; // what the last step set, to spot teleports
 	bool has_written = false;
 	double still_time = 0.0;
+	// Bodies touching each other sleep together, as an island, once every
+	// one of them has been still for SLEEP_TIME; waking one wakes them all.
+	// A sleeping body's island (0: none, or awake).
+	uint64_t island = 0;
+	static uint64_t next_island;
+	// Puts the still islands of p_bodies to sleep (after a step).
+	static void sleep_islands(const std::vector<DensityBody3D *> &p_bodies);
 	// Within step_all(): this body moves every sub_stride substeps (0: not
 	// at all), and has been moved up to the end of substep sub_last - 1.
 	int sub_stride = 0, sub_last = 0;

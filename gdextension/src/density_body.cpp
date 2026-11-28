@@ -133,9 +133,23 @@ void DensityBody3D::set_angular_velocity(const Vector3 &p_value) {
 	wake();
 }
 
+uint64_t DensityBody3D::next_island = 1;
+
 void DensityBody3D::wake() {
 	sleeping = false;
 	still_time = 0.0;
+	if (island != 0) {
+		// The rest of its island too (what it lay on, what lay on it).
+		const uint64_t id = island;
+		island = 0;
+		for (DensityBody3D *b : all()) {
+			if (b->island == id) {
+				b->island = 0;
+				b->sleeping = false;
+				b->still_time = 0.0;
+			}
+		}
+	}
 }
 
 bool DensityBody3D::shape_changed() const {
@@ -583,13 +597,87 @@ void DensityBody3D::end_step(double p_delta) {
 	set_global_transform(t);
 	written = get_global_transform();
 	has_written = true;
+	// (Whether it sleeps is its island's: sleep_islands().)
 	if (can_sleep && !contacts.empty() && linear_velocity.length() < SLEEP_LINEAR && angular_velocity.length() < SLEEP_ANGULAR) {
 		still_time += p_delta;
-		if (still_time >= SLEEP_TIME) {
-			set_sleeping(true);
-		}
 	} else {
 		still_time = 0.0;
+	}
+}
+
+void DensityBody3D::sleep_islands(const std::vector<DensityBody3D *> &p_bodies) {
+	// Islands: bodies that may sleep, joined by their contacts with each other
+	// (awake or asleep). The player and frozen bodies don't join: standing on
+	// a pile doesn't keep it awake.
+	const int n = (int)p_bodies.size();
+	auto joins = [](const DensityBody3D *b) { return b->dynamic() && b->can_sleep; };
+	std::unordered_map<uint64_t, int> at;
+	for (int i = 0; i < n; i++) {
+		at[p_bodies[i]->get_instance_id()] = i;
+	}
+	std::vector<int> parent(n);
+	for (int i = 0; i < n; i++) {
+		parent[i] = i;
+	}
+	auto find = [&](int i) {
+		while (parent[i] != i) {
+			parent[i] = parent[parent[i]];
+			i = parent[i];
+		}
+		return i;
+	};
+	for (int i = 0; i < n; i++) {
+		if (!joins(p_bodies[i])) {
+			continue;
+		}
+		for (const Contact &c : p_bodies[i]->contacts) {
+			auto other = c.body != 0 ? at.find(c.body) : at.end();
+			if (other != at.end() && joins(p_bodies[other->second])) {
+				parent[find(i)] = find(other->second);
+			}
+		}
+	}
+	// One that sleeps when every awake one in it has been still long enough
+	// (and some are awake: else it's asleep already).
+	std::vector<char> still(n, 1), awake(n, 0);
+	for (int i = 0; i < n; i++) {
+		const DensityBody3D *b = p_bodies[i];
+		if (joins(b) && b->moving()) {
+			const int root = find(i);
+			awake[root] = 1;
+			if (b->still_time < SLEEP_TIME) {
+				still[root] = 0;
+			}
+		}
+	}
+	std::unordered_map<int, uint64_t> ids; // root -> its new island id
+	std::unordered_map<uint64_t, uint64_t> into; // an old island (sleepers it touched) -> the new one
+	for (int i = 0; i < n; i++) {
+		DensityBody3D *b = p_bodies[i];
+		const int root = find(i);
+		if (!joins(b) || !awake[root] || !still[root]) {
+			continue;
+		}
+		auto id = ids.find(root);
+		if (id == ids.end()) {
+			id = ids.emplace(root, next_island++).first;
+		}
+		if (b->island != 0) {
+			into.emplace(b->island, id->second);
+		}
+		b->island = id->second;
+		if (b->moving()) {
+			b->set_sleeping(true);
+		}
+	}
+	if (!into.empty()) {
+		// The rest of those old islands join too, so waking any of it wakes all.
+		for (DensityBody3D *b : all()) {
+			auto to = b->island != 0 ? into.find(b->island) : into.end();
+			if (to != into.end()) {
+				b->island = to->second;
+			}
+		}
 	}
 }
 
@@ -699,6 +787,16 @@ void DensityBody3D::step_all(SculptTerrain *p_terrain, double p_delta, const Vec
 			// ways round (a grid's probes are only its skin points).
 			auto probe = [&](DensityBody3D *p_from, DensityBody3D *p_into) {
 				const bool grid = p_from->shape.is_valid();
+				// p_into's grid box (its own space), grown by a voxel: beyond it
+				// there's only air, so a probe clear of it by more than its radius
+				// needs no density lookup.
+				const bool boxed = p_into->shape.is_valid() && p_into->shape->get_key_count() > 0;
+				Vector3 box_lo, box_hi;
+				if (boxed) {
+					const float vs = (float)p_into->shape->get_voxel_size();
+					box_lo = p_into->shape->get_origin() - Vector3(vs, vs, vs);
+					box_hi = p_into->shape->get_origin() + Vector3(p_into->shape->get_size() - Vector3i(1, 1, 1)) * vs + Vector3(vs, vs, vs);
+				}
 				double deepest = 0.0;
 				Vector3 deepest_normal;
 				for (const SphereGroup &g : p_from->groups) {
@@ -711,6 +809,12 @@ void DensityBody3D::step_all(SculptTerrain *p_terrain, double p_delta, const Vec
 						const double r = p_from->world_radii[i];
 						if (c.distance_squared_to(p_into->com) > (p_into->bound + r) * (p_into->bound + r)) {
 							continue;
+						}
+						if (boxed) {
+							const Vector3 local = p_into->to_local(c);
+							if (local.distance_to(local.clamp(box_lo, box_hi)) * p_into->scale > r) {
+								continue;
+							}
 						}
 						const double depth = r + p_into->density_at(c);
 						if (depth <= 0.0) {
@@ -761,6 +865,7 @@ void DensityBody3D::step_all(SculptTerrain *p_terrain, double p_delta, const Vec
 	for (DensityBody3D *b : bodies) {
 		b->end_step(p_delta);
 	}
+	sleep_islands(bodies);
 }
 
 void DensityBody3D::wake_near(const Vector3 &p_min, const Vector3 &p_max, int p_world_size) {

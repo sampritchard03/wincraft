@@ -266,7 +266,9 @@ private:
 		std::vector<Vector4> probes;
 		bool has_probes = false;
 	};
-	// A frame's skin (see skin_points()), and every n-th of it as probes.
+	// A frame's skin (see skin_points()), and MAX_PROBES of it spread evenly
+	// as probes (collision with the ground and other bodies).
+	static constexpr int MAX_PROBES = 64;
 	static std::vector<Vector4> skin_of(const Vector3i &p_size, const Vector3 &p_origin, double p_voxel_size, const std::vector<float> &p_density);
 	static std::vector<Vector4> thin_probes(const std::vector<Vector4> &p_skin);
 
