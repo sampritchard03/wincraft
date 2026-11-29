@@ -478,8 +478,9 @@ float smallest_scale(const Transform3D &p_transform) {
 
 } // namespace
 
-void SculptTerrain::stamp_shape(const Ref<DensityShape> &p_shape, const Transform3D &p_transform, int p_material, bool p_select, double p_pose) {
-	ERR_FAIL_COND(!opened || p_shape.is_null() || p_shape->get_key_count() == 0);
+void SculptTerrain::stamp_shape(const Ref<DensityShape> &p_model, const Transform3D &p_transform, int p_material, bool p_select) {
+	ERR_FAIL_COND(!opened || p_model.is_null());
+	const Ref<DensityShape> p_shape = p_model->merged(); // (a model's parts at rest, one grid)
 	const float C = DENSITY_CLAMP;
 	Vector3i lo, hi;
 	shape_box(p_shape, p_transform, 1.0f, lo, hi);
@@ -499,14 +500,14 @@ void SculptTerrain::stamp_shape(const Ref<DensityShape> &p_shape, const Transfor
 		for (int y = lo.y; y <= hi.y; y++) {
 			for (int x = lo.x; x <= hi.x; x++) {
 				const Vector3 local = inverse.xform(Vector3((float)x, (float)y, (float)z));
-				const float d = std::clamp((float)p_shape->get_density(local, p_pose) * scale, -C, C);
+				const float d = std::clamp((float)p_shape->get_density(local) * scale, -C, C);
 				const size_t i = index(x, y, z);
 				// The union: the more solid of the two, the shape's material
 				// where it's the surface.
 				if (d > before[i]) {
 					after[i] = d;
 					if (d > -2.0f) {
-						materials_after[i] = (MaterialId)(p_material >= 0 ? p_material : p_shape->get_material_at(local, p_pose));
+						materials_after[i] = (MaterialId)(p_material >= 0 ? p_material : p_shape->get_material_at(local));
 					}
 				}
 				if (d > -0.5f) {
@@ -528,8 +529,9 @@ void SculptTerrain::stamp_shape(const Ref<DensityShape> &p_shape, const Transfor
 	}
 }
 
-int SculptTerrain::select_inside_shape(const Ref<DensityShape> &p_shape, const Transform3D &p_transform, bool p_add) {
-	ERR_FAIL_COND_V(!opened || p_shape.is_null() || p_shape->get_key_count() == 0, 0);
+int SculptTerrain::select_inside_shape(const Ref<DensityShape> &p_model, const Transform3D &p_transform, bool p_add) {
+	ERR_FAIL_COND_V(!opened || p_model.is_null(), 0);
+	const Ref<DensityShape> p_shape = p_model->merged();
 	Vector3i lo, hi;
 	shape_box(p_shape, p_transform, 0.0f, lo, hi);
 	const Vector3i n = hi - lo + Vector3i(1, 1, 1);
@@ -542,7 +544,7 @@ int SculptTerrain::select_inside_shape(const Ref<DensityShape> &p_shape, const T
 		for (int y = lo.y; y <= hi.y; y++) {
 			for (int x = lo.x; x <= hi.x; x++, i++) {
 				// Ground (and its skin) inside the shape.
-				if (density[i] > -0.5f && p_shape->get_density(inverse.xform(Vector3((float)x, (float)y, (float)z)), 0.0) > 0.0) {
+				if (density[i] > -0.5f && p_shape->get_density(inverse.xform(Vector3((float)x, (float)y, (float)z))) > 0.0) {
 					set_selected(x, y, z, p_add);
 					count++;
 				}
@@ -630,7 +632,7 @@ void SculptTerrain::extrude(const Vector3 &p_direction, double p_distance, const
 					if (allowed < 0.0f || t > allowed + 1e-4f || (!out && allowed <= 0.0f)) {
 						continue;
 					}
-					const float d = (float)extrude_shape->get_density(q - extrude_center, 0.0);
+					const float d = (float)extrude_shape->get_density(q - extrude_center);
 					if (d > swept) {
 						swept = d;
 						from = q - extrude_center;
@@ -674,8 +676,9 @@ void SculptTerrain::extrude(const Vector3 &p_direction, double p_distance, const
 	}
 }
 
-void SculptTerrain::carve_shape(const Ref<DensityShape> &p_shape, const Transform3D &p_transform, double p_pose) {
-	ERR_FAIL_COND(!opened || p_shape.is_null() || p_shape->get_key_count() == 0);
+void SculptTerrain::carve_shape(const Ref<DensityShape> &p_model, const Transform3D &p_transform) {
+	ERR_FAIL_COND(!opened || p_model.is_null());
+	const Ref<DensityShape> p_shape = p_model->merged();
 	const float C = DENSITY_CLAMP;
 	Vector3i lo, hi;
 	shape_box(p_shape, p_transform, 1.0f, lo, hi);
@@ -692,7 +695,7 @@ void SculptTerrain::carve_shape(const Ref<DensityShape> &p_shape, const Transfor
 	for (int z = lo.z; z <= hi.z; z++) {
 		for (int y = lo.y; y <= hi.y; y++) {
 			for (int x = lo.x; x <= hi.x; x++) {
-				const float d = std::clamp((float)p_shape->get_density(inverse.xform(Vector3((float)x, (float)y, (float)z)), p_pose) * scale, -C, C);
+				const float d = std::clamp((float)p_shape->get_density(inverse.xform(Vector3((float)x, (float)y, (float)z))) * scale, -C, C);
 				const size_t i = index(x, y, z);
 				// The difference: solid only where the terrain is and the shape isn't.
 				after[i] = std::min(before[i], -d);

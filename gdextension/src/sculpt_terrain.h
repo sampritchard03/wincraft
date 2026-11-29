@@ -105,6 +105,10 @@ public:
 	// Gets the same clipmap parameters as `material` (terrain_prepass.gdshader).
 	void set_prepass_material(const Ref<ShaderMaterial> &p_material);
 	Ref<ShaderMaterial> get_prepass_material() const { return prepass_material; }
+	// The body pass (terrain_bodies.gdshader): gets the clipmap parameters and
+	// the drawn bodies (bind_bodies()) as `material` does.
+	void set_body_material(const Ref<ShaderMaterial> &p_material);
+	Ref<ShaderMaterial> get_body_material() const { return body_material; }
 	// More materials that read the clipmap (the sun shadow maps' passes): they
 	// get the same clipmap parameters as `material`.
 	void set_extra_materials(const Array &p_materials);
@@ -171,6 +175,12 @@ public:
 	// unloads far data and autosaves when due. Distant levels are generated in
 	// the background and appear a little later, unless p_wait.
 	void update_view(const Vector3 &p_camera_position, bool p_wait = false);
+	// Where update_view() last had the camera (false: not yet), for the
+	// bodies' simulation detail (DensityBody3D::step_all()).
+	bool get_view_point(Vector3 &r_point) const {
+		r_point = view_point;
+		return has_view_point;
+	}
 	// Edits the points within p_radius of p_center, with a smooth falloff to 0
 	// at the edge. For ADD / SUBTRACT p_strength is how far the surface moves
 	// at the centre, in voxels; for SMOOTH / FLATTEN it is the blend amount at
@@ -320,24 +330,28 @@ public:
 	// The SculptTerrain in the tree (the last to enter), for bodies.
 	static SculptTerrain *get_singleton() { return singleton; }
 	static constexpr int MAX_BODY_SPHERES = 32; // terrain_shadow.gdshaderinc
-	// Bodies with a DensityShape: at most MAX_GRID_BODIES grids drawn. The
-	// atlas is a texture array of ATLAS_SIDE square layers, each four
-	// GRID_SLOT square cells (2 x 2); each frame of a shape (keys,
-	// in-betweens, key weight mixes) is a run of layers (one per z) of one
-	// cell. It grows (twice the layers) as it fills, up to MAX_ATLAS_LAYERS,
-	// so every pose frame of the shapes drawn stays on the GPU (a 64^3
-	// creature's 44 frames are 2816 cell layers).
+	// Bodies with a DensityShape: at most MAX_GRID_BODIES drawn, of at most
+	// MAX_GRID_PARTS grids between them (a model's parts each a grid, posed
+	// by its joints: nothing about a grid changes as it moves). Beyond those
+	// (or farther than PART_DISTANCE), a body of several parts is drawn as
+	// its parts merged at rest, one grid (DensityShape::merged()). The atlas
+	// is a texture array of ATLAS_SIDE square layers, each four GRID_SLOT
+	// square cells (2 x 2); each grid is a run of layers (one per z slice of
+	// it, four to a layer: atlas_layers_for()), uploaded when it's new or
+	// sculpted and shared by every body drawing it. It grows (twice the
+	// layers) as it fills, up to MAX_ATLAS_LAYERS.
 	// (Not a 3D texture: Godot updates one only whole. And one sampler, not
-	// several arrays: a sampler picked by branches hung an Intel HD 4400.
-	// A layer is uploaded whole, from atlas_mirror.)
+	// several arrays: a sampler picked by branches hung an Intel HD 4400.)
 	static constexpr int MAX_GRID_BODIES = 48; // terrain_shadow.gdshaderinc
+	static constexpr int MAX_GRID_PARTS = 96; // terrain_shadow.gdshaderinc
+	static constexpr float PART_DISTANCE = 400.0f; // voxels, from a body's bounds to the camera
 	static constexpr int GRID_SLOT = DensityShape::MAX_SIZE;
 	static constexpr int ATLAS_SIDE = 2 * GRID_SLOT;
 	static constexpr int ATLAS_CELLS = 4;
 	static constexpr int MIN_ATLAS_LAYERS = 256; // 16 MB
-	static constexpr int MAX_ATLAS_LAYERS = 1024; // 64 MB
-	// A slot as the shader is sent it: cell * ATLAS_SLOT_STRIDE + first layer.
-	static constexpr int ATLAS_SLOT_STRIDE = 2048; // terrain_shadow.gdshaderinc
+	static constexpr int MAX_ATLAS_LAYERS = 2048; // 128 MB (the most a texture array may have)
+	// The layers a grid of p_slices z slices takes.
+	static int atlas_layers_for(int p_slices) { return (p_slices + ATLAS_CELLS - 1) / ATLAS_CELLS; }
 
 	// Selection (selection.cpp): a set of points of the terrain, shown
 	// tinted. While anything is selected, brushes change only selected
@@ -366,17 +380,17 @@ public:
 	Array get_selection_state() const;
 	void set_selection_state(const Array &p_state);
 	int64_t get_selection_serial() const { return selection_serial; }
-	// Adds a shape (its key at p_pose) to the terrain where p_transform puts
+	// Adds a shape (its parts at rest, merged) to the terrain where p_transform puts
 	// it (any rotation and scale), as solid unioned with what's there:
 	// pasting, placing a transformed selection, the geometry tool's solids.
 	// p_material >= 0 paints it all that material (else the shape's own).
 	// p_select: what it adds becomes selected.
-	void stamp_shape(const Ref<DensityShape> &p_shape, const Transform3D &p_transform, int p_material = -1, bool p_select = true, double p_pose = 0.0);
+	void stamp_shape(const Ref<DensityShape> &p_shape, const Transform3D &p_transform, int p_material = -1, bool p_select = true);
 	// World features (trees, mushrooms...): shapes the generator grows on
 	// the ground, part of the generated world like its noise (so saved only
 	// where their chunks are edited). Each a Dictionary:
-	//   shapes        Array of DensityShape (one picked per placement; its
-	//                 key 0, its local origin where it meets the ground)
+	//   shapes        Array of DensityShape (one picked per placement, its
+	//                 parts merged; its local origin where it meets the ground)
 	//   id            String: seeds where it goes
 	//   per_region    float: placements tried per 64 x 64 voxels of ground
 	//   grows_on      PackedInt32Array of materials (empty: any ground)
@@ -394,7 +408,7 @@ public:
 	int select_inside_shape(const Ref<DensityShape> &p_shape, const Transform3D &p_transform, bool p_add);
 	// The opposite of stamp_shape(): takes the shape's solid out of the
 	// terrain (a mould of it, a doorway, a tunnel).
-	void carve_shape(const Ref<DensityShape> &p_shape, const Transform3D &p_transform, double p_pose = 0.0);
+	void carve_shape(const Ref<DensityShape> &p_shape, const Transform3D &p_transform);
 	// Extrude: begin_extrude() takes the selection as it is; extrude() then
 	// sweeps it p_distance along p_direction (each call replaces the last,
 	// like a grab), and what it adds is selected; end_extrude() finishes.
@@ -420,10 +434,15 @@ private:
 	String save_path = "user://world";
 	double autosave_interval = 30.0;
 	Ref<ShaderMaterial> material;
+	Vector3 view_point; // see get_view_point()
+	bool has_view_point = false;
 	Ref<ShaderMaterial> prepass_material;
+	Ref<ShaderMaterial> body_material;
 	Array extra_materials;
+	// A drawn-bodies parameter, to `material` and `body_material`.
+	void set_body_parameter(const StringName &p_name, const Variant &p_value);
 	int64_t edit_serial = 0;
-	// material, prepass_material and extra_materials (the valid ones).
+	// material, prepass_material, body_material and extra_materials (the valid ones).
 	std::vector<Ref<ShaderMaterial>> clip_materials() const;
 	int clip_size = 256;
 	int clip_levels = 5;
@@ -524,60 +543,34 @@ private:
 	void bind_bodies(const Vector3 &p_camera);
 	Ref<Texture2DArray> body_atlas;
 	int atlas_layers = 0;
-	std::vector<uint8_t> atlas_mirror; // the atlas's texels (RGBA8, layer after layer)
-	// Makes the atlas (MIN_ATLAS_LAYERS), or twice as deep with what it
-	// holds (false: it's MAX_ATLAS_LAYERS already).
+	// Makes the atlas (MIN_ATLAS_LAYERS), or twice as deep (empty: what it
+	// held goes up again as it's shown; false: it's MAX_ATLAS_LAYERS already).
 	bool grow_atlas();
 	struct GridSlot {
 		uint64_t shape = 0; // its instance id
-		int key = -1; // frame
 		int64_t version = -1;
 		uint64_t uploaded_ms = 0; // when its look was last uploaded
 		uint64_t used = 0;
-		int cell = 0;
-		int base = 0, count = 0; // its layers (of that cell)
-		int slot() const { return cell * ATLAS_SLOT_STRIDE + base; }
+		int base = 0, count = 0; // its layers
+		int slot() const { return base; }
 	};
-	// The first layer of a free run of p_layers in cell p_cell, or -1.
-	int free_run(int p_cell, int p_layers) const;
-	// A free run anywhere: its cell and first layer (false: none).
-	bool find_room(int p_layers, int &r_cell, int &r_base) const;
+	// The first layer of a free run of p_layers layers, or -1.
+	int free_run(int p_layers) const;
 	std::vector<GridSlot> grid_slots;
-	std::vector<uint8_t> slice_bytes; // (a frame's layers, filled at once)
+	std::vector<uint8_t> slice_bytes; // (a grid's layers, filled at once)
 	uint64_t slot_clock = 0;
 	uint64_t frame_clock = 0; // slot_clock when this frame's binding began
-	// The atlas slot (GridSlot::slot()) holding p_shape's frame p_key,
-	// uploading it if it isn't there or is out of date; -1 if there's no room
-	// (what this frame already uses stays), or (unless p_force) this frame
-	// has uploaded as much as it may (upload_budget).
-	int grid_slot(const Ref<DensityShape> &p_shape, int p_key, bool p_force = false);
-	// With the upload budget left: the pose frames (keys and in-betweens) of
-	// the shapes drawn that aren't in the atlas yet, into free room only
-	// (nothing is dropped for them), worked out in the background first. So
-	// an animation finds its frames there rather than waiting for uploads.
-	void prefetch_frames(const std::vector<Ref<DensityShape>> &p_shapes);
-	// Shapes (instance id) whose pose frames were all in the atlas, and the
-	// shape version then (forgotten when anything is dropped for room).
-	std::unordered_map<uint64_t, int64_t> prefetched;
-	// Atlas layers a frame may still upload: animated creatures' new frames
-	// beyond it wait a frame or two (each shows the frames it has), so many
-	// at once don't stall the frame.
+	// The atlas slot (GridSlot::slot()) holding p_shape's grid, uploading it
+	// if it isn't there or is out of date; -1 if there's no room (what this
+	// frame already uses stays). A sculpted grid already there waits for its
+	// new look while this frame has uploaded as much as it may (upload_budget).
+	int grid_slot(const Ref<DensityShape> &p_shape);
+	// Atlas layers a frame may still upload (a grid being sculpted goes up
+	// at most this much a frame; a new one goes up whatever it costs).
 	int upload_budget = 0;
 	// (Layers of a cell; each uploads its whole atlas layer, four cells: one
-	// biggest frame, about 4 MB.)
+	// biggest grid, about 4 MB.)
 	static constexpr int UPLOAD_LAYERS = DensityShape::MAX_SIZE;
-	// The atlas slot of p_shape's frame p_key if it's there and up to date
-	// (marked used), else -1; uploads nothing.
-	int resident_slot(const Ref<DensityShape> &p_shape, int p_key);
-	// What each grid body was drawn with last frame (by instance id): its
-	// frames and weights, shown again while its new heaviest frame waits
-	// for upload budget.
-	struct DrawnFrames {
-		int keys[DensityShape::MAX_BLEND] = { -1, -1, -1, -1 };
-		float weights[DensityShape::MAX_BLEND] = { 0, 0, 0, 0 };
-		int count = 0;
-	};
-	std::unordered_map<uint64_t, DrawnFrames> drawn_frames;
 	double grid_upload_ms = 0.0; // the slowest frame's atlas uploads since take_view_times()
 	double grid_frame_ms = 0.0; // this frame's
 	// Milliseconds a frame may spend loading chunks around the camera.
@@ -586,17 +579,54 @@ private:
 	VoxelWorld world;
 	bool opened = false;
 	Clipmap clipmap;
-	// Every level's texels in one texture: layer l * clip_size + z holds slice z
-	// of level l. (One sampler, not one a level: a phone's GPU may have only 16
-	// texture units, and Godot binds its own textures to the top ones.)
-	Ref<Texture2DArray> clip_texture;
+	// The clipmap's pages on the GPU (see Clipmap): the pool, one texture
+	// array for every level, a page a layer: its PAGE z slices as tiles of
+	// (PAGE + 1)^2 texels (the extra row and column: the next page's first,
+	// for interpolation), PAGE_TILES across. Only pages with surface have a
+	// layer; the page table says, per level and page, which layer (stored + 2)
+	// or that it's all far air (0) or all far rock (1). One pool, not one a
+	// level: a phone's GPU may have only 16 texture units, and Godot binds
+	// its own textures to the top ones.
+	static constexpr int PAGE_TILES = 8;
+	static constexpr int POOL_WIDTH = PAGE_TILES * (Clipmap::PAGE + 1);
+	static constexpr int POOL_HEIGHT = Clipmap::PAGE / PAGE_TILES * (Clipmap::PAGE + 1);
+	// (A world's 5 levels kept ~950 pages, ~1,300 while they first load: a
+	// pool too small grows, every page going up again that frame.)
+	static constexpr int MIN_POOL_LAYERS = 1536; // ~210 MB
+	static constexpr int MAX_POOL_LAYERS = 2048; // the most a texture array may have
+	static constexpr int32_t PAGE_AIR = -1, PAGE_SOLID = -2; // page_layer's
+	Ref<Texture2DArray> clip_pool;
+	int pool_layers = 0;
+	std::vector<int> pool_free; // layers no page has
+	std::vector<std::vector<int32_t>> page_layer; // per level, per page (Clipmap::page_index()): its layer, or PAGE_AIR / PAGE_SOLID
+	Ref<Image> page_table_image;
+	Ref<ImageTexture> page_table;
+	bool page_table_dirty = false;
+	// A pool grown since its pages were uploaded (they're all blank): the
+	// next upload sends every one, whatever it takes.
+	bool pool_regrown = false;
+	// Makes the pool (MIN_POOL_LAYERS) or twice as deep, its pages to go up
+	// again; false if it's MAX_POOL_LAYERS already.
+	bool grow_pool();
+	// Level p_level's page p_page as it goes up (POOL_WIDTH x POOL_HEIGHT
+	// RGBA8 into r_out); returns 0, or PAGE_AIR / PAGE_SOLID if that's all
+	// it holds (it needs no layer).
+	int32_t pack_page(int p_level, int p_page, uint8_t *r_out) const;
+	// The same verdict without packing (reads only): 0 if it has surface.
+	int32_t page_kind(int p_level, int p_page) const;
+	// For tests: every page on the GPU that isn't waiting to go up, read back
+	// and compared with what it should hold. {"checked", "wrong_kind",
+	// "missing", "wrong_data", "first"}.
+	Dictionary verify_clip_pages();
+	// Page p_page of level p_level's entry in the table.
+	void set_page_entry(int p_level, int p_page, int32_t p_layer);
 	Ref<Texture2DArray> brick_texture; // all levels' brick distances (see Clipmap)
 	int64_t upload_bytes = 0;
-	// Time spent uploading texture layers (z slices) a frame, roughly: at
+	// Time spent uploading pages a frame, roughly: at
 	// least one batch goes up each frame, then more while under this.
 	static constexpr double UPLOAD_BUDGET_MS = 2.5;
-	// Layers packed side by side (on worker threads) before going up.
-	static constexpr int UPLOAD_BATCH = 8;
+	// Pages packed side by side (on worker threads) before going up.
+	static constexpr int UPLOAD_BATCH = 16;
 	std::chrono::steady_clock::time_point last_save = std::chrono::steady_clock::now();
 	uint32_t brush_strokes = 0; // varies the rounding dither between strokes
 

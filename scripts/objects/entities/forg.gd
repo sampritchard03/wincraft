@@ -5,12 +5,12 @@ extends "res://scripts/objects/entities/creature.gd"
 ## while, then rolls itself upright (creature.gd, as the chiggin does).
 ##
 ## Its animations (the AnimationPlayer's: edit them with the object editor,
-## M) move its pose:
-##   idle        sitting
+## M) move its parts' joints (body, head, legs):
+##   idle        sitting, breathing
 ##   jump_start  crouching for a jump (sped up for a little hop)
 ##   jump        in the air (and knocked over)
 ##   head_turn   (optional, made in the editor) played on top; without it,
-##               the turn_l / turn_r shape keys
+##               its head looks about by itself
 ##
 ## It faces along its +z.
 
@@ -58,7 +58,6 @@ func _model_forward() -> Vector3:
 
 func _ready() -> void:
 	super()
-	anim_blend[IDLE] = 1.0
 	leap_timer = randf_range(4.0, 15.0)
 
 

@@ -2,10 +2,10 @@ extends DensityBody3D
 ## A physics object: a loose DensityBody3D in the world (P on a selection,
 ## an imported shape, a piece cut off), kept by physics_objects.gd.
 ##
-## Plain physics objects are ground set loose: one shape (no shape keys) of
+## Plain physics objects are ground set loose: one shape (no parts) of
 ## terrain-sized voxels, so P puts one back into the terrain voxel for voxel.
 ## Entities (entity.gd: bouncy balls, frogs, chiggins) are the subcategory
-## that may have more: shape keys (and the animations that play them) and
+## that may have more: parts on joints (and the animations that move them) and
 ## finer voxels.
 ##
 ##   PhysicsObject (this)
@@ -21,7 +21,7 @@ const ShapeBuilder := preload("res://scripts/objects/shape_builder.gd")
 const VOXEL_SIZE := 1.0
 
 
-## Whether it may have shape keys and finer voxels (entity.gd says yes).
+## Whether it may have parts and finer voxels (entity.gd says yes).
 func is_entity() -> bool:
 	return false
 
@@ -37,18 +37,14 @@ static func body_is_entity(p_body: Object) -> bool:
 	return p_body is DensityBody3D and p_body.has_method("is_entity") and p_body.is_entity()
 
 
-## p_shape as a plain physics object may have it: key 0 alone (the rest
-## shape), at its own voxel size (finer than the terrain's is kept: the
-## object editor sets it; an export and import keeps it). p_shape itself if
-## it already is; otherwise a new shape.
+## p_shape as a plain physics object may have it: one grid (a model's parts
+## merged where they are at rest), at its own voxel size (finer than the
+## terrain's is kept: the object editor sets it; an export and import keeps
+## it). p_shape itself if it already is; otherwise a new shape.
 static func conform_shape(p_shape: DensityShape) -> DensityShape:
 	if p_shape == null:
 		return null
-	var shape := p_shape
-	if shape.get_key_count() > 1:
-		if shape == p_shape:
-			shape = shape.duplicate_shape()
-		while shape.get_key_count() > 1:
-			shape.remove_key(shape.get_key_count() - 1)
-	return shape
+	if p_shape.has_parts():
+		return p_shape.merged().duplicate_shape()
+	return p_shape
 

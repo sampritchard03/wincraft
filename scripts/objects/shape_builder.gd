@@ -44,7 +44,7 @@ func is_empty() -> bool:
 	return _solids.is_empty()
 
 
-## The shape: one key (no shape keys), at voxel_size or coarser (built
+## The shape: one grid (no parts), at voxel_size or coarser (built
 ## natively: DensityShape.make_solids()).
 func build() -> DensityShape:
 	if _solids.is_empty():
@@ -75,7 +75,7 @@ static func _make(p_size: Vector3i, p_origin: Vector3, p_voxel_size: float, p_de
 
 
 ## p_shape (its rest shape: key 0) sampled again at p_voxel_size: covering
-## the same space, one key.
+## the same space, one grid.
 static func resample(p_shape: DensityShape, p_voxel_size: float) -> DensityShape:
 	var old_size := p_shape.get_size()
 	var old_vs := p_shape.get_voxel_size()

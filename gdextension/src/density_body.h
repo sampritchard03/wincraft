@@ -19,9 +19,10 @@ class SculptTerrain;
 // A physics body that collides through the terrain's density field
 // (SculptTerrain.get_density()) rather than collision meshes: no Godot
 // physics at all. Its shape is either
-//   - `shape`, a small density grid of its own (DensityShape): drawn by the
-//     terrain's raymarcher, sculpted with the terrain's brushes
-//     (apply_brush()), posed by `pose` (its keys, like shape keys); or
+//   - `shape`, a small density grid of its own (DensityShape), or a model of
+//     several (its parts): drawn by the terrain's raymarcher, sculpted with
+//     the terrain's brushes (apply_brush()), its parts posed by their joints
+//     (below); or
 //   - without one, a cluster of spheres (`spheres`, each Vector4(x, y, z,
 //     radius) in the node's own space), e.g. the player's capsule.
 // Either way it collides through spheres, which is all a density field can
@@ -39,6 +40,14 @@ class SculptTerrain;
 //
 // A frozen body doesn't move by itself, but others bounce off it as if it
 // moved at its linear_velocity (DensityCharacter3D, the player, is one).
+//
+// Joints: a shape's parts (part 0 the root) each get a Node3D of their own,
+// "Parts/<part name>" (internal children: not saved with a scene). Its
+// transform is how far the part is turned (moved, scaled) from rest, about
+// its pivot, in its own space: identity at rest. Animate them like any
+// Node3D (AnimationPlayer / AnimationTree position, rotation and scale
+// tracks on "Parts/leg_l"). The body draws and collides with its parts
+// where the joints put them; nothing else is worked out again.
 class DensityBody3D : public Node3D {
 	GDCLASS(DensityBody3D, Node3D)
 	friend class DensityCharacter3D; // reads other bodies' spheres to stand on them
@@ -96,28 +105,36 @@ public:
 	int get_material() const { return material; }
 	void set_shape(const Ref<DensityShape> &p_shape);
 	Ref<DensityShape> get_shape() const { return shape; }
-	// Which of the shape's keys it looks (and collides) like: 0 = the first,
-	// 1.25 = a quarter of the way from key 1 to key 2. Animate it like any
-	// property (an AnimationPlayer track on "pose").
-	void set_pose(double p_value);
-	double get_pose() const { return pose; }
-	// Keys weighed in on top of the pose, one weight per key (0: none, 1:
-	// all of it; see DensityShape): several at once add up. Also properties
-	// "key_weight/0", "key_weight/1"... (one per key of the shape) to
-	// animate each on a track of its own.
-	void set_key_weights(const PackedFloat32Array &p_weights);
-	PackedFloat32Array get_key_weights() const { return key_weights; }
-	void set_key_weight(int p_key, double p_weight);
-	double get_key_weight(int p_key) const;
+	// Joints (see above).
+	int get_part_count() const;
+	// Part p_part's joint node (null if it has none: no shape).
+	Node3D *get_part_node(int p_part) const;
+	int find_part(const String &p_name) const;
+	// Where part p_part is now (its space -> the body's own space), and its
+	// pivot's frame (its parent where it is now, then the pivot: the space
+	// its joint turns it in).
+	Transform3D get_part_transform(int p_part);
+	Transform3D get_part_frame(int p_part);
+	// Every joint's transform: position (3), rotation (quaternion, 4) and
+	// scale (3) a part, for sending a pose to other players; set_part_pose() puts one
+	// back, blend_part_pose() moves the joints p_weight of the way to one.
+	PackedFloat32Array get_part_pose() const;
+	void set_part_pose(const PackedFloat32Array &p_pose);
+	void blend_part_pose(const PackedFloat32Array &p_pose, double p_weight);
+	// Every joint back to rest.
+	void reset_part_pose();
 	// The shape's centre of mass is its solid's centroid (off: center_of_mass).
 	void set_auto_center_of_mass(bool p_value);
 	bool is_auto_center_of_mass() const { return auto_center_of_mass; }
-	// Which key brushes edit: -1 = all of them (the usual: sculpting a frog
-	// changes the shape itself, where the brush is on it in the pose shown,
-	// so it shows in every pose), or one, to sculpt a single pose (grab and
-	// snake hook move its parts; see DensityShape).
-	void set_edit_key(int p_value) { edit_key = p_value; }
-	int get_edit_key() const { return edit_key; }
+	// Which part brushes edit: -1 = whichever the brush is on (adding: the
+	// part most solid at its centre; the rest: every part it reaches), or
+	// that one only.
+	void set_edit_part(int p_value) { edit_part = p_value; }
+	int get_edit_part() const { return edit_part; }
+	// >= 0: brushes don't sculpt, they move what they're on into this part
+	// (DensityShape::assign_to_part()): cutting a model into parts.
+	void set_assign_part(int p_value) { assign_part = p_value; }
+	int get_assign_part() const { return assign_part; }
 	// A shape's mass, bounce and friction come from its materials (stone
 	// heavy, sponge bouncy...: DensityShape.get_mass()); off: the properties.
 	void set_auto_material_properties(bool p_value);
@@ -126,9 +143,12 @@ public:
 	// previews.
 	void set_pickable(bool p_value) { pickable = p_value; }
 	bool is_pickable() const { return pickable; }
-	// Drawn tinted like the selected ground (a selected body).
+	// Drawn tinted like the selected ground (a selected body), or only its
+	// part highlighted_part (>= 0: the object editor's current part).
 	void set_highlighted(bool p_value) { highlighted = p_value; }
 	bool is_highlighted() const { return highlighted; }
+	void set_highlighted_part(int p_value) { highlighted_part = p_value; }
+	int get_highlighted_part() const { return highlighted_part; }
 	// After cutting: the parts no longer joined to the biggest, as shapes in
 	// this body's space (this one keeps the biggest). Make bodies of them
 	// with this body's transform.
@@ -170,6 +190,8 @@ public:
 	double density_at(const Vector3 &p_point);
 	Vector3 normal_at(const Vector3 &p_point);
 	double get_density_at(const Vector3 &p_point);
+	// The material (or colour) at a world point of its shape (-1: none).
+	int get_material_at(const Vector3 &p_point);
 	// Reach of its shape from the centre of mass (for drawing and culling).
 	double get_bound_radius();
 
@@ -195,14 +217,10 @@ public:
 
 	// The grid it draws (its shape).
 	Ref<DensityShape> get_drawn_shape() { return shape; }
-	// How its shape looks now: the frames of its pose and key weights that
-	// are worked out (DensityShape::pose_blend(); the rest are worked out in
-	// the background, and until then it keeps the look it had).
-	// (Worked out once per physics step and per draw, not at every density
-	// sample: collision samples it hundreds of times a step.)
-	const DensityShape::Blend &get_blend() const;
-	// A new physics step or drawn frame: blends are worked out again.
-	static void next_blend_tick() { blend_tick++; }
+	// Its parts' grids (one a part) and where each is now (its space ->
+	// the body's own space), the joints read (for drawing).
+	const std::vector<Ref<DensityShape>> &posed_parts();
+	const std::vector<Transform3D> &posed_transforms() const { return posed; }
 
 	// --- Used by SculptTerrain ---------------------------------------------
 	// Every body in the tree (any viewport).
@@ -217,9 +235,6 @@ public:
 
 protected:
 	static void _bind_methods();
-	bool _set(const StringName &p_name, const Variant &p_value);
-	bool _get(const StringName &p_name, Variant &r_ret) const;
-	void _get_property_list(List<PropertyInfo> *p_list) const;
 	void _notification(int p_what);
 
 	PackedVector4Array spheres;
@@ -242,30 +257,54 @@ protected:
 	int material = -1;
 
 	Ref<DensityShape> shape;
-	double pose = 0.0;
 	bool auto_center_of_mass = true;
 	bool auto_material_properties = true;
 	bool pickable = true;
 	bool highlighted = false;
-	int edit_key = -1;
+	int highlighted_part = -1;
+	int edit_part = -1;
+	int assign_part = -1;
 	bool own_shape = false;
 	bool flatten_plane_set = false;
 	Vector3 flatten_point, flatten_normal;
-	int64_t shape_version = -1; // the shape's, when the probes were made
-	int probe_frame = -1; // the shape frame the probes are of
-	int64_t probe_data_version = -1; // the version of the shape that frame's look was of
+	int64_t shape_version = -1; // the shape's model version, when its mass and probes were made
 	uint64_t inertia_ms = 0; // when the probes were last made
 	static uint64_t now_ms();
-	PackedFloat32Array key_weights;
-	// The shape frame nearest how it looks now (the heaviest of get_blend()).
-	int nearest_frame() const;
-	mutable DensityShape::Blend shown;
-	mutable const DensityShape *shown_shape = nullptr;
-	// get_blend()'s cache: of tick shown_tick (0: none), shape version shown_version.
-	static uint64_t blend_tick;
-	mutable uint64_t shown_tick = 0;
-	mutable int64_t shown_version = -1;
-	const DensityShape::Blend &work_out_blend() const;
+	// The shape's own copy, before the first edit of a shared one.
+	void own_copy();
+
+	// Joints (see above): the "Parts" node and each part's joint node (by
+	// instance id), made for the shape's parts by sync_parts().
+	uint64_t parts_node_id = 0;
+	std::vector<uint64_t> part_node_ids;
+	std::vector<Ref<DensityShape>> part_shapes; // each part's grid
+	std::vector<int> part_parents;
+	std::vector<Transform3D> part_pivots;
+	const DensityShape *synced_shape = nullptr;
+	int64_t synced_version = -1; // the shape's model version then
+	// The parts' nodes and grids for the shape as it is now (made, kept,
+	// dropped by name); returns whether the parts changed.
+	bool sync_parts();
+	// The joints' transforms as they were read (identity: rest) and, from
+	// them, each part's space -> the body's own space, its inverse and scale.
+	std::vector<Transform3D> joints, posed, posed_inverse;
+	std::vector<float> posed_scale;
+	bool pose_dirty = true; // posed needs working out even if no joint moved
+	bool probes_dirty = false; // a joint moved since the probes were placed
+	// Reads the joints; returns whether any moved (the probes move with them).
+	bool read_joints();
+	// Probes from each part's grid where the joints put them (local_offsets),
+	// and the posed model's box (its own space).
+	void place_probes();
+	Vector3 model_lo, model_hi;
+	bool has_model_box = false;
+	// The shape's density (its own space and units: smooth union of the
+	// parts posed), and which part was most solid.
+	float grid_density(const Vector3 &p_local, int *r_part = nullptr) const;
+	Vector3 grid_normal(const Vector3 &p_local) const;
+	// The parts a brush at p_local (own space) of p_radius edits: p_adding
+	// ones (building out) only the part most solid there.
+	std::vector<int> brush_parts(const Vector3 &p_local, float p_radius, bool p_adding);
 	bool stepped = false; // the step state below has been filled in
 	Vector3 com_local; // centre of mass in the node's space (unscaled)
 
@@ -312,6 +351,12 @@ protected:
 	// Within step_all(): this body moves every sub_stride substeps (0: not
 	// at all), and has been moved up to the end of substep sub_last - 1.
 	int sub_stride = 0, sub_last = 0;
+	// step_all()'s simulation detail: physics frames since this body was
+	// last stepped (it's stepped every 1, 2, 4 or 8 by its distance).
+	int lod_frames = 0;
+	// One step of these bodies by p_delta seconds (they collide with each
+	// other and the terrain).
+	static void step_group(SculptTerrain *p_terrain, std::vector<DensityBody3D *> &r_bodies, double p_delta, const Vector3 &p_gravity);
 
 	bool dynamic() const { return !freeze; }
 	bool moving() const { return !freeze && !sleeping; }

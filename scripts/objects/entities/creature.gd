@@ -6,23 +6,24 @@ extends "res://scripts/objects/entities/entity.gd"
 ## good shove knocks it over. Tipped past fall_angle it's down: it lies
 ## there a while (flailing: its air animation), then rolls itself upright.
 ##
-## Animation: the script plays its AnimationPlayer's animations itself, in
-## layers, rather than through the AnimationPlayer (which plays one at a
-## time): a base layer, blended from one animation into the next (each
-## carrying on from where it was when it's a looping one: a walk interrupted
-## by a moment's flap picks up mid-stride; one that doesn't loop starts
-## over), and a head layer on top. On keys both layers move, the head's wins.
+## Animation: its animations (in its AnimationPlayer) move its parts'
+## joints (DensityBody3D: "Parts/<part>" position / rotation / scale
+## tracks), played through an AnimationTree the script makes (_build_tree()):
+## a base layer, crossfaded from one animation into the next (each carrying
+## on where it was when it loops: a walk interrupted by a moment's flap
+## picks up mid-stride; one that doesn't loop starts over), and a head layer
+## on top (head_animation: its tracks win). With no head animation (or one
+## with no keys), its part named "head" turns now and then to look about.
 ## Edit them on one with the object editor (M); every one of a kind shares
 ## them, and they're saved with the world ("Make game default" in the
 ## editor makes them the game's own).
 ##
-## The head layer: head_animation if it has keyframes, otherwise two shape
-## keys, turn_l and turn_r (each the head turned 90 degrees that way: sculpt
-## them in the object editor), weighed in by where it looks. They're added
-## to its shape (empty) if it hasn't got them.
+## Far off (or behind the camera) the tree is advanced less often, by the
+## time since; far enough away, not at all (it holds its pose). Moving a
+## joint costs next to nothing (the parts' grids don't change), so this is
+## only the tree's own work and the joints' few transforms.
 
-const TURN_L := "turn_l"
-const TURN_R := "turn_r"
+const HEAD_PART := "head"
 
 ## Keeping upright: how hard it leans back (per radian of tilt) and how much
 ## that's damped. Gentle, so a shove can still knock it over.
@@ -59,16 +60,23 @@ var touching := false
 var look_angle := 0.0  # radians, + to its left
 var look_target := 0.0
 var look_timer := 0.0
-var turn_keys_of: DensityShape = null
-var key_l := -1
-var key_r := -1
-## Animation layers: each base animation's own time, speed and blend weight, and the head's time.
-var anim_times := {}
-var anim_speeds := {}
-var anim_blend := {}
-var head_time := 0.0
-var animated_keys := {}  # key index (-1: pose) -> true: what the layers set last frame
-var last_action := ""
+## The tree playing its animations (_build_tree()), what it plays now, and
+## the head: its part (-1: none) and whether any animation moves it.
+var tree: AnimationTree = null
+var tree_library: AnimationLibrary = null  # the library it was made for
+var base_names: Array = []
+var current_action := ""
+var head_part := -1
+var head_animated := false
+var head_layered := false  # the head animation has keys: played on top
+## Animation detail: time not yet played (see _process()).
+var anim_pending := 0.0
+var anim_frame := 0
+## Distances (voxels, to the camera) past which a creature is posed every
+## 3rd and 8th frame, and past which not at all (it holds its pose).
+const ANIMATE_NEAR := 150.0
+const ANIMATE_FAR := 300.0
+const ANIMATE_LIMIT := 600.0
 
 
 ## What the base layer can play (subclasses: their animations' names).
@@ -117,29 +125,83 @@ func _move(_delta: float, _on_feet: bool) -> void:
 
 
 func _ready() -> void:
-	_ensure_turn_keys()
-	for anim_name in _base_animations():
-		anim_times[anim_name] = randf() * 0.5  # (not all in step)
-	var tree := get_node_or_null("AnimationTree") as AnimationTree
-	if tree != null:
-		tree.active = false  # (the script plays them)
+	_build_tree()
 
 
-## turn_l and turn_r, empty, if its shape hasn't got them.
-func _ensure_turn_keys() -> void:
-	if shape == null or shape.get_key_count() == 0:
+## Makes the AnimationTree that plays its animations (again, when its
+## animations change): base_names crossfaded (each through a time scale and
+## a seek, for restart()), the head animation over them through a filter of
+## its own tracks.
+func _build_tree() -> void:
+	if animator == null:
 		return
-	for key_name in [TURN_L, TURN_R]:
-		if _key_named(key_name) < 0:
-			var k := shape.add_key(0.0)
-			shape.set_key_name(k, key_name)
+	tree = get_node_or_null("AnimationTree") as AnimationTree
+	if tree == null:
+		tree = AnimationTree.new()
+		tree.name = "AnimationTree"
+		add_child(tree)
+	tree.active = false
+	tree.anim_player = tree.get_path_to(animator)
+	tree.callback_mode_process = AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
+	tree_library = animator.get_animation_library("") if animator.has_animation_library("") else null
+	base_names = _base_animations().filter(func(n: String) -> bool: return animator.has_animation(n))
+	var blend := AnimationNodeBlendTree.new()
+	var base := AnimationNodeTransition.new()
+	base.xfade_time = blend_time
+	base.allow_transition_to_self = true
+	base.input_count = base_names.size()
+	blend.add_node("base", base)
+	head_animated = false
+	head_part = -1
+	if shape != null:
+		for k in shape.get_part_count():
+			if shape.get_part_name(k).to_lower().contains(HEAD_PART):
+				head_part = k
+				break
+	var head_path := "Parts/" + shape.get_part_name(head_part) if head_part >= 0 else ""
+	for i in base_names.size():
+		var anim_name: String = base_names[i]
+		var anim := animator.get_animation(anim_name)
+		base.set_input_name(i, anim_name)
+		base.set_input_reset(i, anim.loop_mode == Animation.LOOP_NONE)
+		var play := AnimationNodeAnimation.new()
+		play.animation = anim_name
+		blend.add_node("play_" + anim_name, play)
+		blend.add_node("seek_" + anim_name, AnimationNodeTimeSeek.new())
+		blend.add_node("speed_" + anim_name, AnimationNodeTimeScale.new())
+		blend.connect_node("seek_" + anim_name, 0, "play_" + anim_name)
+		blend.connect_node("speed_" + anim_name, 0, "seek_" + anim_name)
+		blend.connect_node("base", i, "speed_" + anim_name)
+		if head_path != "" and anim.find_track(NodePath(head_path), Animation.TYPE_ROTATION_3D) >= 0:
+			head_animated = true
+	var head_name := _head_animation()
+	var head := animator.get_animation(head_name) if head_name != "" and animator.has_animation(head_name) else null
+	head_layered = head != null and head.get_track_count() > 0
+	if head_layered:
+		var layer := AnimationNodeBlend2.new()
+		layer.filter_enabled = true
+		for t in head.get_track_count():
+			layer.set_filter_path(head.track_get_path(t), true)
+		var play := AnimationNodeAnimation.new()
+		play.animation = head_name
+		blend.add_node("head", play)
+		blend.add_node("layer", layer)
+		blend.connect_node("layer", 0, "base")
+		blend.connect_node("layer", 1, "head")
+		blend.connect_node("output", 0, "layer")
+	else:
+		blend.connect_node("output", 0, "base")
+	tree.tree_root = blend
+	if head_layered:
+		tree.set("parameters/layer/blend_amount", 1.0)
+	current_action = ""
+	tree.active = not has_meta("editing") and get_meta("plays_animation", "") == ""
 
 
-func _key_named(p_name: String) -> int:
-	for k in shape.get_key_count():
-		if shape.get_key_name(k) == p_name:
-			return k
-	return -1
+## Its animations changed (the object editor, Update others): the tree
+## made again for them.
+func refresh_animation() -> void:
+	_build_tree()
 
 
 ## Whether it's on its feet (not knocked over, and not long off the ground).
@@ -187,124 +249,69 @@ func _process(delta: float) -> void:
 	if has_meta("editing") or not get_meta("net_sim", true):
 		return  # (the editor plays its animations; a copy is posed by its owner)
 	if animator != null and animator.is_playing():
-		animator.stop()  # (the script plays them: both at once fight over the keys)
-	_animate(_action(), delta)
-
-
-## Starts a base animation over (its time back to 0), at p_speed.
-func restart(p_name: String, p_speed := 1.0) -> void:
-	anim_times[p_name] = 0.0
-	anim_speeds[p_name] = p_speed
-
-
-## Plays the layers: the base animation crossfaded to p_action, the head on
-## top, and sets the key weights (and pose) they move.
-func _animate(p_action: String, delta: float) -> void:
-	if shape != turn_keys_of:
-		turn_keys_of = shape
-		_ensure_turn_keys()
-		key_l = _key_named(TURN_L) if shape != null else -1
-		key_r = _key_named(TURN_R) if shape != null else -1
-	if shape == null:
+		animator.stop()  # (the tree plays them: both at once fight over the joints)
+	if tree == null or not tree.active:
 		return
-	# A non-looping animation starts over each time it's started (one that
-	# loops carries on).
-	if p_action != last_action:
-		var started := _animation(p_action)
-		if started != null and started.loop_mode == Animation.LOOP_NONE and anim_blend.get(p_action, 0.0) < 0.5:
-			anim_times[p_action] = 0.0
-		last_action = p_action
-	var values := {}  # key index (-1: pose) -> value
-	# Base layer: weights move towards the current animation (summing to 1
-	# all the way: what one gives up the other takes), each one's own time
-	# running while it's weighed in at all. A key one animation moves and
-	# another doesn't is at 0 in the other (as the AnimationPlayer would have it).
-	var step := delta / maxf(blend_time, 0.01)
-	var names := _base_animations()
-	var target: float = anim_blend.get(p_action, 0.0)
-	var gain := minf(step, 1.0 - target) if names.has(p_action) else 0.0
-	var others := 0.0
-	for anim_name in names:
-		if anim_name != p_action:
-			others += anim_blend.get(anim_name, 0.0)
-	for anim_name in names:
-		var w: float = anim_blend.get(anim_name, 0.0)
-		if anim_name == p_action:
-			w = minf(w + gain, 1.0)
-		elif others > 0.0:
-			w = maxf(w - (gain if names.has(p_action) else step) * w / others, 0.0)
-		anim_blend[anim_name] = w
-		var anim := _animation(anim_name)
-		if w <= 0.0 or anim == null or anim.get_track_count() == 0:
-			continue
-		anim_times[anim_name] = anim_times.get(anim_name, 0.0) + delta * anim_speeds.get(anim_name, 1.0)
-		var sampled := _sample(anim, anim_times[anim_name])
-		for k in sampled:
-			values[k] = values.get(k, 0.0) + sampled[k] * w
-	# Head layer: its own animation, or the turn keys.
-	var head_name := _head_animation()
-	var head := _animation(head_name) if head_name != "" else null
-	if head != null and head.get_track_count() > 0:
-		head_time += delta
-		var sampled := _sample(head, head_time)
-		for k in sampled:
-			values[k] = sampled[k]
-	else:
-		_look_around(delta)
-		var turned := look_angle / (PI * 0.5)
-		if key_l >= 0:
-			values[key_l] = clampf(turned, 0.0, 1.0)
-		if key_r >= 0:
-			values[key_r] = clampf(-turned, 0.0, 1.0)
-	# Keys a layer let go of since last frame go back to 0.
-	for k in animated_keys:
-		if not values.has(k):
-			values[k] = 0.0
-	animated_keys = {}
-	for k in values:
-		if values[k] != 0.0:
-			animated_keys[k] = true
-		if k == -1:
-			if absf(pose - values[k]) > 1e-5:
-				pose = values[k]
-		elif k < shape.get_key_count() and absf(get_key_weight(k) - values[k]) > 1e-5:
-			set_key_weight(k, values[k])
+	if animator.get_animation_library("") != tree_library if animator.has_animation_library("") else tree_library != null:
+		_build_tree()  # (its kind's animations were swapped for new ones)
+	# Far off (or behind the camera) it's posed less often, by the time
+	# since; too far to see much of it, not at all.
+	anim_pending += delta
+	anim_frame += 1
+	var every := 1
+	var camera := get_viewport().get_camera_3d()
+	if camera != null:
+		var to := global_position - camera.global_position
+		var distance := to.length()
+		if distance > ANIMATE_LIMIT:
+			anim_pending = 0.0
+			return
+		if distance > ANIMATE_FAR:
+			every = 8
+		elif distance > ANIMATE_NEAR:
+			every = 3
+		if to.dot(-camera.global_basis.z) < -get_bound_radius():
+			every = 8  # (behind the camera)
+	if anim_frame % every != (get_instance_id() >> 4) % every and anim_pending < 0.5:
+		return
+	_animate(_action(), anim_pending)
+	anim_pending = 0.0
+
+
+## Starts a base animation over (from its start), at p_speed.
+func restart(p_name: String, p_speed := 1.0) -> void:
+	if tree == null or not p_name in base_names:
+		return
+	tree.set("parameters/speed_%s/scale" % p_name, p_speed)
+	tree.set("parameters/seek_%s/seek_request" % p_name, 0.0)
+	if current_action != p_name:
+		current_action = p_name
+		tree.set("parameters/base/transition_request", p_name)
+
+
+## Plays the tree on by p_delta with the base layer heading for p_action,
+## then turns the head to where it looks (if no animation has it).
+func _animate(p_action: String, p_delta: float) -> void:
+	if p_action != current_action and p_action in base_names:
+		current_action = p_action
+		tree.set("parameters/base/transition_request", p_action)
+	tree.advance(p_delta)
+	if head_part < 0 or head_layered:
+		return
+	var node := get_part_node(head_part)
+	if node == null:
+		return
+	_look_around(p_delta)
+	# About its up, in the frame its joint turns in.
+	var up := (get_part_frame(head_part).basis.inverse() * (_facing_basis() * Vector3.UP)).normalized()
+	var look := Quaternion(up, look_angle)
+	node.quaternion = look * node.quaternion if head_animated else look
 
 
 func _animation(p_name: String) -> Animation:
 	if animator == null or p_name == "" or not animator.has_animation(p_name):
 		return null
 	return animator.get_animation(p_name)
-
-
-## An animation's key weights (and pose, as -1) at p_time, looping as it says.
-func _sample(p_anim: Animation, p_time: float) -> Dictionary:
-	var length := maxf(p_anim.length, 0.001)
-	var t := p_time
-	match p_anim.loop_mode:
-		Animation.LOOP_LINEAR:
-			t = fposmod(p_time, length)
-		Animation.LOOP_PINGPONG:
-			t = pingpong(p_time, length)
-		_:
-			t = minf(p_time, length)
-	var out := {}
-	for track in p_anim.get_track_count():
-		if p_anim.track_get_type(track) != Animation.TYPE_VALUE or p_anim.track_get_key_count(track) == 0:
-			continue
-		var path := str(p_anim.track_get_path(track))
-		var at := path.find(":key_weight/")
-		var key := -2
-		if at >= 0:
-			key = path.substr(at + 12).to_int()
-		elif path.ends_with(":pose"):
-			key = -1
-		if key == -2:
-			continue
-		var value = p_anim.value_track_interpolate(track, t)
-		if value is float or value is int:
-			out[key] = float(value)
-	return out
 
 
 ## Where it looks: now and then somewhere new, the head easing round.

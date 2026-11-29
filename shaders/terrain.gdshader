@@ -8,18 +8,17 @@ render_mode unshaded, cull_disabled, depth_draw_always, shadows_disabled;
 // bodies' spheres (DensityBody3D) are drawn here too, lit the same way.
 // Writes depth so ordinary meshes (the brush preview) sit in the scene.
 //
-// terrain_prepass.gdshader marches a half-resolution image first, with rays
-// wide enough to cover each 2x2 block of pixels here: a block it says is sky
-// needs no march at all, and the others start where it first came close to a
-// surface.
+// Where each pixel's ray hits the terrain comes from terrain_prepass.gdshader
+// (the march pass), which marches them all first, in a pass of its own (see
+// there why); this shader shades what it found.
 
 #include "res://shaders/terrain_common.gdshaderinc"
 #include "res://shaders/terrain_shadow.gdshaderinc"
 
-// R: where to start (voxels along the ray / START_SCALE), G: 1 if the
-// block is all sky.
+// The march pass's results (see terrain_prepass.gdshader, decode_hit()).
 uniform sampler2D prepass_texture : filter_nearest;
-uniform bool use_prepass = false;
+// The body pass's (terrain_bodies.gdshader, decode_body_hit()).
+uniform sampler2D body_texture : filter_nearest;
 
 uniform vec3 sun_direction = vec3(0.45, 0.75, 0.35);
 uniform vec3 sun_color : source_color = vec3(1.0, 0.94, 0.82);
@@ -75,50 +74,14 @@ float nearby(float d) {
 	return 1.0 - smoothstep(EDITED_AIR - 2.0, EDITED_AIR - 0.05, -d);
 }
 
-// Distance along the ray to the terrain, or -1. p_cone: how wide a pixel is
-// per unit of distance; a ray that passes within one pixel of a surface
-// counts as a hit, and steps are at least 1.5 pixels.
-float march(vec3 ro, vec3 rd, float t_start, float p_cone) {
-	float t = t_start;
-	float t_prev, d_prev, d, scale;
-	int result = march_core(ro, rd, p_cone, HIT_LIMIT, STEP_CONE * p_cone, t, t_prev, d_prev, d, scale);
-	float hit = -1.0;
-	if (result == MARCH_OUT_OF_STEPS) {
-		// That happens to rays skimming low over the ground for a long way;
-		// if one is within a few voxels of a surface, drawing that beats
-		// leaving a hole. (Not just "near" one as the clipmap sees it: open
-		// air can be stored a few voxels from a surface, e.g. in edited
-		// chunks, and a ray running along it would draw it as ground.)
-		hit = d > -1.5 * HIT_LIMIT ? t : -1.0;
-	} else if (result == MARCH_HIT) {
-		if (d <= 0.0) {
-			hit = t; // grazing within a pixel
-		} else {
-			// The density is close to linear across one step: two secant
-			// steps between the last point in air and this one in solid.
-			float a = t_prev, da = d_prev, b = t, db = d;
-			for (int j = 0; j < 2; j++) {
-				float m = a + (b - a) * clamp(-da / (db - da), 0.05, 0.95);
-				float dm = density_only(ro + rd * m);
-				if (dm > 0.0) {
-					b = m;
-					db = dm;
-				} else {
-					a = m;
-					da = dm;
-				}
-			}
-			hit = a + (b - a) * clamp(-da / (db - da), 0.0, 1.0);
-		}
-	}
-	return hit;
-}
 
 vec3 normal_at(vec3 p, float scale) {
 	float e = 0.5 * scale;
-	vec2 k = vec2(1.0, -1.0);
-	vec3 g = k.xyy * density_only(p + k.xyy * e) + k.yyx * density_only(p + k.yyx * e) +
-			k.yxy * density_only(p + k.yxy * e) + k.xxx * density_only(p + k.xxx * e);
+	vec3 g = vec3(0.0);
+	for (int k = 0; k < 4 + keep_loops; k++) {
+		vec3 dir = tetra_direction(k);
+		g += dir * density_only(p + dir * e);
+	}
 	// Density grows into the solid. If the samples can't tell (all equal),
 	// fall back to facing up rather than a NaN that shades as garbage.
 	float len = length(g);
@@ -174,10 +137,11 @@ vec3 block_albedo(vec3 p_position, vec3 n, int block, float p_footprint) {
 const int SKY_STEPS = 48;
 bool open_sky(vec3 p) {
 	float t = 0.5;
+	vec2 page = vec2(-1.0); // (see level_density_paged())
 	for (int i = 0; i < SKY_STEPS; i++) {
 		float s;
 		float far;
-		float d = density(p + vec3(0.0, t, 0.0), s, far);
+		float d = density_ray_paged(p + vec3(0.0, t, 0.0), vec3(0.0, 1.0, 0.0), s, far, page);
 		if (d > 0.0) {
 			return false;
 		}
@@ -279,25 +243,21 @@ void fragment() {
 	// Projection [1][1] = 1 / tan(fov / 2): a pixel spans 2 / ([1][1] * height).
 	// abs(): the projection can be flipped vertically when rendering into a texture.
 	float cone = 2.0 / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y);
-	float t = -1.0;
-	vec2 pre = use_prepass ? texelFetch(prepass_texture, ivec2(FRAGCOORD.xy) / 2, 0).rg : vec2(0.0);
-	if (pre.g < 0.5) {
-		t = march(ro, rd, pre.r * START_SCALE, cone);
-	}
-	// The physics bodies (DensityBody3D, drawn): spheres hit exactly, grids
-	// marched, whichever is nearest (and nearer than the ground).
-	float t_body;
-	int sphere = trace_spheres(ro, rd, t_body);
-	if (sphere >= 0 && (t < 0.0 || t_body < t)) {
+	// Where the ray hits the terrain (-1: it doesn't): the march pass's answer.
+	float t = decode_hit(texelFetch(prepass_texture, ivec2(FRAGCOORD.xy), 0).rgb);
+	// The physics bodies (DensityBody3D, drawn): the nearest the body pass
+	// found (terrain_bodies.gdshader), if nearer than the ground.
+	float body_id;
+	float t_body = decode_body_hit(texelFetch(body_texture, ivec2(FRAGCOORD.xy), 0).rgb, body_id);
+	int sphere = -1;
+	int grid = -1;
+	if (t_body >= 0.0 && (t < 0.0 || t_body < t)) {
 		t = t_body;
-	} else {
-		sphere = -1;
-	}
-	float t_grid = t < 0.0 ? view_distance() : t;
-	int grid = trace_grids(ro, rd, t_grid);
-	if (grid >= 0) {
-		t = t_grid;
-		sphere = -1;
+		if (body_id >= BODY_GRID_IDS) {
+			grid = int(body_id - BODY_GRID_IDS + 0.5);
+		} else {
+			sphere = int(body_id + 0.5);
+		}
 	}
 
 	vec3 color; // what the ray sees, before haze
@@ -314,17 +274,21 @@ void fragment() {
 		vec3 albedo;
 		vec4 material;
 		vec3 texture_position = p; // where block textures are projected from
+		int part = -1; // the grid body's part it's on
 		if (sphere >= 0) {
 			n = (p - body_spheres[sphere].xyz) / body_spheres[sphere].w;
 			vec4 look = body_colors[sphere];
 			material = look.w >= 0.0 ? vec4(look.w, 0.0, 0.0, 0.0) : vec4(-1.0, look.rgb);
 		} else if (grid >= 0) {
 			n = grid_normal(grid, p);
-			// A little inside, so the solid side decides.
-			vec3 q = grid_point(grid, p - n * 0.1 * grid_size[grid].w);
-			material = grid_material(grid, q);
-			// In the body's own frame, so its textures turn with it.
-			texture_position = q * grid_size[grid].w;
+			// A little inside, so the solid side decides; the part most
+			// solid there gives the material.
+			vec3 inside = p - n * 0.1 * grid_voxel(grid);
+			part = grid_part_at(grid, inside);
+			vec3 q = grid_point(part, inside);
+			material = grid_material(part, q);
+			// In the part's own frame, so its textures turn with it.
+			texture_position = q * grid_part[part].z;
 		} else {
 			n = normal_at(p, scale);
 			// A little inside the surface, so the solid side decides.
@@ -332,8 +296,8 @@ void fragment() {
 		}
 		if (material.x >= 0.0) {
 			vec3 texture_normal = n;
-			if (grid >= 0) {
-				texture_normal = normalize(vec3(dot(grid_rows0[grid].xyz, n), dot(grid_rows1[grid].xyz, n), dot(grid_rows2[grid].xyz, n)));
+			if (part >= 0) {
+				texture_normal = normalize(vec3(dot(grid_rows0[part].xyz, n), dot(grid_rows1[part].xyz, n), dot(grid_rows2[part].xyz, n)));
 			}
 			albedo = block_albedo(texture_position, texture_normal, int(material.x + 0.5), cone * t);
 		} else {
@@ -342,7 +306,7 @@ void fragment() {
 			albedo = material.yzw;
 		}
 
-		if ((selection_on && grid < 0 && sphere < 0 && selected_at(p, n)) || (grid >= 0 && grid_highlight[grid] > 0.5)) {
+		if ((selection_on && grid < 0 && sphere < 0 && selected_at(p, n)) || (part >= 0 && grid_part[part].w > 0.5)) {
 			// Tinted, with a slow pulse so it reads as a selection, not paint.
 			albedo = mix(albedo, selection_tint, 0.45 + 0.12 * sin(TIME * 4.0));
 		}

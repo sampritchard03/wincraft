@@ -5,11 +5,13 @@
 #include "sculpt_terrain.h"
 
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/object.hpp>
 
 #include <algorithm>
+#include <map>
 #include <cmath>
 
 using namespace godot;
@@ -27,6 +29,9 @@ constexpr double REST_SPEED_MIN = 4.0;
 // most MAX_SUBSTEPS.
 constexpr double SUBSTEP_TRAVEL = 0.4;
 constexpr int MAX_SUBSTEPS = 12;
+// Bodies within this (voxels, from their bounds to the camera) are stepped
+// every physics frame; see step_all().
+constexpr double LOD_NEAR = 160.0;
 // A body this slow (voxels / radians per second) for SLEEP_TIME seconds
 // while touching something stops being simulated until something wakes it.
 constexpr double SLEEP_LINEAR = 3.0;
@@ -156,107 +161,331 @@ bool DensityBody3D::shape_changed() const {
 	if (shape.is_null()) {
 		return false;
 	}
-	if (shape->get_version() == shape_version && nearest_frame() == probe_frame) {
+	if (synced_shape != shape.ptr() || synced_version != shape->get_structure_version()) {
+		return true; // (parts added or taken away: at once)
+	}
+	if (shape->get_model_version() == shape_version) {
 		return false;
 	}
-	if (nearest_frame() != probe_frame || probe_data_version < 0) {
-		return true;
-	}
-	// Edited: its probes wait for a newer look than they're of, and while
-	// it's brushed are made again at most every 100 ms (not every dab).
-	return shape->frame_version(probe_frame) != probe_data_version && now_ms() - inertia_ms >= 100;
+	// Edited: its mass and probes are made again at most every 100 ms while
+	// it's brushed (not every dab).
+	return shape_version < 0 || now_ms() - inertia_ms >= 100;
 }
 
-int DensityBody3D::nearest_frame() const {
-	if (shape.is_null() || shape->get_key_count() == 0) {
-		return -1;
-	}
-	return get_blend().frames[0];
+// --- Parts ---------------------------------------------------------------------------
+
+namespace {
+
+float transform_scale(const Transform3D &p_transform) {
+	const Basis &b = p_transform.basis;
+	return std::max((b.get_column(0).length() + b.get_column(1).length() + b.get_column(2).length()) / 3.0f, 1e-6f);
 }
 
-uint64_t DensityBody3D::blend_tick = 1;
+} // namespace
 
-const DensityShape::Blend &DensityBody3D::get_blend() const {
-	if (shape.is_null() || shape->get_key_count() == 0) {
-		shown = DensityShape::Blend();
-		shown_tick = 0;
-		return shown;
+bool DensityBody3D::sync_parts() {
+	if (shape.is_valid() && synced_shape == shape.ptr() && synced_version == shape->get_structure_version()) {
+		return false;
 	}
-	if (shown_tick == blend_tick && shown_shape == shape.ptr() && shown_version == shape->get_version()) {
-		return shown;
+	synced_shape = shape.ptr();
+	synced_version = shape.is_valid() ? shape->get_structure_version() : -1;
+	const int count = shape.is_valid() ? shape->get_part_count() : 0;
+	part_shapes.resize(count);
+	part_parents.resize(count);
+	part_pivots.resize(count);
+	for (int k = 0; k < count; k++) {
+		part_shapes[k] = shape->get_part_shape(k);
+		part_parents[k] = shape->get_part_parent(k);
+		part_pivots[k] = shape->get_part_pivot(k);
 	}
-	const DensityShape::Blend &b = work_out_blend();
-	shown_tick = blend_tick;
-	shown_version = shape->get_version();
-	return b;
-}
-
-const DensityShape::Blend &DensityBody3D::work_out_blend() const {
-	DensityShape::Blend want;
-	shape->pose_blend(pose, key_weights, want);
-	// Frames not worked out yet are worked out in the background; meanwhile
-	// it looks as it did (or as much of the new look as is ready), rather
-	// than stopping the game for them.
-	DensityShape::Blend ready;
-	ready.count = 0;
-	float total = 0.0f;
-	for (int i = 0; i < want.count; i++) {
-		if (shape->frame_ready(want.frames[i])) {
-			ready.frames[ready.count] = want.frames[i];
-			ready.weights[ready.count] = want.weights[i];
-			total += want.weights[i];
-			ready.count++;
-		} else {
-			shape->request_frame(want.frames[i]);
+	// The joint nodes: one per part, by name (kept as they are where the
+	// names are the same: an animation goes on as it was).
+	Node3D *holder = Object::cast_to<Node3D>(ObjectDB::get_instance(parts_node_id));
+	if (holder == nullptr && count > 0) {
+		holder = memnew(Node3D);
+		holder->set_name("Parts");
+		add_child(holder, false, INTERNAL_MODE_FRONT);
+		parts_node_id = holder->get_instance_id();
+	}
+	bool nodes_changed = false;
+	std::vector<uint64_t> ids(count, 0);
+	if (holder != nullptr) {
+		std::vector<Node *> old;
+		for (int i = 0; i < holder->get_child_count(); i++) {
+			old.push_back(holder->get_child(i));
 		}
-	}
-	if (ready.count == want.count) {
-		shown = want;
-		shown_shape = shape.ptr();
-		return shown;
-	}
-	// The frames wanted, as they last were (while it's brushed: a dab or so
-	// behind), else the ones shown, if they're there.
-	bool want_there = true;
-	for (int i = 0; i < want.count && want_there; i++) {
-		want_there = shape->frame_version(want.frames[i]) >= 0;
-	}
-	if (want_there) {
-		shown = want;
-		shown_shape = shape.ptr();
-		return shown;
-	}
-	bool old_ready = shown_shape == shape.ptr() && shown.count > 0;
-	for (int i = 0; i < shown.count && old_ready; i++) {
-		old_ready = shape->frame_version(shown.frames[i]) >= 0;
-	}
-	if (old_ready) {
-		return shown;
-	}
-	if (ready.count > 0 && total > 1e-4f) {
-		for (int i = 0; i < ready.count; i++) {
-			ready.weights[i] /= total;
+		std::vector<bool> used(old.size(), false);
+		for (int k = 0; k < count; k++) {
+			const String name = shape->get_part_name(k);
+			Node3D *node = nullptr;
+			for (size_t i = 0; i < old.size(); i++) {
+				if (!used[i] && String(old[i]->get_name()) == name) {
+					node = Object::cast_to<Node3D>(old[i]);
+					used[i] = true;
+					break;
+				}
+			}
+			if (node == nullptr) {
+				node = memnew(Node3D);
+				node->set_name(name);
+				holder->add_child(node);
+				nodes_changed = true;
+			}
+			ids[k] = node->get_instance_id();
 		}
-		shown = ready;
-	} else {
-		// Nothing of this look is worked out (a new key weight mix, or a body
-		// just made): the pose without key weights, if that's there (asked
-		// for, else), rather than working one out now on the main thread (a
-		// big creature's frame takes tens of milliseconds). Only when there's
-		// nothing at all yet is it worked out now, when drawn.
-		DensityShape::Blend plain;
-		shape->pose_blend(pose, PackedFloat32Array(), plain);
-		bool plain_there = true;
-		for (int i = 0; i < plain.count; i++) {
-			if (shape->frame_version(plain.frames[i]) < 0) {
-				shape->request_frame(plain.frames[i]);
-				plain_there = false;
+		for (size_t i = 0; i < old.size(); i++) {
+			if (!used[i]) {
+				holder->remove_child(old[i]);
+				old[i]->queue_free();
+				nodes_changed = true;
 			}
 		}
-		shown = plain_there ? plain : want;
 	}
-	shown_shape = shape.ptr();
-	return shown;
+	part_node_ids = ids;
+	joints.assign(count, Transform3D());
+	posed.assign(count, Transform3D());
+	posed_inverse.assign(count, Transform3D());
+	posed_scale.assign(count, 1.0f);
+	pose_dirty = true;
+	read_joints();
+	if (nodes_changed) {
+		// Animations find the new joints (their track caches are made again).
+		for (int i = 0; i < get_child_count(); i++) {
+			Node *child = get_child(i);
+			if (child->is_class("AnimationMixer")) {
+				child->call("clear_caches");
+			}
+		}
+	}
+	inertia_dirty = true;
+	return true;
+}
+
+bool DensityBody3D::read_joints() {
+	if (shape.is_valid() && (synced_shape != shape.ptr() || synced_version != shape->get_structure_version())) {
+		sync_parts();
+		return true;
+	}
+	bool moved = false;
+	for (size_t k = 0; k < part_node_ids.size(); k++) {
+		const Node3D *node = Object::cast_to<Node3D>(ObjectDB::get_instance(part_node_ids[k]));
+		const Transform3D j = node != nullptr ? node->get_transform() : Transform3D();
+		if (j != joints[k]) {
+			joints[k] = j;
+			moved = true;
+		}
+	}
+	if (moved || pose_dirty || posed.size() != part_node_ids.size()) {
+		pose_dirty = false;
+		probes_dirty = true;
+		posed.resize(part_node_ids.size());
+		posed_inverse.resize(part_node_ids.size());
+		posed_scale.resize(part_node_ids.size());
+		for (size_t k = 0; k < part_node_ids.size(); k++) {
+			const int parent = part_parents[k];
+			// (A parent comes before its children.)
+			const Transform3D frame = parent >= 0 && parent < (int)k ? posed[parent] * part_pivots[k] : part_pivots[k];
+			posed[k] = frame * joints[k];
+			posed_inverse[k] = posed[k].affine_inverse();
+			posed_scale[k] = transform_scale(posed[k]);
+		}
+	}
+	return moved;
+}
+
+const std::vector<Ref<DensityShape>> &DensityBody3D::posed_parts() {
+	read_joints();
+	return part_shapes;
+}
+
+float DensityBody3D::grid_density(const Vector3 &p_local, int *r_part) const {
+	const float blend = shape.is_valid() ? (float)shape->get_blend_radius() : 0.0f;
+	float d = -1e30f, best = -1e30f;
+	for (size_t k = 0; k < part_shapes.size(); k++) {
+		const DensityShape *s = part_shapes[k].ptr();
+		if (s == nullptr) {
+			continue;
+		}
+		const float dk = s->sample_local(posed_inverse[k].xform(p_local)) * (float)s->get_voxel_size() * posed_scale[k];
+		if (dk > best) {
+			best = dk;
+			if (r_part != nullptr) {
+				*r_part = (int)k;
+			}
+		}
+		d = k == 0 ? dk : density_smooth_union(d, dk, blend);
+	}
+	return d;
+}
+
+Vector3 DensityBody3D::grid_normal(const Vector3 &p_local) const {
+	const float h = 0.5f * (float)(shape.is_valid() ? shape->get_voxel_size() : 1.0);
+	const Vector3 grad(grid_density(p_local + Vector3(h, 0, 0)) - grid_density(p_local - Vector3(h, 0, 0)),
+			grid_density(p_local + Vector3(0, h, 0)) - grid_density(p_local - Vector3(0, h, 0)),
+			grid_density(p_local + Vector3(0, 0, h)) - grid_density(p_local - Vector3(0, 0, h)));
+	return grad.length_squared() > 1e-12f ? -grad.normalized() : Vector3(0, 1, 0);
+}
+
+int DensityBody3D::get_part_count() const {
+	return shape.is_valid() ? shape->get_part_count() : 0;
+}
+
+Node3D *DensityBody3D::get_part_node(int p_part) const {
+	if (p_part < 0 || p_part >= (int)part_node_ids.size()) {
+		return nullptr;
+	}
+	return Object::cast_to<Node3D>(ObjectDB::get_instance(part_node_ids[p_part]));
+}
+
+int DensityBody3D::find_part(const String &p_name) const {
+	return shape.is_valid() ? shape->find_part(p_name) : -1;
+}
+
+Transform3D DensityBody3D::get_part_transform(int p_part) {
+	read_joints();
+	return p_part >= 0 && p_part < (int)posed.size() ? posed[p_part] : Transform3D();
+}
+
+Transform3D DensityBody3D::get_part_frame(int p_part) {
+	read_joints();
+	if (p_part < 0 || p_part >= (int)posed.size()) {
+		return Transform3D();
+	}
+	const int parent = part_parents[p_part];
+	return parent >= 0 ? posed[parent] * part_pivots[p_part] : part_pivots[p_part];
+}
+
+PackedFloat32Array DensityBody3D::get_part_pose() const {
+	PackedFloat32Array out;
+	for (size_t k = 0; k < part_node_ids.size(); k++) {
+		const Node3D *node = Object::cast_to<Node3D>(ObjectDB::get_instance(part_node_ids[k]));
+		const Vector3 p = node != nullptr ? node->get_position() : Vector3();
+		const Quaternion q = node != nullptr ? node->get_quaternion() : Quaternion();
+		const Vector3 sc = node != nullptr ? node->get_scale() : Vector3(1, 1, 1);
+		for (float v : { p.x, p.y, p.z, q.x, q.y, q.z, q.w, sc.x, sc.y, sc.z }) {
+			out.push_back(v);
+		}
+	}
+	return out;
+}
+
+void DensityBody3D::blend_part_pose(const PackedFloat32Array &p_pose, double p_weight) {
+	constexpr int N = 10; // position, rotation, scale
+	for (size_t k = 0; k < part_node_ids.size() && (int64_t)(k * N + N - 1) < p_pose.size(); k++) {
+		Node3D *node = Object::cast_to<Node3D>(ObjectDB::get_instance(part_node_ids[k]));
+		if (node == nullptr) {
+			continue;
+		}
+		const float *v = p_pose.ptr() + k * N;
+		const Vector3 p(v[0], v[1], v[2]);
+		const Vector3 sc(v[7], v[8], v[9]);
+		Quaternion q(v[3], v[4], v[5], v[6]);
+		if (!q.is_normalized()) {
+			q = q.length_squared() > 1e-8f ? q.normalized() : Quaternion();
+		}
+		if (p_weight >= 1.0) {
+			node->set_position(p);
+			node->set_quaternion(q);
+			node->set_scale(sc);
+		} else {
+			// (quaternion and scale set apart: set_quaternion() keeps the scale.)
+			node->set_position(node->get_position().lerp(p, (float)p_weight));
+			node->set_quaternion(node->get_quaternion().normalized().slerp(q, (float)p_weight));
+			node->set_scale(node->get_scale().lerp(sc, (float)p_weight));
+		}
+	}
+}
+
+void DensityBody3D::set_part_pose(const PackedFloat32Array &p_pose) {
+	blend_part_pose(p_pose, 1.0);
+}
+
+void DensityBody3D::reset_part_pose() {
+	for (size_t k = 0; k < part_node_ids.size(); k++) {
+		Node3D *node = Object::cast_to<Node3D>(ObjectDB::get_instance(part_node_ids[k]));
+		if (node != nullptr) {
+			node->set_transform(Transform3D());
+		}
+	}
+}
+
+void DensityBody3D::place_probes() {
+	probes_dirty = false;
+	local_offsets.clear();
+	local_radii.clear();
+	has_model_box = false;
+	// Every part's probes, where its joint has it: a share of about 96
+	// between them (each part's list is spread evenly from its start, so its
+	// first few cover it), more for bigger parts.
+	std::vector<float> reach(part_shapes.size(), 0.0f);
+	float total = 0.0f;
+	for (size_t k = 0; k < part_shapes.size(); k++) {
+		if (part_shapes[k].is_valid() && !part_shapes[k]->probes().empty()) {
+			Vector3 lo, hi;
+			part_shapes[k]->get_box(lo, hi);
+			reach[k] = (hi - lo).length() * posed_scale[k];
+			total += reach[k];
+		}
+	}
+	for (size_t k = 0; k < part_shapes.size(); k++) {
+		if (reach[k] <= 0.0f) {
+			continue;
+		}
+		const std::vector<Vector4> &list = part_shapes[k]->probes();
+		const size_t take = std::min(list.size(), part_shapes.size() == 1 ? list.size() : std::max<size_t>(8, (size_t)std::lround(96.0f * reach[k] / total)));
+		for (size_t i = 0; i < take; i++) {
+			const Vector4 &p = list[i];
+			const Vector3 at = posed[k].xform(Vector3(p.x, p.y, p.z));
+			local_offsets.push_back((at - com_local) * scale);
+			local_radii.push_back(p.w * posed_scale[k] * (float)scale);
+		}
+		Vector3 lo, hi;
+		part_shapes[k]->get_box(lo, hi, (float)part_shapes[k]->get_voxel_size());
+		for (int c = 0; c < 8; c++) {
+			const Vector3 q = posed[k].xform(Vector3((c & 1) ? hi.x : lo.x, (c & 2) ? hi.y : lo.y, (c & 4) ? hi.z : lo.z));
+			model_lo = has_model_box ? model_lo.min(q) : q;
+			model_hi = has_model_box ? model_hi.max(q) : q;
+			has_model_box = true;
+		}
+	}
+	finish_offsets();
+}
+
+std::vector<int> DensityBody3D::brush_parts(const Vector3 &p_local, float p_radius, bool p_adding) {
+	read_joints();
+	std::vector<int> list;
+	const int count = (int)part_shapes.size();
+	if (edit_part >= 0 && edit_part < count) {
+		list.push_back(edit_part);
+		return list;
+	}
+	if (p_adding || count == 1) {
+		int best = 0;
+		grid_density(p_local, &best);
+		list.push_back(best);
+		return list;
+	}
+	for (int k = 0; k < count; k++) {
+		if (part_shapes[k].is_null()) {
+			continue;
+		}
+		Vector3 lo, hi;
+		const float r = p_radius / posed_scale[k];
+		part_shapes[k]->get_box(lo, hi, r + DENSITY_CLAMP * (float)part_shapes[k]->get_voxel_size());
+		const Vector3 c = posed_inverse[k].xform(p_local);
+		if (c.distance_to(c.clamp(lo, hi)) <= 0.0f) {
+			list.push_back(k);
+		}
+	}
+	return list;
+}
+
+void DensityBody3D::own_copy() {
+	if (shape.is_valid() && !own_shape) {
+		shape = shape->duplicate_shape();
+		own_shape = true;
+		sync_parts();
+	}
 }
 
 uint64_t DensityBody3D::now_ms() {
@@ -269,31 +498,73 @@ void DensityBody3D::update_inertia() {
 	local_offsets.clear();
 	local_radii.clear();
 	Basis inertia = zero_basis();
-	if (shape.is_valid() && shape->get_key_count() > 0) {
-		const DensityShape *grid = shape.ptr();
-		// A grid: its solid's mass spread (key 0), its skin as probes.
-		shape_version = grid->get_version();
-		probe_frame = nearest_frame();
-		if (auto_material_properties) {
-			grid->physical_properties(mass, bounce, friction);
-			mass *= scale * scale * scale;
+	if (shape.is_valid()) {
+		sync_parts();
+		read_joints();
+		// A model: every part's solid, at rest, its mass spread (per unit
+		// mass, about the centroid); its skin as probes, where the joints
+		// have the parts now (place_probes()).
+		shape_version = shape->get_model_version();
+		double total = 0.0, bounce_sum = 0.0, friction_sum = 0.0;
+		Vector3 weighted;
+		struct Piece {
+			double mass;
+			Vector3 centroid;
+			Basis unit; // per unit mass, about its centroid, the body's axes
+		};
+		std::vector<Piece> pieces;
+		for (int k = 0; k < (int)part_shapes.size(); k++) {
+			const DensityShape *grid = part_shapes[k].ptr();
+			if (grid == nullptr || (k > 0 && grid->is_empty())) {
+				continue;
+			}
+			const Transform3D rest = shape->get_part_rest_transform(k);
+			const double s = transform_scale(rest);
+			double m, b, f;
+			grid->physical_properties(m, b, f);
+			m *= s * s * s;
+			Vector3 c;
+			Basis unit;
+			grid->mass_properties(c, unit);
+			const Basis r = rest.basis.orthonormalized();
+			pieces.push_back({ m, rest.xform(c), r * unit * r.transposed() * (float)(s * s) });
+			total += m;
+			bounce_sum += b * m;
+			friction_sum += f * m;
+			weighted += rest.xform(c) * (float)m;
 		}
-		Vector3 centroid;
-		Basis unit;
-		grid->mass_properties(centroid, unit);
+		if (pieces.empty() || total <= 0.0) {
+			pieces.push_back({ 1.0, Vector3(), Basis() });
+			total = 1.0;
+		}
+		const Vector3 centroid = weighted / (float)total;
+		Basis unit = zero_basis();
+		for (const Piece &piece : pieces) {
+			const double w = piece.mass / total;
+			const Vector3 d = piece.centroid - centroid; // parallel axis
+			for (int a = 0; a < 3; a++) {
+				for (int b = 0; b < 3; b++) {
+					unit.rows[a][b] += w * (piece.unit.rows[a][b] + (a == b ? d.length_squared() : 0.0) - d[a] * d[b]);
+				}
+			}
+		}
+		if (auto_material_properties) {
+			mass = std::max(total, 0.01) * scale * scale * scale;
+			bounce = bounce_sum / total;
+			friction = friction_sum / total;
+		}
 		com_local = auto_center_of_mass ? centroid : center_of_mass;
-		const Vector3 shift = (centroid - com_local) * scale; // parallel axis
+		const Vector3 shift = (centroid - com_local) * scale;
 		for (int a = 0; a < 3; a++) {
 			for (int b = 0; b < 3; b++) {
 				inertia.rows[a][b] = mass * (unit.rows[a][b] * scale * scale + (a == b ? shift.length_squared() : 0.0) - shift[a] * shift[b]);
 			}
 		}
-		for (const Vector4 &p : grid->probes(probe_frame)) {
-			local_offsets.push_back((Vector3(p.x, p.y, p.z) - com_local) * scale);
-			local_radii.push_back(p.w * (float)scale);
-		}
-		probe_data_version = grid->frame_version(probe_frame);
-	} else {
+		place_probes();
+		inverse_inertia_local = std::abs(inertia.determinant()) > 1e-12 ? inertia.inverse() : Basis();
+		return;
+	}
+	{
 		com_local = center_of_mass;
 		double total = 0.0;
 		for (int i = 0; i < (int)spheres.size(); i++) {
@@ -319,6 +590,7 @@ void DensityBody3D::update_inertia() {
 	finish_offsets();
 	inverse_inertia_local = std::abs(inertia.determinant()) > 1e-12 ? inertia.inverse() : Basis();
 }
+
 
 void DensityBody3D::finish_offsets() {
 	// Group by octant (stored together, so a group is a range).
@@ -387,6 +659,11 @@ void DensityBody3D::begin_step(bool p_teleports) {
 	rotation = t.basis.orthonormalized();
 	if (inertia_dirty || shape_changed()) {
 		update_inertia();
+	} else if (shape.is_valid()) {
+		read_joints();
+		if (probes_dirty) {
+			place_probes(); // (the joints moved the parts)
+		}
 	}
 	com = t.origin + rotation.xform(com_local * scale);
 	place_spheres();
@@ -682,16 +959,54 @@ void DensityBody3D::sleep_islands(const std::vector<DensityBody3D *> &p_bodies) 
 }
 
 void DensityBody3D::step_all(SculptTerrain *p_terrain, double p_delta, const Vector3 &p_gravity) {
-	std::vector<DensityBody3D *> bodies;
-	for (DensityBody3D *b : all()) {
-		if (b->is_inside_tree() && (!b->spheres.is_empty() || b->shape.is_valid())) {
-			bodies.push_back(b);
-		}
-	}
-	if (bodies.empty() || p_delta <= 0.0) {
+	if (p_delta <= 0.0) {
 		return;
 	}
-	next_blend_tick();
+	// Simulation detail: bodies near the camera are stepped every physics
+	// frame, farther ones every 2nd, 4th or 8th (each on its own turn, so
+	// they don't all land on the same frame) by the time since their last
+	// step. A world's creatures, mostly far off, cost as much as the near
+	// ones did: ~0.15 ms each a step (an Intel i5-4570), 52 of them about
+	// half of every frame. Bodies stepped on different strides don't touch
+	// each other that frame, but they're hundreds of voxels apart.
+	static uint64_t step_number = 0;
+	step_number++;
+	Vector3 view;
+	const bool has_view = p_terrain != nullptr && p_terrain->get_view_point(view);
+	std::map<int, std::vector<DensityBody3D *>> due; // by frames since last stepped
+	for (DensityBody3D *b : all()) {
+		if (!b->is_inside_tree() || (b->spheres.is_empty() && !b->shape.is_valid())) {
+			continue;
+		}
+		int stride = 1;
+		if (has_view && !b->freeze) {
+			const double d = b->get_global_position().distance_to(view) - b->bound;
+			stride = d < LOD_NEAR ? 1 : d < 2.5 * LOD_NEAR ? 2 : d < 6.0 * LOD_NEAR ? 4 : 8;
+		}
+		b->lod_frames++;
+		const uint64_t turn = ((uint64_t)b->get_instance_id() * 2654435761ull) >> 16;
+		if ((step_number + turn) % stride == 0 || b->lod_frames >= stride) {
+			due[b->lod_frames].push_back(b);
+		}
+	}
+	for (auto &[frames, bodies] : due) {
+		for (DensityBody3D *b : bodies) {
+			if (frames > 1) {
+				// (Forces last a frame: what was applied over the frames
+				// skipped, averaged over them.)
+				b->force /= (real_t)frames;
+				b->torque /= (real_t)frames;
+			}
+			b->lod_frames = 0;
+		}
+		step_group(p_terrain, bodies, p_delta * frames, p_gravity);
+	}
+}
+
+void DensityBody3D::step_group(SculptTerrain *p_terrain, std::vector<DensityBody3D *> &bodies, double p_delta, const Vector3 &p_gravity) {
+	if (bodies.empty()) {
+		return;
+	}
 	for (DensityBody3D *b : bodies) {
 		// A sleeper keeps the contacts it fell asleep with: it is still
 		// lying on that ground (scripts asking "am I on the ground?" see it).
@@ -790,13 +1105,8 @@ void DensityBody3D::step_all(SculptTerrain *p_terrain, double p_delta, const Vec
 				// p_into's grid box (its own space), grown by a voxel: beyond it
 				// there's only air, so a probe clear of it by more than its radius
 				// needs no density lookup.
-				const bool boxed = p_into->shape.is_valid() && p_into->shape->get_key_count() > 0;
-				Vector3 box_lo, box_hi;
-				if (boxed) {
-					const float vs = (float)p_into->shape->get_voxel_size();
-					box_lo = p_into->shape->get_origin() - Vector3(vs, vs, vs);
-					box_hi = p_into->shape->get_origin() + Vector3(p_into->shape->get_size() - Vector3i(1, 1, 1)) * vs + Vector3(vs, vs, vs);
-				}
+				const bool boxed = p_into->shape.is_valid() && p_into->has_model_box;
+				const Vector3 box_lo = p_into->model_lo, box_hi = p_into->model_hi;
 				double deepest = 0.0;
 				Vector3 deepest_normal;
 				for (const SphereGroup &g : p_from->groups) {
@@ -986,63 +1296,11 @@ Vector3 DensityBody3D::to_local(const Vector3 &p_point) const {
 
 void DensityBody3D::set_shape(const Ref<DensityShape> &p_shape) {
 	shape = p_shape;
-	shown_tick = 0;
 	own_shape = false; // shared until sculpted
 	inertia_dirty = true;
+	shape_version = -1;
+	sync_parts();
 	wake();
-}
-
-void DensityBody3D::set_pose(double p_value) {
-	pose = std::max(p_value, 0.0);
-	shown_tick = 0;
-	// A new nearest key's probes: the next step picks them up (shape_changed()).
-}
-
-void DensityBody3D::set_key_weights(const PackedFloat32Array &p_weights) {
-	key_weights = p_weights;
-	shown_tick = 0;
-}
-
-void DensityBody3D::set_key_weight(int p_key, double p_weight) {
-	ERR_FAIL_COND(p_key < 0 || p_key > 4096);
-	if (p_key >= key_weights.size()) {
-		if (p_weight == 0.0) {
-			return;
-		}
-		key_weights.resize(p_key + 1); // (new ones 0)
-	}
-	key_weights.set(p_key, (float)p_weight);
-	shown_tick = 0;
-}
-
-double DensityBody3D::get_key_weight(int p_key) const {
-	return p_key >= 0 && p_key < key_weights.size() ? key_weights[p_key] : 0.0;
-}
-
-bool DensityBody3D::_set(const StringName &p_name, const Variant &p_value) {
-	const String name = p_name;
-	if (!name.begins_with("key_weight/")) {
-		return false;
-	}
-	set_key_weight((int)name.get_slicec('/', 1).to_int(), (double)p_value);
-	return true;
-}
-
-bool DensityBody3D::_get(const StringName &p_name, Variant &r_ret) const {
-	const String name = p_name;
-	if (!name.begins_with("key_weight/")) {
-		return false;
-	}
-	r_ret = get_key_weight((int)name.get_slicec('/', 1).to_int());
-	return true;
-}
-
-void DensityBody3D::_get_property_list(List<PropertyInfo> *p_list) const {
-	// One per key (saved as key_weights).
-	const int keys = shape.is_valid() ? shape->get_key_count() : 0;
-	for (int k = 0; k < keys; k++) {
-		p_list->push_back(PropertyInfo(Variant::FLOAT, vformat("key_weight/%d", k), PROPERTY_HINT_RANGE, "-1,2,0.001", PROPERTY_USAGE_EDITOR));
-	}
 }
 
 void DensityBody3D::set_auto_material_properties(bool p_value) {
@@ -1051,13 +1309,10 @@ void DensityBody3D::set_auto_material_properties(bool p_value) {
 }
 
 Array DensityBody3D::split_disconnected() {
-	if (shape.is_null()) {
-		return Array();
+	if (shape.is_null() || shape->has_parts()) {
+		return Array(); // (a model of parts stays whole)
 	}
-	if (!own_shape) {
-		shape = shape->duplicate_shape();
-		own_shape = true;
-	}
+	own_copy();
 	const Array parts = shape->split_parts();
 	if (!parts.is_empty()) {
 		inertia_dirty = true;
@@ -1077,9 +1332,8 @@ double DensityBody3D::distance_at(const Vector3 &p_point, Vector3 &r_normal) {
 	}
 	if (shape.is_valid()) {
 		const Vector3 local = to_local(p_point);
-		const DensityShape::Blend &b = get_blend();
-		r_normal = rotation.xform(shape->get_blend_normal(local, b));
-		return shape->get_blend_density(local, b) * scale;
+		r_normal = rotation.xform(grid_normal(local));
+		return grid_density(local) * scale;
 	}
 	if (capsule_radius > 0.0) {
 		Vector3 d;
@@ -1106,8 +1360,7 @@ double DensityBody3D::density_at(const Vector3 &p_point) {
 		begin_step(false);
 	}
 	if (shape.is_valid()) {
-		const Vector3 local = to_local(p_point);
-		return shape->get_blend_density(local, get_blend()) * scale;
+		return grid_density(to_local(p_point)) * scale;
 	}
 	if (capsule_radius > 0.0) {
 		Vector3 d;
@@ -1138,40 +1391,89 @@ Vector3 DensityBody3D::normal_at(const Vector3 &p_point) {
 }
 
 double DensityBody3D::get_density_at(const Vector3 &p_point) {
+	read_joints(); // (a script may have just turned one)
 	return density_at(p_point);
+}
+
+int DensityBody3D::get_material_at(const Vector3 &p_point) {
+	if (shape.is_null()) {
+		return material;
+	}
+	if (!stepped || inertia_dirty || shape_changed()) {
+		begin_step(false);
+	}
+	read_joints();
+	const Vector3 local = to_local(p_point);
+	int part = 0;
+	grid_density(local, &part);
+	return part < (int)part_shapes.size() && part_shapes[part].is_valid() ? part_shapes[part]->get_material_at(posed_inverse[part].xform(local)) : -1;
 }
 
 double DensityBody3D::get_bound_radius() {
 	if (!stepped || inertia_dirty || shape_changed()) {
 		begin_step(false);
 	}
-	return bound;
+	if (shape.is_null()) {
+		return bound;
+	}
+	// The probes (and `bound` from them) are made again at most every 100 ms
+	// while it's sculpted, and are a thinned few of its skin: a bump just
+	// built out may not be among them. Drawing and aiming at it go by every
+	// part's solid as it is now (a sphere round each, cached per edit).
+	read_joints();
+	float reach = bound;
+	for (size_t k = 0; k < part_shapes.size() && k < posed.size(); k++) {
+		if (part_shapes[k].is_null()) {
+			continue;
+		}
+		const Vector4 sphere = part_shapes[k]->solid_sphere();
+		if (sphere.w >= 0.0f) {
+			const Vector3 c = posed[k].xform(Vector3(sphere.x, sphere.y, sphere.z));
+			reach = std::max(reach, (float)(((c - com_local).length() + sphere.w * posed_scale[k]) * scale));
+		}
+	}
+	return reach;
 }
 
 bool DensityBody3D::apply_brush(const Vector3 &p_center, double p_radius, double p_strength, int p_mode, int p_material) {
 	if (shape.is_null()) {
 		return false;
 	}
-	if (!own_shape) {
-		shape = shape->duplicate_shape();
-		own_shape = true;
-	}
+	own_copy();
+	read_joints();
 	const Transform3D t = get_global_transform();
 	const double s = std::max((double)t.basis.get_column(0).length(), 1e-6);
 	const Transform3D inv = t.affine_inverse();
 	const Vector3 local = inv.xform(p_center);
-	// The brush's settings in the shape's grid (its units: voxel_size).
-	DensityShape::BrushLocal &b = shape->brush_local;
-	const float vs = (float)shape->get_voxel_size();
-	const Vector3 origin = shape->get_origin();
-	b.plane_set = flatten_plane_set;
-	if (flatten_plane_set) {
-		b.plane_point = (inv.xform(flatten_point) - origin) / vs;
-		b.plane_normal = inv.basis.xform(flatten_normal).normalized();
+	if (assign_part >= 0) {
+		// Cutting it into parts: what the brush is on joins that part.
+		const bool moved = shape->assign_to_part(local, p_radius / s, assign_part, posed);
+		if (moved) {
+			inertia_dirty = true;
+			wake();
+		}
+		return moved;
 	}
-	b.clone_offset = inv.basis.xform(brush_options().clone_offset) / vs;
-	b.stroke_direction = inv.basis.xform(brush_options().stroke_direction);
-	const bool any = shape->apply_brush(local, p_radius / s, p_strength / s, p_mode, p_material, edit_key, pose, key_weights);
+	enum { ADD = 0, INFLATE = 5, LAYER = 7, CLAY = 8, CLONE = 9 };
+	const bool adding = p_mode == ADD || p_mode == CLONE || ((p_mode == INFLATE || p_mode == LAYER || p_mode == CLAY) && p_strength > 0.0);
+	bool any = false;
+	for (int k : brush_parts(local, (float)(p_radius / s), adding)) {
+		DensityShape *grid = part_shapes[k].ptr();
+		// The brush in the part's space (its grid's units: voxel_size).
+		const Transform3D to_part = posed_inverse[k] * inv;
+		const float ks = (float)s * posed_scale[k];
+		DensityShape::BrushLocal &b = grid->brush_local;
+		const float vs = (float)grid->get_voxel_size();
+		const Vector3 origin = grid->get_origin();
+		b.plane_set = flatten_plane_set;
+		if (flatten_plane_set) {
+			b.plane_point = (to_part.xform(flatten_point) - origin) / vs;
+			b.plane_normal = to_part.basis.xform(flatten_normal).normalized();
+		}
+		b.clone_offset = to_part.basis.xform(brush_options().clone_offset) / vs;
+		b.stroke_direction = to_part.basis.xform(brush_options().stroke_direction);
+		any |= grid->apply_brush(to_part.xform(p_center), p_radius / ks, p_strength / ks, p_mode, p_material);
+	}
 	if (any) {
 		// (Its mass and probes follow the edit when shape_changed() says:
 		// not made again every dab, which was most of the lag brushing it.)
@@ -1184,37 +1486,43 @@ bool DensityBody3D::paint_color(const Vector3 &p_center, double p_radius, const 
 	if (shape.is_null()) {
 		return false;
 	}
-	if (!own_shape) {
-		shape = shape->duplicate_shape();
-		own_shape = true;
-	}
+	own_copy();
 	const Transform3D t = get_global_transform();
 	const double s = std::max((double)t.basis.get_column(0).length(), 1e-6);
-	const Vector3 local = t.affine_inverse().xform(p_center);
-	return shape->paint_color(local, p_radius / s, p_color, p_opacity, p_hardness, pose, key_weights, p_scatter, p_seed);
+	const Transform3D inv = t.affine_inverse();
+	bool any = false;
+	for (int k : brush_parts(inv.xform(p_center), (float)(p_radius / s), false)) {
+		const float ks = (float)s * posed_scale[k];
+		any |= part_shapes[k]->paint_color((posed_inverse[k] * inv).xform(p_center), p_radius / ks, p_color, p_opacity, p_hardness, p_scatter, p_seed);
+	}
+	return any;
 }
 
 int DensityBody3D::paint_fill(const Vector3 &p_center, double p_threshold, int p_material, const Color &p_color, double p_opacity, double p_scatter, int p_seed) {
 	if (shape.is_null()) {
 		return 0;
 	}
-	if (!own_shape) {
-		shape = shape->duplicate_shape();
-		own_shape = true;
+	own_copy();
+	const Transform3D inv = get_global_transform().affine_inverse();
+	const std::vector<int> list = brush_parts(inv.xform(p_center), 0.0f, true); // (the part it's on)
+	if (list.empty()) {
+		return 0;
 	}
-	const Vector3 local = get_global_transform().affine_inverse().xform(p_center);
-	return shape->paint_fill(local, p_threshold, p_material, p_color, p_opacity, p_scatter, p_seed, pose, key_weights);
+	const int k = list[0];
+	return part_shapes[k]->paint_fill((posed_inverse[k] * inv).xform(p_center), p_threshold, p_material, p_color, p_opacity, p_scatter, p_seed);
 }
 
 void DensityBody3D::begin_grab() {
 	if (shape.is_null()) {
 		return;
 	}
-	if (!own_shape) {
-		shape = shape->duplicate_shape();
-		own_shape = true;
+	own_copy();
+	read_joints();
+	for (const Ref<DensityShape> &grid : part_shapes) {
+		if (grid.is_valid()) {
+			grid->begin_grab();
+		}
 	}
-	shape->begin_grab();
 }
 
 bool DensityBody3D::warp(const Vector3 &p_center, const Vector3 &p_delta, double p_radius, bool p_grab) {
@@ -1225,52 +1533,59 @@ bool DensityBody3D::warp(const Vector3 &p_center, const Vector3 &p_delta, double
 }
 
 bool DensityBody3D::warp_copies(const PackedVector3Array &p_centers, const PackedVector3Array &p_deltas, double p_radius, bool p_grab) {
-	if (shape.is_null()) {
+	if (shape.is_null() || p_centers.is_empty()) {
 		return false;
 	}
-	if (!own_shape) {
-		shape = shape->duplicate_shape();
-		own_shape = true;
-	}
+	own_copy();
 	const Transform3D t = get_global_transform();
 	const Transform3D inv = t.affine_inverse();
 	const double s = std::max((double)t.basis.get_column(0).length(), 1e-6);
-	std::vector<Vector3> centers, deltas;
-	for (int64_t i = 0; i < std::min(p_centers.size(), p_deltas.size()); i++) {
-		centers.push_back(inv.xform(p_centers[i]));
-		deltas.push_back(inv.basis.xform(p_deltas[i]));
+	float reach = (float)(p_radius / s);
+	for (int64_t i = 0; i < p_deltas.size(); i++) {
+		reach = std::max(reach, (float)(p_radius / s) + (float)(p_deltas[i].length() / s));
 	}
-	const bool any = shape->warp(centers, deltas, p_radius / s, p_grab, edit_key, pose, key_weights);
-	(void)any; // (mass and probes: as for apply_brush())
-	return any;
+	bool any = false;
+	for (int k : brush_parts(inv.xform(p_centers[0]), reach, false)) {
+		const Transform3D to_part = posed_inverse[k] * inv;
+		std::vector<Vector3> centers, deltas;
+		for (int64_t i = 0; i < std::min(p_centers.size(), p_deltas.size()); i++) {
+			centers.push_back(to_part.xform(p_centers[i]));
+			deltas.push_back(to_part.basis.xform(p_deltas[i]));
+		}
+		any |= part_shapes[k]->warp(centers, deltas, p_radius / (s * posed_scale[k]), p_grab);
+	}
+	return any; // (mass and probes: as for apply_brush())
 }
 
 bool DensityBody3D::twist(const PackedVector3Array &p_centers, const Array &p_bases, double p_radius) {
-	if (shape.is_null()) {
+	if (shape.is_null() || p_centers.is_empty()) {
 		return false;
 	}
-	if (!own_shape) {
-		shape = shape->duplicate_shape();
-		own_shape = true;
-	}
+	own_copy();
 	const Transform3D t = get_global_transform();
 	const Transform3D inv = t.affine_inverse();
 	const double s = std::max((double)t.basis.get_column(0).length(), 1e-6);
-	std::vector<Vector3> centers;
-	std::vector<Basis> bases;
-	for (int64_t i = 0; i < std::min<int64_t>(p_centers.size(), p_bases.size()); i++) {
-		centers.push_back(inv.xform(p_centers[i]));
-		const Basis b = p_bases[i];
-		bases.push_back(inv.basis * b * t.basis); // (the same turn and scale, about the body's axes)
+	bool any = false;
+	for (int k : brush_parts(inv.xform(p_centers[0]), (float)(p_radius / s) * 1.5f, false)) {
+		const Transform3D to_part = posed_inverse[k] * inv;
+		const Transform3D from_part = t * posed[k];
+		std::vector<Vector3> centers;
+		std::vector<Basis> bases;
+		for (int64_t i = 0; i < std::min<int64_t>(p_centers.size(), p_bases.size()); i++) {
+			centers.push_back(to_part.xform(p_centers[i]));
+			const Basis b = p_bases[i];
+			bases.push_back(to_part.basis * b * from_part.basis); // (the same turn and scale, about the part's axes)
+		}
+		any |= part_shapes[k]->twist(centers, bases, p_radius / (s * posed_scale[k]));
 	}
-	const bool any = shape->twist(centers, bases, p_radius / s, edit_key, pose, key_weights);
-	(void)any; // (mass and probes: as for apply_brush())
-	return any;
+	return any; // (mass and probes: as for apply_brush())
 }
 
 void DensityBody3D::end_grab() {
-	if (shape.is_valid()) {
-		shape->end_grab();
+	for (const Ref<DensityShape> &grid : part_shapes) {
+		if (grid.is_valid()) {
+			grid->end_grab();
+		}
 	}
 	inertia_dirty = true;
 	wake();
@@ -1279,6 +1594,12 @@ void DensityBody3D::end_grab() {
 Variant DensityBody3D::raycast(const Vector3 &p_from, const Vector3 &p_direction, double p_max_distance) {
 	if (p_direction.length_squared() < 1e-12f || (spheres.is_empty() && shape.is_null())) {
 		return Variant();
+	}
+	if (shape.is_valid()) {
+		read_joints(); // (a script may have just turned one)
+		if (probes_dirty) {
+			begin_step(false); // (its reach, for the bounds below)
+		}
 	}
 	const Vector3 dir = p_direction.normalized();
 	const double radius = get_bound_radius() + 0.5;
@@ -1377,16 +1698,24 @@ void DensityBody3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_global_center_of_mass"), &DensityBody3D::get_global_center_of_mass);
 	ClassDB::bind_method(D_METHOD("set_shape", "shape"), &DensityBody3D::set_shape);
 	ClassDB::bind_method(D_METHOD("get_shape"), &DensityBody3D::get_shape);
-	ClassDB::bind_method(D_METHOD("set_pose", "pose"), &DensityBody3D::set_pose);
-	ClassDB::bind_method(D_METHOD("get_pose"), &DensityBody3D::get_pose);
-	ClassDB::bind_method(D_METHOD("set_key_weights", "weights"), &DensityBody3D::set_key_weights);
-	ClassDB::bind_method(D_METHOD("get_key_weights"), &DensityBody3D::get_key_weights);
-	ClassDB::bind_method(D_METHOD("set_key_weight", "key", "weight"), &DensityBody3D::set_key_weight);
-	ClassDB::bind_method(D_METHOD("get_key_weight", "key"), &DensityBody3D::get_key_weight);
+	ClassDB::bind_method(D_METHOD("get_part_count"), &DensityBody3D::get_part_count);
+	ClassDB::bind_method(D_METHOD("get_part_node", "part"), &DensityBody3D::get_part_node);
+	ClassDB::bind_method(D_METHOD("find_part", "name"), &DensityBody3D::find_part);
+	ClassDB::bind_method(D_METHOD("get_part_transform", "part"), &DensityBody3D::get_part_transform);
+	ClassDB::bind_method(D_METHOD("get_part_frame", "part"), &DensityBody3D::get_part_frame);
+	ClassDB::bind_method(D_METHOD("get_part_pose"), &DensityBody3D::get_part_pose);
+	ClassDB::bind_method(D_METHOD("set_part_pose", "pose"), &DensityBody3D::set_part_pose);
+	ClassDB::bind_method(D_METHOD("blend_part_pose", "pose", "weight"), &DensityBody3D::blend_part_pose);
+	ClassDB::bind_method(D_METHOD("reset_part_pose"), &DensityBody3D::reset_part_pose);
+	ClassDB::bind_method(D_METHOD("get_material_at", "position"), &DensityBody3D::get_material_at);
 	ClassDB::bind_method(D_METHOD("set_auto_center_of_mass", "enabled"), &DensityBody3D::set_auto_center_of_mass);
 	ClassDB::bind_method(D_METHOD("is_auto_center_of_mass"), &DensityBody3D::is_auto_center_of_mass);
-	ClassDB::bind_method(D_METHOD("set_edit_key", "key"), &DensityBody3D::set_edit_key);
-	ClassDB::bind_method(D_METHOD("get_edit_key"), &DensityBody3D::get_edit_key);
+	ClassDB::bind_method(D_METHOD("set_edit_part", "part"), &DensityBody3D::set_edit_part);
+	ClassDB::bind_method(D_METHOD("get_edit_part"), &DensityBody3D::get_edit_part);
+	ClassDB::bind_method(D_METHOD("set_assign_part", "part"), &DensityBody3D::set_assign_part);
+	ClassDB::bind_method(D_METHOD("get_assign_part"), &DensityBody3D::get_assign_part);
+	ClassDB::bind_method(D_METHOD("set_highlighted_part", "part"), &DensityBody3D::set_highlighted_part);
+	ClassDB::bind_method(D_METHOD("get_highlighted_part"), &DensityBody3D::get_highlighted_part);
 	ClassDB::bind_method(D_METHOD("apply_brush", "center", "radius", "strength", "mode", "material"), &DensityBody3D::apply_brush, DEFVAL(-1));
 	ClassDB::bind_method(D_METHOD("set_flatten_plane", "point", "normal"), &DensityBody3D::set_flatten_plane);
 	ClassDB::bind_method(D_METHOD("clear_flatten_plane"), &DensityBody3D::clear_flatten_plane);
@@ -1412,9 +1741,9 @@ void DensityBody3D::_bind_methods() {
 
 	ADD_GROUP("Shape", "");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "shape", PROPERTY_HINT_RESOURCE_TYPE, "DensityShape"), "set_shape", "get_shape");
-	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "pose", PROPERTY_HINT_RANGE, "0,64,0.001,or_greater"), "set_pose", "get_pose");
-	ADD_PROPERTY(PropertyInfo(Variant::PACKED_FLOAT32_ARRAY, "key_weights", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_STORAGE), "set_key_weights", "get_key_weights");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "edit_key", PROPERTY_HINT_RANGE, "-1,64,1,or_greater"), "set_edit_key", "get_edit_key");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "edit_part", PROPERTY_HINT_RANGE, "-1,16,1", PROPERTY_USAGE_NONE), "set_edit_part", "get_edit_part");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "assign_part", PROPERTY_HINT_RANGE, "-1,16,1", PROPERTY_USAGE_NONE), "set_assign_part", "get_assign_part");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "highlighted_part", PROPERTY_HINT_RANGE, "-1,16,1", PROPERTY_USAGE_NONE), "set_highlighted_part", "get_highlighted_part");
 	ADD_PROPERTY(PropertyInfo(Variant::PACKED_VECTOR4_ARRAY, "spheres"), "set_spheres", "get_spheres");
 	ADD_GROUP("Physics", "");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "mass", PROPERTY_HINT_RANGE, "0.001,1000,0.001,or_greater"), "set_mass", "get_mass");

@@ -275,6 +275,22 @@ void SculptTerrain::set_prepass_material(const Ref<ShaderMaterial> &p_material) 
 	bind_material();
 }
 
+void SculptTerrain::set_body_material(const Ref<ShaderMaterial> &p_material) {
+	body_material = p_material;
+	bind_material();
+	if (body_material.is_valid() && body_atlas.is_valid()) {
+		body_material->set_shader_parameter("body_atlas", body_atlas);
+	}
+}
+
+void SculptTerrain::set_body_parameter(const StringName &p_name, const Variant &p_value) {
+	for (const Ref<ShaderMaterial> &m : { material, body_material }) {
+		if (m.is_valid()) {
+			m->set_shader_parameter(p_name, p_value);
+		}
+	}
+}
+
 void SculptTerrain::set_extra_materials(const Array &p_materials) {
 	extra_materials = p_materials;
 	bind_material();
@@ -282,7 +298,7 @@ void SculptTerrain::set_extra_materials(const Array &p_materials) {
 
 std::vector<Ref<ShaderMaterial>> SculptTerrain::clip_materials() const {
 	std::vector<Ref<ShaderMaterial>> list;
-	for (const Ref<ShaderMaterial> &m : { material, prepass_material }) {
+	for (const Ref<ShaderMaterial> &m : { material, prepass_material, body_material }) {
 		if (m.is_valid()) {
 			list.push_back(m);
 		}
@@ -342,19 +358,20 @@ bool SculptTerrain::open_world() {
 	island_settings = world.get_settings(); // a saved world keeps its own
 	const int64_t opened_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
 	clipmap.configure(clip_size, clip_levels);
-	clip_texture.unref();
-	// Create the texture now (empty), while the game is loading: creating it
-	// later means uploading all of it in one frame. Layer l * clip_size + z
-	// is slice z of level l.
+	// The page pool and table now (empty), while the game is loading:
+	// making them later means a frame that does it all at once.
 	{
-		TypedArray<Image> layers;
-		layers.resize(clip_size * clip_levels);
-		const Ref<Image> blank = Image::create_empty(clip_size, clip_size, false, Image::FORMAT_RGBA8); // see upload_level()
-		for (int i = 0; i < clip_size * clip_levels; i++) {
-			layers[i] = blank;
-		}
-		clip_texture.instantiate();
-		clip_texture->create_from_images(layers);
+		clip_pool.unref();
+		pool_layers = 0;
+		pool_free.clear();
+		pool_regrown = false;
+		const int pages = clipmap.get_pages();
+		page_layer.assign(clip_levels, std::vector<int32_t>((size_t)pages * pages * pages, PAGE_AIR));
+		page_table_image = Image::create_empty(pages * pages, pages * clip_levels, false, Image::FORMAT_RG8);
+		page_table_image->fill(Color(0, 0, 0, 0)); // (all far air until uploaded)
+		page_table = ImageTexture::create_from_image(page_table_image);
+		page_table_dirty = false;
+		grow_pool();
 	}
 	// Brick distances of all levels: layer l * bricks + z holds slice z of level l.
 	const int nb = clipmap.get_brick_count();
@@ -426,6 +443,8 @@ void SculptTerrain::update_view(const Vector3 &p_camera_position, bool p_wait) {
 	if (!opened) {
 		return;
 	}
+	view_point = p_camera_position;
+	has_view_point = true;
 	// This frame's brush dabs (applied before this call) into the slowest.
 	for (int i = 0; i < BRUSH_PART_COUNT; i++) {
 		brush_max_ms[i] = std::max(brush_max_ms[i], brush_frame_ms[i]);
@@ -462,6 +481,12 @@ void SculptTerrain::update_view(const Vector3 &p_camera_position, bool p_wait) {
 		for (int l = 0; l < clipmap.get_level_count(); l++) {
 			changed |= upload_level(l, deadline, uploaded, priority);
 		}
+	}
+	pool_regrown = false;
+	if (page_table_dirty && page_table.is_valid()) {
+		// (Tiny: a few KB. With the pages it points to, before they're drawn.)
+		page_table->update(page_table_image);
+		page_table_dirty = false;
 	}
 	{
 		const auto before = std::chrono::steady_clock::now();
@@ -507,9 +532,7 @@ bool SculptTerrain::upload_level(int p_level, std::chrono::steady_clock::time_po
 		return false;
 	}
 	const int n = clipmap.get_size();
-	const int64_t layer_texels = (int64_t)n * n;
-	Ref<Texture2DArray> &texture = clip_texture;
-	const int first_layer = p_level * n; // (this level's slices in it)
+	const int pages = clipmap.get_pages();
 	bool changed = false;
 	// Brick distances are tiny, but a layer is a call of its own: only the
 	// changed ones go up.
@@ -521,8 +544,11 @@ bool SculptTerrain::upload_level(int p_level, std::chrono::steady_clock::time_po
 	};
 	const int nb = clipmap.get_brick_count();
 	const int64_t brick_layer_bytes = (int64_t)nb * nb;
+	if (level.page_dirty.size() != (size_t)pages * pages * pages) {
+		level.page_dirty.assign((size_t)pages * pages * pages, 1);
+	}
 	auto any_layer_dirty = [&]() {
-		return std::any_of(level.layer_dirty.begin(), level.layer_dirty.end(), [](uint8_t d) { return d != 0; });
+		return std::any_of(level.page_dirty.begin(), level.page_dirty.end(), [](uint8_t d) { return d != 0; });
 	};
 	// Brick distances: the least of old and new while texels are still
 	// going up (see Clipmap::Level::bricks_gpu), exact otherwise.
@@ -539,7 +565,7 @@ bool SculptTerrain::upload_level(int p_level, std::chrono::steady_clock::time_po
 			uint8_t *gpu = &level.bricks_gpu[(size_t)z * brick_layer_bytes];
 			const uint8_t *now = &level.bricks[(size_t)z * brick_layer_bytes];
 			for (int64_t i = 0; i < brick_layer_bytes; i++) {
-				gpu[i] = p_conservative ? std::min(gpu[i], now[i]) : now[i];
+				gpu[i] = p_conservative ? Clipmap::conservative(gpu[i], now[i]) : now[i];
 			}
 			std::memcpy(bytes.ptrw(), gpu, brick_layer_bytes);
 			brick_texture->update_layer(Image::create_from_data(nb, nb, false, Image::FORMAT_R8, bytes), p_level * nb + z);
@@ -554,56 +580,96 @@ bool SculptTerrain::upload_level(int p_level, std::chrono::steady_clock::time_po
 		level.bricks_conservative |= pending;
 	}
 	lap(upload_ms[UPLOAD_BRICKS]);
-	// Changed layers go up a batch at a time: packed side by side on worker
-	// threads, then handed to the GPU here, until the frame's time is used
-	// up (always at least one batch a frame, so a move gets done). Level 0's
-	// first contents go up at once so there is something to see.
-	const bool unlimited = p_level == 0 && !level.published;
+	// Changed pages go up a batch at a time: packed side by side on worker
+	// threads (and looked over: one of only far air or far rock needs no
+	// layer), then handed to the GPU here, until the frame's time is used up
+	// (always at least one batch a frame, so a move gets done). Level 0's
+	// first contents go up at once so there is something to see; so does
+	// everything after the pool has grown (its layers came back blank).
+	const bool unlimited = (p_level == 0 && !level.published) || pool_regrown;
+	std::vector<int> dirty;
+	for (int i = 0; i < (int)level.page_dirty.size(); i++) {
+		if (level.page_dirty[i] >= p_min_priority) {
+			dirty.push_back(i);
+		}
+	}
+	// First every changed page looked over (side by side, reading only):
+	// one of nothing but far air or far rock (most of what a move brings in)
+	// is settled at once, an entry in the table; only those with surface are
+	// packed and go up, as the frame's time allows. (Packing each before
+	// knowing made a move several times the work it was with whole slices:
+	// levels lagged behind a moving camera, detail popping in and out.)
+	std::vector<int32_t> dirty_kind(dirty.size());
+	if (!dirty.empty()) {
+		WorkerPool::get().run((int)dirty.size(), [&](int i) {
+			dirty_kind[i] = page_kind(p_level, dirty[i]);
+		});
+	}
+	std::vector<int> todo;
+	for (size_t i = 0; i < dirty.size(); i++) {
+		const int index = dirty[i];
+		if (dirty_kind[i] == 0) {
+			todo.push_back(index);
+			continue;
+		}
+		int32_t &slot = page_layer[p_level][index];
+		if (slot >= 0) {
+			pool_free.push_back(slot);
+		}
+		if (slot != dirty_kind[i]) {
+			set_page_entry(p_level, index, dirty_kind[i]);
+		}
+		level.page_dirty[index] = 0;
+	}
+	lap(upload_ms[UPLOAD_PACK]);
 	PackedByteArray buffers[UPLOAD_BATCH];
-	int batch[UPLOAD_BATCH];
-	int z = 0;
-	while (z < n) {
+	int32_t kinds[UPLOAD_BATCH];
+	size_t next = 0;
+	while (next < todo.size()) {
 		if (!unlimited && r_uploaded && std::chrono::steady_clock::now() >= p_deadline) {
 			break;
 		}
-		int count = 0;
-		for (; z < n && count < UPLOAD_BATCH; z++) {
-			if (level.layer_dirty[z] >= p_min_priority) {
-				batch[count++] = z;
-			}
-		}
-		if (count == 0) {
-			break;
-		}
+		const int count = (int)std::min<size_t>(UPLOAD_BATCH, todo.size() - next);
 		uint8_t *out[UPLOAD_BATCH];
 		for (int i = 0; i < count; i++) {
-			buffers[i].resize(layer_texels * 4);
+			buffers[i].resize((int64_t)POOL_WIDTH * POOL_HEIGHT * 4);
 			out[i] = buffers[i].ptrw();
 		}
-		// A GPU texel: this slice's density, the next slice's (storage wraps,
-		// as the shader reads it), then the material, so the shader gets both
-		// densities it interpolates between in one read instead of two.
 		lap(upload_ms[UPLOAD_OTHER]);
 		WorkerPool::get().run(count, [&](int i) {
-			uint8_t *w = out[i];
-			const int layer = batch[i];
-			const uint8_t *here = &level.texels[(size_t)layer * layer_texels * Clipmap::TEXEL_BYTES];
-			const uint8_t *above = &level.texels[(size_t)((layer + 1) % n) * layer_texels * Clipmap::TEXEL_BYTES];
-			for (int64_t t = 0; t < layer_texels; t++, w += 4, here += Clipmap::TEXEL_BYTES, above += Clipmap::TEXEL_BYTES) {
-				w[0] = here[0];
-				w[1] = above[0];
-				w[2] = here[1];
-				w[3] = here[2];
-			}
+			kinds[i] = pack_page(p_level, todo[next + i], out[i]);
 		});
 		lap(upload_ms[UPLOAD_PACK]);
 		for (int i = 0; i < count; i++) {
-			texture->update_layer(Image::create_from_data(n, n, false, Image::FORMAT_RGBA8, buffers[i]), first_layer + batch[i]);
-			level.layer_dirty[batch[i]] = 0;
+			const int index = todo[next + i];
+			int32_t &slot = page_layer[p_level][index];
+			if (kinds[i] != 0) {
+				// Only far air or far rock: no layer, the table says which.
+				if (slot >= 0) {
+					pool_free.push_back(slot);
+				}
+				if (slot != kinds[i]) {
+					set_page_entry(p_level, index, kinds[i]);
+				}
+			} else {
+				if (slot < 0) {
+					if (pool_free.empty() && !grow_pool()) {
+						ERR_PRINT_ONCE("SculptTerrain: the clipmap's page pool is full: some terrain isn't drawn.");
+						level.page_dirty[index] = 0;
+						continue;
+					}
+					const int layer = pool_free.back();
+					pool_free.pop_back();
+					set_page_entry(p_level, index, layer);
+				}
+				clip_pool->update_layer(Image::create_from_data(POOL_WIDTH, POOL_HEIGHT, false, Image::FORMAT_RGBA8, buffers[i]), slot);
+				upload_bytes += buffers[i].size();
+				layers_uploaded++;
+			}
+			level.page_dirty[index] = 0;
 		}
 		lap(upload_ms[UPLOAD_GPU]);
-		upload_bytes += layer_texels * 4 * count;
-		layers_uploaded += count;
+		next += count;
 		r_uploaded = true;
 	}
 	const bool all_up = !any_layer_dirty();
@@ -620,6 +686,180 @@ bool SculptTerrain::upload_level(int p_level, std::chrono::steady_clock::time_po
 		changed = true;
 	}
 	return changed;
+}
+
+int32_t SculptTerrain::page_kind(int p_level, int p_page) const {
+	const Clipmap::Level &level = clipmap.level(p_level);
+	const int n = clipmap.get_size(), pages = clipmap.get_pages();
+	constexpr int P = Clipmap::PAGE, T = P + 1;
+	constexpr int TB = Clipmap::TEXEL_BYTES;
+	const uint8_t far_air = (uint8_t)(128 - DENSITY_LIMIT), far_rock = (uint8_t)(128 + DENSITY_LIMIT);
+	const uint8_t *texels = level.texels.data();
+	const Vector3i page(p_page % pages, (p_page / pages) % pages, p_page / (pages * pages));
+	// (What pack_page() reads: the page and the row, column and slice past it.)
+	const uint8_t first = texels[level.texels.empty() ? 0 : ((size_t)page.z * P * n + (size_t)page.y * P) * n * TB + (size_t)page.x * P * TB];
+	const bool air = first <= far_air;
+	if (!air && first < far_rock) {
+		return 0;
+	}
+	int x_of[T];
+	for (int k = 0; k < T; k++) {
+		x_of[k] = Clipmap::wrap_storage(page.x * P + k, n);
+	}
+	for (int lz = 0; lz <= P; lz++) {
+		const int z = Clipmap::wrap_storage(page.z * P + lz, n);
+		for (int ly = 0; ly < T; ly++) {
+			const uint8_t *row = texels + ((size_t)z * n + Clipmap::wrap_storage(page.y * P + ly, n)) * n * TB;
+			for (int lx = 0; lx < T; lx++) {
+				const uint8_t d = row[(size_t)x_of[lx] * TB];
+				if (air ? d > far_air : d < far_rock) {
+					return 0;
+				}
+			}
+		}
+	}
+	return air ? PAGE_AIR : PAGE_SOLID;
+}
+
+int32_t SculptTerrain::pack_page(int p_level, int p_page, uint8_t *r_out) const {
+	const Clipmap::Level &level = clipmap.level(p_level);
+	const int n = clipmap.get_size(), pages = clipmap.get_pages();
+	constexpr int P = Clipmap::PAGE, T = P + 1;
+	constexpr int TB = Clipmap::TEXEL_BYTES;
+	const uint8_t far_air = (uint8_t)(128 - DENSITY_LIMIT), far_rock = (uint8_t)(128 + DENSITY_LIMIT);
+	const uint8_t *texels = level.texels.data();
+	const Vector3i page(p_page % pages, (p_page / pages) % pages, p_page / (pages * pages));
+	bool air = true, rock = true;
+	int x_of[T], y_of[T];
+	for (int k = 0; k < T; k++) {
+		x_of[k] = Clipmap::wrap_storage(page.x * P + k, n);
+		y_of[k] = Clipmap::wrap_storage(page.y * P + k, n);
+	}
+	// A GPU texel: this slice's density, the next slice's (the next page's
+	// first, for the last), then the material, so the shader gets both
+	// densities it interpolates between in one read.
+	for (int lz = 0; lz < P; lz++) {
+		const int z = Clipmap::wrap_storage(page.z * P + lz, n), z1 = Clipmap::wrap_storage(z + 1, n);
+		const int tx = (lz % PAGE_TILES) * T, ty = (lz / PAGE_TILES) * T;
+		for (int ly = 0; ly < T; ly++) {
+			const uint8_t *here_row = texels + ((size_t)z * n + y_of[ly]) * n * TB;
+			const uint8_t *above_row = texels + ((size_t)z1 * n + y_of[ly]) * n * TB;
+			uint8_t *w = r_out + ((size_t)(ty + ly) * POOL_WIDTH + tx) * 4;
+			for (int lx = 0; lx < T; lx++, w += 4) {
+				const uint8_t *here = here_row + (size_t)x_of[lx] * TB;
+				const uint8_t a = above_row[(size_t)x_of[lx] * TB];
+				w[0] = here[0];
+				w[1] = a;
+				w[2] = here[1];
+				w[3] = here[2];
+				air = air && here[0] <= far_air && a <= far_air;
+				rock = rock && here[0] >= far_rock && a >= far_rock;
+			}
+		}
+	}
+	return air ? PAGE_AIR : (rock ? PAGE_SOLID : 0);
+}
+
+Dictionary SculptTerrain::verify_clip_pages() {
+	Dictionary result;
+	int checked = 0, wrong_kind = 0, missing = 0, wrong_data = 0;
+	String first;
+	std::vector<uint8_t> want((size_t)POOL_WIDTH * POOL_HEIGHT * 4);
+	for (int l = 0; l < clipmap.get_level_count() && l < (int)page_layer.size(); l++) {
+		const Clipmap::Level &level = clipmap.level(l);
+		if (!level.valid || clipmap.busy(l)) {
+			continue; // (its texels may be changing under us)
+		}
+		for (int i = 0; i < (int)page_layer[l].size() && i < (int)level.page_dirty.size(); i++) {
+			if (level.page_dirty[i] != 0) {
+				continue; // (waiting to go up: the GPU may hold its old look)
+			}
+			checked++;
+			const int32_t kind = pack_page(l, i, want.data());
+			const int32_t entry = page_layer[l][i];
+			// The table on the GPU too (its image is what was last sent).
+			const int pages = clipmap.get_pages();
+			const Color c = page_table_image->get_pixel(i % pages + ((i / pages) % pages) * pages, i / (pages * pages) + l * pages);
+			const int stored = (int)std::lround(c.r * 255.0f) + 256 * (int)std::lround(c.g * 255.0f);
+			const int32_t table = stored == 0 ? PAGE_AIR : (stored == 1 ? PAGE_SOLID : stored - 2);
+			auto note = [&](const String &p_what) {
+				if (first.is_empty()) {
+					first = vformat("level %d page %d: %s (kind %d, entry %d, table %d)", l, i, p_what, kind, entry, table);
+				}
+			};
+			if (table != entry) {
+				wrong_kind++;
+				note("table differs from entry");
+				continue;
+			}
+			if (kind != 0) {
+				if (entry != kind) {
+					wrong_kind++;
+					note("should be air / rock");
+				}
+				continue;
+			}
+			if (entry < 0) {
+				missing++;
+				note("has surface but no layer");
+				continue;
+			}
+			const PackedByteArray got = clip_pool->get_layer_data(entry)->get_data();
+			if (got.size() != (int64_t)want.size() || memcmp(got.ptr(), want.data(), want.size()) != 0) {
+				wrong_data++;
+				note("GPU layer differs");
+			}
+		}
+	}
+	result["checked"] = checked;
+	result["wrong_kind"] = wrong_kind;
+	result["missing"] = missing;
+	result["wrong_data"] = wrong_data;
+	result["first"] = first;
+	return result;
+}
+
+bool SculptTerrain::grow_pool() {
+	const int layers = pool_layers == 0 ? MIN_POOL_LAYERS : std::min(pool_layers * 2, MAX_POOL_LAYERS);
+	if (layers <= pool_layers) {
+		return false;
+	}
+	TypedArray<Image> images;
+	images.resize(layers);
+	const Ref<Image> blank = Image::create_empty(POOL_WIDTH, POOL_HEIGHT, false, Image::FORMAT_RGBA8);
+	for (int i = 0; i < layers; i++) {
+		images[i] = blank;
+	}
+	clip_pool.instantiate();
+	clip_pool->create_from_images(images);
+	for (int layer = layers - 1; layer >= pool_layers; layer--) {
+		pool_free.push_back(layer); // (lowest first off the back)
+	}
+	if (pool_layers > 0) {
+		// The pages it held keep their layers but came back blank: up again.
+		for (int l = 0; l < clipmap.get_level_count() && l < (int)page_layer.size(); l++) {
+			Clipmap::Level &level = clipmap.level(l);
+			for (size_t i = 0; i < page_layer[l].size() && i < level.page_dirty.size(); i++) {
+				if (page_layer[l][i] >= 0) {
+					level.page_dirty[i] = 2;
+				}
+			}
+		}
+		pool_regrown = true;
+		UtilityFunctions::print(vformat("SculptTerrain: clipmap page pool grown to %d pages", layers));
+	}
+	pool_layers = layers;
+	bind_material();
+	return true;
+}
+
+void SculptTerrain::set_page_entry(int p_level, int p_page, int32_t p_layer) {
+	page_layer[p_level][p_page] = p_layer;
+	const int pages = clipmap.get_pages();
+	const int stored = p_layer == PAGE_AIR ? 0 : (p_layer == PAGE_SOLID ? 1 : p_layer + 2);
+	const int x = p_page % pages, y = (p_page / pages) % pages, z = p_page / (pages * pages);
+	page_table_image->set_pixel(x + y * pages, z + p_level * pages, Color((stored & 255) / 255.0f, (stored >> 8) / 255.0f, 0.0f));
+	page_table_dirty = true;
 }
 
 void SculptTerrain::bind_material() {
@@ -651,11 +891,12 @@ void SculptTerrain::bind_material() {
 		extents.push_back(Vector3((hi - lo).maxi(0)));
 	}
 	int count = 0;
-	while (count < clipmap.get_level_count() && clipmap.level(count).published && clip_texture.is_valid()) {
+	while (count < clipmap.get_level_count() && clipmap.level(count).published && clip_pool.is_valid()) {
 		count++;
 	}
 	for (const Ref<ShaderMaterial> &m : clip_materials()) {
-		m->set_shader_parameter("clip_texture", clip_texture);
+		m->set_shader_parameter("clip_pool", clip_pool);
+		m->set_shader_parameter("clip_pages", page_table);
 		m->set_shader_parameter("clip_bricks", brick_texture);
 		m->set_shader_parameter("clip_brick_count", (float)clipmap.get_brick_count());
 		m->set_shader_parameter("clip_count", count);
@@ -979,57 +1220,39 @@ void SculptTerrain::mark_edited(const Vector3i &p_min, const Vector3i &p_max) {
 	DensityBody3D::wake_near(Vector3(p_min), Vector3(p_max + Vector3i(1, 1, 1)), world.world_size());
 }
 
-int SculptTerrain::resident_slot(const Ref<DensityShape> &p_shape, int p_key) {
-	const uint64_t id = p_shape->get_instance_id();
-	const int layers = std::clamp(p_shape->get_size().z, 1, GRID_SLOT);
-	for (GridSlot &s : grid_slots) {
-		if (s.shape == id && s.key == p_key) {
-			if (s.count != layers || s.version != p_shape->get_version()) {
-				return -1;
-			}
-			s.used = ++slot_clock;
-			return s.slot();
-		}
-	}
-	return -1;
-}
-
 bool SculptTerrain::grow_atlas() {
 	const int layers = atlas_layers == 0 ? MIN_ATLAS_LAYERS : atlas_layers * 2;
 	if (layers > MAX_ATLAS_LAYERS) {
 		return false;
 	}
-	const size_t layer_bytes = (size_t)ATLAS_SIDE * ATLAS_SIDE * 4;
-	const size_t had = atlas_mirror.size();
-	atlas_mirror.resize(layer_bytes * layers);
-	for (size_t i = had; i < atlas_mirror.size(); i += 4) {
-		atlas_mirror[i] = (uint8_t)(128 - DENSITY_LIMIT); // air
-		atlas_mirror[i + 1] = (uint8_t)MAT_STONE;
-		atlas_mirror[i + 2] = 0;
-		atlas_mirror[i + 3] = 255;
+	PackedByteArray air;
+	air.resize((int64_t)ATLAS_SIDE * ATLAS_SIDE * 4);
+	for (int64_t i = 0; i < air.size(); i += 4) {
+		air.set(i, (uint8_t)(128 - DENSITY_LIMIT));
+		air.set(i + 1, (uint8_t)MAT_STONE);
+		air.set(i + 2, 0);
+		air.set(i + 3, 255);
 	}
+	const Ref<Image> blank = Image::create_from_data(ATLAS_SIDE, ATLAS_SIDE, false, Image::FORMAT_RGBA8, air);
 	TypedArray<Image> images;
 	images.resize(layers);
-	PackedByteArray bytes;
-	bytes.resize((int64_t)layer_bytes);
 	for (int z = 0; z < layers; z++) {
-		memcpy(bytes.ptrw(), atlas_mirror.data() + layer_bytes * z, layer_bytes);
-		images[z] = Image::create_from_data(ATLAS_SIDE, ATLAS_SIDE, false, Image::FORMAT_RGBA8, bytes);
+		images[z] = blank;
 	}
 	body_atlas.instantiate();
 	body_atlas->create_from_images(images);
 	atlas_layers = layers;
-	material->set_shader_parameter("body_atlas", body_atlas);
+	// (Nothing kept: every grid goes up again when it's shown.)
+	grid_slots.clear();
+	set_body_parameter("body_atlas", body_atlas);
 	return true;
 }
 
-int SculptTerrain::free_run(int p_cell, int p_layers) const {
-	// First fit among the cell's slots, in layer order.
+int SculptTerrain::free_run(int p_layers) const {
+	// First fit among the slots, in layer order.
 	std::vector<std::pair<int, int>> taken; // (base, count)
 	for (const GridSlot &s : grid_slots) {
-		if (s.cell == p_cell) {
-			taken.push_back({ s.base, s.count });
-		}
+		taken.push_back({ s.base, s.count });
 	}
 	std::sort(taken.begin(), taken.end());
 	int at = 0;
@@ -1042,26 +1265,14 @@ int SculptTerrain::free_run(int p_cell, int p_layers) const {
 	return atlas_layers - at >= p_layers ? at : -1;
 }
 
-bool SculptTerrain::find_room(int p_layers, int &r_cell, int &r_base) const {
-	for (int c = 0; c < ATLAS_CELLS; c++) {
-		const int base = free_run(c, p_layers);
-		if (base >= 0) {
-			r_cell = c;
-			r_base = base;
-			return true;
-		}
-	}
-	return false;
-}
-
-int SculptTerrain::grid_slot(const Ref<DensityShape> &p_shape, int p_key, bool p_force) {
-	// Shared by every body drawing this shape (frogs share one).
+int SculptTerrain::grid_slot(const Ref<DensityShape> &p_shape) {
+	// Shared by every body drawing this grid (frogs share theirs).
 	const uint64_t id = p_shape->get_instance_id();
-	const int layers = std::clamp(p_shape->get_size().z, 1, GRID_SLOT);
+	const int slices = std::clamp(p_shape->get_size().z, 1, GRID_SLOT);
+	const int layers = atlas_layers_for(slices);
 	int found = -1;
 	for (int i = 0; i < (int)grid_slots.size(); i++) {
-		const GridSlot &s = grid_slots[i];
-		if (s.shape == id && s.key == p_key) {
+		if (grid_slots[i].shape == id) {
 			found = i;
 			break;
 		}
@@ -1070,29 +1281,24 @@ int SculptTerrain::grid_slot(const Ref<DensityShape> &p_shape, int p_key, bool p
 		grid_slots.erase(grid_slots.begin() + found); // grown: somewhere new
 		found = -1;
 	}
-	// (Of the frame's look, which may be a little behind the shape while it's
-	// brushed; a newer look is uploaded when it's done.)
-	const int64_t look = p_key >= 0 ? p_shape->frame_version(p_key) : p_shape->get_version();
-	bool upload = found < 0 || look < 0 || grid_slots[found].version != look;
-	// A newer look of one it has (it's being brushed): at most every 50 ms,
-	// not every frame a newer one is done.
+	bool upload = found < 0 || grid_slots[found].version != p_shape->get_version();
+	// A newer look of one it has (it's being sculpted): within this frame's
+	// upload budget; past it, it shows the old one a frame longer.
 	const uint64_t now_ms = (uint64_t)(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-	if (upload && found >= 0 && look >= 0 && grid_slots[found].version >= 0 && now_ms - grid_slots[found].uploaded_ms < 50) {
+	if (upload && found >= 0 && upload_budget < slices) {
 		upload = false;
 	}
-	if (upload && !p_force && upload_budget < layers) {
-		return -1; // (next frame)
-	}
 	if (found < 0) {
-		// A free run of layers in a cell, else in the atlas grown, else
-		// making room by dropping what was used longest ago (not this frame).
-		int cell = 0, base = 0;
+		// A free run of layers, else in the atlas grown, else making room by
+		// dropping what was used longest ago (not this frame).
+		int base = 0;
 		while (true) {
-			if (find_room(layers, cell, base)) {
+			base = free_run(layers);
+			if (base >= 0) {
 				break;
 			}
 			if (grow_atlas()) {
-				continue;
+				continue; // (the atlas is new and empty)
 			}
 			int oldest = -1;
 			for (int i = 0; i < (int)grid_slots.size(); i++) {
@@ -1104,13 +1310,10 @@ int SculptTerrain::grid_slot(const Ref<DensityShape> &p_shape, int p_key, bool p
 				return -1; // all in use this frame
 			}
 			grid_slots.erase(grid_slots.begin() + oldest);
-			prefetched.clear(); // (what was dropped may be wanted again)
 		}
 		GridSlot s;
-		s.cell = cell;
 		s.base = base;
 		s.count = layers;
-		s.key = p_key;
 		s.shape = id;
 		grid_slots.push_back(s);
 		found = (int)grid_slots.size() - 1;
@@ -1119,85 +1322,46 @@ int SculptTerrain::grid_slot(const Ref<DensityShape> &p_shape, int p_key, bool p
 	if (upload) {
 		const size_t cell_bytes = (size_t)GRID_SLOT * GRID_SLOT * 4; // RGBA8 (see fill_slices())
 		const size_t layer_bytes = (size_t)ATLAS_SIDE * ATLAS_SIDE * 4;
-		slice_bytes.resize(cell_bytes * layers);
-		const int64_t look_version = p_shape->fill_slices(p_key, layers, slice_bytes.data());
+		slice_bytes.resize(cell_bytes * slices);
+		p_shape->fill_slices(slices, slice_bytes.data());
 		const auto upload_start = std::chrono::steady_clock::now();
-		// Into the mirror's cell, then each layer (all four cells) uploaded.
-		const int cell_x = (s.cell & 1) * GRID_SLOT, cell_y = (s.cell >> 1) * GRID_SLOT;
+		// Each of its layers: four slices, one a cell (a slice past the last: air).
 		PackedByteArray bytes;
 		bytes.resize((int64_t)layer_bytes);
 		Ref<Image> image;
-		for (int z = 0; z < layers; z++) {
-			uint8_t *layer = atlas_mirror.data() + layer_bytes * (s.base + z);
-			const uint8_t *from = slice_bytes.data() + cell_bytes * z;
-			for (int y = 0; y < GRID_SLOT; y++) {
-				memcpy(layer + ((size_t)(cell_y + y) * ATLAS_SIDE + cell_x) * 4, from + (size_t)y * GRID_SLOT * 4, (size_t)GRID_SLOT * 4);
+		for (int l = 0; l < layers; l++) {
+			uint8_t *layer = bytes.ptrw();
+			for (int c = 0; c < ATLAS_CELLS; c++) {
+				const int z = l * ATLAS_CELLS + c;
+				const int cell_x = (c & 1) * GRID_SLOT, cell_y = (c >> 1) * GRID_SLOT;
+				for (int y = 0; y < GRID_SLOT; y++) {
+					uint8_t *row = layer + ((size_t)(cell_y + y) * ATLAS_SIDE + cell_x) * 4;
+					if (z < slices) {
+						memcpy(row, slice_bytes.data() + cell_bytes * z + (size_t)y * GRID_SLOT * 4, (size_t)GRID_SLOT * 4);
+					} else {
+						for (int x = 0; x < GRID_SLOT; x++) {
+							row[x * 4] = (uint8_t)(128 - DENSITY_LIMIT);
+							row[x * 4 + 1] = (uint8_t)MAT_STONE;
+							row[x * 4 + 2] = 0;
+							row[x * 4 + 3] = 255;
+						}
+					}
+				}
 			}
-			memcpy(bytes.ptrw(), layer, layer_bytes);
 			if (image.is_null()) {
 				image = Image::create_from_data(ATLAS_SIDE, ATLAS_SIDE, false, Image::FORMAT_RGBA8, bytes);
 			} else {
 				image->set_data(ATLAS_SIDE, ATLAS_SIDE, false, Image::FORMAT_RGBA8, bytes);
 			}
-			body_atlas->update_layer(image, s.base + z);
+			body_atlas->update_layer(image, s.base + l);
 		}
-		s.version = p_key >= 0 ? look_version : p_shape->get_version();
+		s.version = p_shape->get_version();
 		s.uploaded_ms = now_ms;
-		upload_budget -= layers;
+		upload_budget -= slices;
 		grid_frame_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - upload_start).count();
 	}
 	s.used = ++slot_clock;
 	return s.slot();
-}
-
-void SculptTerrain::prefetch_frames(const std::vector<Ref<DensityShape>> &p_shapes) {
-	for (const Ref<DensityShape> &shape : p_shapes) {
-		const uint64_t id = shape->get_instance_id();
-		auto done = prefetched.find(id);
-		if (done != prefetched.end() && done->second == shape->get_version()) {
-			continue;
-		}
-		const int layers = std::clamp(shape->get_size().z, 1, GRID_SLOT);
-		const int frames = shape->get_frame_count();
-		bool all = true;
-		for (int f = 0; f < frames; f++) {
-			bool there = false;
-			for (const GridSlot &s : grid_slots) {
-				if (s.shape == id && s.key == f && s.count == layers) {
-					there = true; // (if out of date, brought up to date when it's shown)
-					break;
-				}
-			}
-			if (there) {
-				continue;
-			}
-			all = false;
-			if (shape->frame_version(f) < 0) {
-				shape->request_frame(f); // (worked out in the background first)
-				continue;
-			}
-			if (upload_budget < layers) {
-				continue;
-			}
-			// Into free room only (the atlas grown if it can be).
-			int cell, base;
-			if (!find_room(layers, cell, base) && !(grow_atlas() && find_room(layers, cell, base))) {
-				return; // full: what's shown streams in as before
-			}
-			const uint64_t before = slot_clock;
-			grid_slot(shape, f, false);
-			// (Not "used this frame": a prefetched frame can be dropped for one
-			// that's shown, it isn't kept at its expense.)
-			for (GridSlot &s : grid_slots) {
-				if (s.shape == id && s.key == f) {
-					s.used = std::min(s.used, before);
-				}
-			}
-		}
-		if (all) {
-			prefetched[id] = shape->get_version();
-		}
-	}
 }
 
 void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
@@ -1211,13 +1375,12 @@ void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
 		DensityBody3D *body;
 	};
 	std::vector<Drawn> sphere_bodies, grid_bodies;
-	DensityBody3D::next_blend_tick(); // (frames the background has done since are shown)
 	for (DensityBody3D *b : DensityBody3D::all()) {
 		if (!b->is_inside_tree() || !b->is_drawn() || !b->is_visible_in_tree()) {
 			continue;
 		}
 		const float distance = std::max(b->get_global_center_of_mass().distance_to(p_camera) - (float)b->get_bound_radius(), 0.0f);
-		if (b->get_shape().is_valid() && b->get_shape()->get_key_count() > 0) {
+		if (b->get_shape().is_valid()) {
 			grid_bodies.push_back({ distance, b });
 		} else {
 			sphere_bodies.push_back({ distance, b });
@@ -1244,158 +1407,114 @@ void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
 			sphere_count++;
 		}
 	}
-	material->set_shader_parameter("body_spheres", spheres);
-	material->set_shader_parameter("body_colors", colors);
-	material->set_shader_parameter("body_sphere_count", sphere_count);
+	set_body_parameter("body_spheres", spheres);
+	set_body_parameter("body_colors", colors);
+	set_body_parameter("body_sphere_count", sphere_count);
 
-	// Grids: each pose frame in a slot of the atlas (uploaded when new or
-	// sculpted), the frames around the body's pose blended by the shader.
+	// Grids: each body's parts, each part's grid in a slot of the atlas
+	// (uploaded when new or sculpted), where its joint has it now. Bodies
+	// far off (or past what the uniforms hold) as their parts merged at rest.
 	if (body_atlas.is_null()) {
 		grid_slots.clear();
-		prefetched.clear();
 		grow_atlas();
 	}
-	PackedVector4Array rows0, rows1, rows2, sizes, poses, blends, bounds;
-	for (PackedVector4Array *a : { &rows0, &rows1, &rows2, &sizes, &poses, &blends, &bounds }) {
-		a->resize(MAX_GRID_BODIES);
+	PackedVector4Array rows0, rows1, rows2, part_info, part_sphere, body_bound, body_info;
+	for (PackedVector4Array *a : { &rows0, &rows1, &rows2, &part_info, &part_sphere }) {
+		a->resize(MAX_GRID_PARTS);
 	}
+	body_bound.resize(MAX_GRID_BODIES);
+	body_info.resize(MAX_GRID_BODIES);
 	frame_clock = slot_clock;
 	upload_budget = UPLOAD_LAYERS;
 	grid_frame_ms = 0.0;
-	std::unordered_map<uint64_t, DrawnFrames> drawn_now;
-	PackedFloat32Array highlights;
-	highlights.resize(MAX_GRID_BODIES);
-	highlights.fill(0.0f);
-	int grid_count = 0;
-	for (const Drawn &d : grid_bodies) {
-		if (grid_count >= MAX_GRID_BODIES) {
-			break;
+	int part_count = 0, body_count = 0;
+	// One grid (its space -> the world by p_to_world): its rows, size and slot.
+	auto add_part = [&](const Ref<DensityShape> &p_grid, const Transform3D &p_to_world, bool p_highlight) {
+		const int slot = grid_slot(p_grid);
+		if (slot < 0) {
+			return false;
 		}
-		const Ref<DensityShape> shape = d.body->get_shape();
-		if (shape.is_null() || shape->get_key_count() == 0) {
-			continue;
-		}
-		// Its frames (keys, in-betweens, key weight mixes), each in a slot.
-		const DensityShape::Blend &blend = d.body->get_blend();
-		float slots[DensityShape::MAX_BLEND] = { 0, 0, 0, 0 };
-		float weights[DensityShape::MAX_BLEND] = { 0, 0, 0, 0 };
-		// (The heaviest first: if the atlas is full, or this frame's uploads
-		// are spent, it's drawn with the frames that are there, the heaviest
-		// at least; one that can't be is left out, not every one after it.)
-		int placed = 0;
-		float total = 0.0f;
-		int keys[DensityShape::MAX_BLEND] = { -1, -1, -1, -1 };
-		for (int f = 0; f < blend.count; f++) {
-			const int slot = grid_slot(shape, blend.frames[f], false);
-			if (slot < 0) {
-				if (f == 0) {
-					break;
-				}
-				continue;
-			}
-			slots[placed] = (float)slot;
-			weights[placed] = blend.weights[f];
-			keys[placed] = blend.frames[f];
-			total += blend.weights[f];
-			placed++;
-		}
-		const uint64_t body_id = d.body->get_instance_id();
-		if (placed == 0) {
-			// Its heaviest frame waits for upload room: what it showed last
-			// frame if that's all still there, else (nothing to show) now.
-			auto last = drawn_frames.find(body_id);
-			if (last != drawn_frames.end() && last->second.count > 0) {
-				for (int f = 0; f < last->second.count; f++) {
-					const int slot = resident_slot(shape, last->second.keys[f]);
-					if (slot < 0) {
-						placed = 0;
-						break;
-					}
-					slots[placed] = (float)slot;
-					weights[placed] = last->second.weights[f];
-					keys[placed] = last->second.keys[f];
-					placed++;
-				}
-				total = 1.0f;
-			}
-			if (placed == 0 && blend.count > 0) {
-				const int slot = grid_slot(shape, blend.frames[0], true);
-				if (slot >= 0) {
-					slots[0] = (float)slot;
-					weights[0] = 1.0f;
-					keys[0] = blend.frames[0];
-					total = 1.0f;
-					placed = 1;
-				}
-			}
-		}
-		if (placed == 0) {
-			continue;
-		}
-		{
-			DrawnFrames &drawn = drawn_now[body_id];
-			drawn.count = placed;
-			for (int f = 0; f < placed; f++) {
-				drawn.keys[f] = keys[f];
-				drawn.weights[f] = total > 1e-6f ? weights[f] / total : (f == 0 ? 1.0f : 0.0f);
-			}
-		}
-		for (int f = 0; f < placed; f++) {
-			weights[f] = total > 1e-6f ? weights[f] / total : (f == 0 ? 1.0f : 0.0f);
-		}
-		// World point -> grid point: (B^-1 (p - T) - origin) / voxel_size, for
-		// any basis B (a transformed selection may be scaled unevenly).
-		const Transform3D t = d.body->get_global_transform();
-		const Basis inverse = t.basis.inverse();
-		const float vs = (float)shape->get_voxel_size();
-		const Vector3 o = shape->get_origin();
-		const float s_min = std::max(std::min({ t.basis.get_column(0).length(), t.basis.get_column(1).length(), t.basis.get_column(2).length() }), 1e-6f);
-		const float s_max = std::max({ t.basis.get_column(0).length(), t.basis.get_column(1).length(), t.basis.get_column(2).length() });
-		const float s_first = std::max(t.basis.get_column(0).length(), 1e-6f);
+		// World point -> grid point: (inverse(p) - origin) / voxel_size, for
+		// any transform (a part may be scaled unevenly).
+		const Transform3D inverse = p_to_world.affine_inverse();
+		const float vs = (float)p_grid->get_voxel_size();
+		const Vector3 o = p_grid->get_origin();
 		PackedVector4Array *rows[3] = { &rows0, &rows1, &rows2 };
 		for (int a = 0; a < 3; a++) {
-			const Vector3 row = inverse.rows[a] / vs;
-			rows[a]->set(grid_count, Vector4(row.x, row.y, row.z, -row.dot(t.origin) - o[a] / vs));
+			const Vector3 row = inverse.basis.rows[a] / vs;
+			rows[a]->set(part_count, Vector4(row.x, row.y, row.z, (inverse.origin[a] - o[a]) / vs));
 		}
-		const Vector3i n = shape->get_size();
+		const Basis &b = p_to_world.basis;
+		const float s_min = std::max(std::min({ b.get_column(0).length(), b.get_column(1).length(), b.get_column(2).length() }), 1e-6f);
+		const Vector3i last = p_grid->get_size() - Vector3i(1, 1, 1);
+		// (Its last point packed: x + 64 y + 4096 z.)
+		const float packed = (float)(last.x + 64 * last.y + 4096 * last.z);
 		// Densities times the smallest scale are safe world distances to step.
-		sizes.set(grid_count, Vector4((float)n.x, (float)n.y, (float)n.z, vs * s_min));
-		poses.set(grid_count, Vector4(slots[0], slots[1], slots[2], slots[3]));
-		blends.set(grid_count, Vector4(weights[0], weights[1], weights[2], weights[3]));
-		highlights.set(grid_count, d.body->is_highlighted() ? 1.0f : 0.0f);
-		const Vector3 c = d.body->get_global_center_of_mass();
-		bounds.set(grid_count, Vector4(c.x, c.y, c.z, (float)d.body->get_bound_radius() * s_max / s_first + vs * s_max));
-		grid_count++;
-	}
-	material->set_shader_parameter("grid_rows0", rows0);
-	material->set_shader_parameter("grid_rows1", rows1);
-	material->set_shader_parameter("grid_rows2", rows2);
-	material->set_shader_parameter("grid_size", sizes);
-	material->set_shader_parameter("grid_pose", poses);
-	material->set_shader_parameter("grid_blend", blends);
-	material->set_shader_parameter("grid_highlight", highlights);
-	material->set_shader_parameter("grid_bound", bounds);
-	material->set_shader_parameter("grid_count", grid_count);
-	drawn_frames.swap(drawn_now);
-	// Then, with what upload budget is left, the rest of their pose frames
-	// (each shape once, the nearest bodies' first).
-	{
-		std::vector<Ref<DensityShape>> shapes;
-		std::unordered_set<uint64_t> seen;
-		for (const Drawn &d : grid_bodies) {
-			const Ref<DensityShape> shape = d.body->get_shape();
-			if (shape.is_valid() && shape->get_key_count() > 0 && seen.insert(shape->get_instance_id()).second) {
-				shapes.push_back(shape);
-			}
+		part_info.set(part_count, Vector4(packed, (float)slot, vs * s_min, p_highlight ? 1.0f : 0.0f));
+		// Round its solid (world): the shader skips it where it can't count.
+		const Vector4 sphere = p_grid->solid_sphere();
+		const float s_max = std::max({ b.get_column(0).length(), b.get_column(1).length(), b.get_column(2).length() });
+		const Vector3 c = p_to_world.xform(Vector3(sphere.x, sphere.y, sphere.z));
+		part_sphere.set(part_count, Vector4(c.x, c.y, c.z, sphere.w < 0.0f ? -1.0f : sphere.w * s_max));
+		part_count++;
+		return true;
+	};
+	for (const Drawn &d : grid_bodies) {
+		if (body_count >= MAX_GRID_BODIES || part_count >= MAX_GRID_PARTS) {
+			break;
 		}
-		prefetch_frames(shapes);
+		DensityBody3D *body = d.body;
+		const Ref<DensityShape> shape = body->get_shape();
+		if (shape.is_null()) {
+			continue;
+		}
+		const Transform3D t = body->get_global_transform();
+		const std::vector<Ref<DensityShape>> &grids = body->posed_parts();
+		const std::vector<Transform3D> &posed = body->posed_transforms();
+		const int first = part_count;
+		const int highlighted_part = body->get_highlighted_part();
+		const bool whole = body->is_highlighted();
+		int wanted = 0;
+		for (const Ref<DensityShape> &g : grids) {
+			wanted += g.is_valid() && !g->is_empty();
+		}
+		if (grids.size() > 1 && d.distance < PART_DISTANCE && part_count + wanted <= MAX_GRID_PARTS) {
+			for (size_t k = 0; k < grids.size() && k < posed.size(); k++) {
+				if (grids[k].is_valid() && (k == 0 || !grids[k]->is_empty())) {
+					add_part(grids[k], t * posed[k], whole || (int)k == highlighted_part);
+				}
+			}
+		} else {
+			add_part(shape->merged(), t, whole || highlighted_part >= 0);
+		}
+		if (part_count == first) {
+			continue;
+		}
+		const float s_max = std::max({ t.basis.get_column(0).length(), t.basis.get_column(1).length(), t.basis.get_column(2).length() });
+		const float s_first = std::max(t.basis.get_column(0).length(), 1e-6f);
+		const Vector3 c = body->get_global_center_of_mass();
+		const float vs = (float)shape->get_voxel_size();
+		body_bound.set(body_count, Vector4(c.x, c.y, c.z, (float)body->get_bound_radius() * s_max / s_first + vs * s_max * 2.0f));
+		// How far the parts' smooth union reaches, world units.
+		body_info.set(body_count, Vector4((float)first, (float)(part_count - first), (float)shape->get_blend_radius() * s_max, 0.0f));
+		body_count++;
 	}
+	set_body_parameter("grid_rows0", rows0);
+	set_body_parameter("grid_rows1", rows1);
+	set_body_parameter("grid_rows2", rows2);
+	set_body_parameter("grid_part", part_info);
+	set_body_parameter("grid_part_sphere", part_sphere);
+	set_body_parameter("grid_bound", body_bound);
+	set_body_parameter("grid_body", body_info);
+	set_body_parameter("grid_count", body_count);
 	grid_upload_ms = std::max(grid_upload_ms, grid_frame_ms);
 }
 
 Dictionary SculptTerrain::get_stats() const {
 	Dictionary stats;
 	stats["edited_chunks"] = world.get_edited_chunk_count();
+	stats["clip_pages"] = pool_layers - (int)pool_free.size(); // pages on the GPU
+	stats["clip_pool_layers"] = pool_layers;
 	stats["memory_mb"] = world.get_memory_bytes() >> 20;
 	stats["full_chunks"] = world.get_full_chunk_count();
 	stats["loaded_chunks"] = world.get_loaded_chunk_count();
@@ -2907,10 +3026,33 @@ Variant SculptTerrain::raycast(const Vector3 &p_from, const Vector3 &p_dir, doub
 	}
 	const Vector3 dir = p_dir.normalized();
 	// March: the density changes by about 2 per voxel at most, so half of it
-	// is a safe step in air.
+	// is a safe step in air. Far from any surface, a coarse level's density
+	// (VoxelWorld::lod_texel(): 16 and 4 voxel texels, distances up to 8 of
+	// them) allows a longer one first: 0.6 of it (as the shader's march),
+	// less how far the point is from that level's lattice point. (The brush
+	// preview casts this every frame, 300 voxels: over newly loaded ground,
+	// stepping 4 voxels at most took 3-8 ms.)
 	double prev = 0.0;
 	for (double t = 0.0; t <= p_max_distance;) {
-		const float v = world.sample(p_from + dir * (float)t);
+		const Vector3 p = p_from + dir * (float)t;
+		double coarse_step = 0.0;
+		for (int level : { 4, 2 }) {
+			const int s = 1 << level;
+			const Vector3i q((int)std::lround(p.x / s) * s, (int)std::lround(p.y / s) * s, (int)std::lround(p.z / s) * s);
+			MaterialId material;
+			const double d = world.lod_texel(q.x, q.y, q.z, level, material) * DENSITY_STEP * s;
+			coarse_step = 0.6 * -d - (Vector3(q) - p).length();
+			if (coarse_step > 2.0 * s) {
+				break; // (a long step: this level's will do)
+			}
+			coarse_step = 0.0;
+		}
+		if (coarse_step > 0.0) {
+			prev = t;
+			t += coarse_step;
+			continue;
+		}
+		const float v = world.sample(p);
 		if (v > 0.0f) {
 			double a = prev, b = t; // air at a (or a == b), solid at b
 			for (int i = 0; i < 12 && b - a > 1e-4; i++) {
@@ -2960,10 +3102,11 @@ void SculptTerrain::set_features(const Array &p_features) {
 		}
 		const Array list = d.get("shapes", Array());
 		for (int64_t k = 0; k < list.size(); k++) {
-			const Ref<DensityShape> source = list[k];
-			if (source.is_null() || source->get_key_count() == 0) {
+			const Ref<DensityShape> model = list[k];
+			if (model.is_null()) {
 				continue;
 			}
+			const Ref<DensityShape> source = model->merged();
 			FeatureShape shape;
 			shape.size = source->get_size().max(Vector3i(2, 2, 2));
 			if (shape.size != source->get_size()) {
@@ -3038,6 +3181,8 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_material"), &SculptTerrain::get_material);
 	ClassDB::bind_method(D_METHOD("set_prepass_material", "material"), &SculptTerrain::set_prepass_material);
 	ClassDB::bind_method(D_METHOD("get_prepass_material"), &SculptTerrain::get_prepass_material);
+	ClassDB::bind_method(D_METHOD("set_body_material", "material"), &SculptTerrain::set_body_material);
+	ClassDB::bind_method(D_METHOD("get_body_material"), &SculptTerrain::get_body_material);
 	ClassDB::bind_method(D_METHOD("set_extra_materials", "materials"), &SculptTerrain::set_extra_materials);
 	ClassDB::bind_method(D_METHOD("get_extra_materials"), &SculptTerrain::get_extra_materials);
 	ClassDB::bind_method(D_METHOD("get_edit_serial"), &SculptTerrain::get_edit_serial);
@@ -3095,6 +3240,7 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_flatten_plane", "point", "normal"), &SculptTerrain::set_flatten_plane);
 	ClassDB::bind_method(D_METHOD("clear_flatten_plane"), &SculptTerrain::clear_flatten_plane);
 	ClassDB::bind_method(D_METHOD("take_upload_bytes"), &SculptTerrain::take_upload_bytes);
+	ClassDB::bind_method(D_METHOD("verify_clip_pages"), &SculptTerrain::verify_clip_pages);
 	ClassDB::bind_method(D_METHOD("take_view_times"), &SculptTerrain::take_view_times);
 	ClassDB::bind_method(D_METHOD("get_clip_origin", "level"), &SculptTerrain::get_clip_origin);
 	ClassDB::bind_method(D_METHOD("get_clip_texel", "level", "texel"), &SculptTerrain::get_clip_texel);
@@ -3119,10 +3265,10 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_selection_state"), &SculptTerrain::get_selection_state);
 	ClassDB::bind_method(D_METHOD("set_selection_state", "state"), &SculptTerrain::set_selection_state);
 	ClassDB::bind_method(D_METHOD("get_selection_serial"), &SculptTerrain::get_selection_serial);
-	ClassDB::bind_method(D_METHOD("stamp_shape", "shape", "transform", "material", "select", "pose"), &SculptTerrain::stamp_shape, DEFVAL(-1), DEFVAL(true), DEFVAL(0.0));
+	ClassDB::bind_method(D_METHOD("stamp_shape", "shape", "transform", "material", "select"), &SculptTerrain::stamp_shape, DEFVAL(-1), DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("set_features", "features"), &SculptTerrain::set_features);
 	ClassDB::bind_method(D_METHOD("select_inside_shape", "shape", "transform", "add"), &SculptTerrain::select_inside_shape);
-	ClassDB::bind_method(D_METHOD("carve_shape", "shape", "transform", "pose"), &SculptTerrain::carve_shape, DEFVAL(0.0));
+	ClassDB::bind_method(D_METHOD("carve_shape", "shape", "transform"), &SculptTerrain::carve_shape);
 	ClassDB::bind_method(D_METHOD("begin_extrude"), &SculptTerrain::begin_extrude);
 	ClassDB::bind_method(D_METHOD("extrude", "direction", "distance", "center", "radius"), &SculptTerrain::extrude, DEFVAL(Vector3()), DEFVAL(0.0));
 	ClassDB::bind_method(D_METHOD("end_extrude"), &SculptTerrain::end_extrude);
@@ -3159,6 +3305,7 @@ void SculptTerrain::_bind_methods() {
 	ADD_GROUP("Rendering", "");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "material", PROPERTY_HINT_RESOURCE_TYPE, "ShaderMaterial"), "set_material", "get_material");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "prepass_material", PROPERTY_HINT_RESOURCE_TYPE, "ShaderMaterial"), "set_prepass_material", "get_prepass_material");
+	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "body_material", PROPERTY_HINT_RESOURCE_TYPE, "ShaderMaterial"), "set_body_material", "get_body_material");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "clip_size", PROPERTY_HINT_RANGE, "16,256,8"), "set_clip_size", "get_clip_size");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "clip_levels", PROPERTY_HINT_RANGE, "1,8,1"), "set_clip_levels", "get_clip_levels");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "view_distance", PROPERTY_HINT_RANGE, "16,4000,1,suffix:voxels"), "set_view_distance", "get_view_distance");

@@ -1,6 +1,6 @@
 extends "res://scripts/objects/entities/entity.gd"
 ## A bouncy ball (F throws one; physics_objects.gd makes and keeps them):
-## an entity, so it's made of fine voxels and can be given shape keys and
+## an entity, so it's made of fine voxels and can be given parts and
 ## animations in the object editor.
 
 ## Its look: a colour (with a darker band round its middle to show it roll)

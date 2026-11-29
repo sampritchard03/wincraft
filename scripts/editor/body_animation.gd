@@ -80,11 +80,16 @@ static func apply(p_body: Node, p_dict: Dictionary) -> void:
 		library.add_animation(anim_name, animation_from_dict(animations[anim_name]))
 	set_plays(p_body, p_dict.get("plays", ""))
 
-## An animation's value tracks (what the object editor keys) as plain data.
+## The tracks of an animation the object editor keys (value tracks, and
+## position / rotation / scale tracks of the joints, "Parts/<part>") as
+## plain data.
+const SAVED_TRACKS := [Animation.TYPE_VALUE, Animation.TYPE_POSITION_3D, Animation.TYPE_ROTATION_3D, Animation.TYPE_SCALE_3D]
+
 static func animation_to_dict(p_anim: Animation) -> Dictionary:
 	var tracks := []
 	for t in p_anim.get_track_count():
-		if p_anim.track_get_type(t) != Animation.TYPE_VALUE:
+		var type := p_anim.track_get_type(t)
+		if not type in SAVED_TRACKS:
 			continue
 		var times := PackedFloat32Array()
 		var values := []
@@ -93,8 +98,13 @@ static func animation_to_dict(p_anim: Animation) -> Dictionary:
 			times.append(p_anim.track_get_key_time(t, k))
 			values.append(p_anim.track_get_key_value(t, k))
 			transitions.append(p_anim.track_get_key_transition(t, k))
-		tracks.append({"path": str(p_anim.track_get_path(t)), "interpolation": p_anim.track_get_interpolation_type(t),
-				"update": p_anim.value_track_get_update_mode(t), "times": times, "values": values, "transitions": transitions})
+		var track := {"path": str(p_anim.track_get_path(t)), "interpolation": p_anim.track_get_interpolation_type(t),
+				"times": times, "values": values, "transitions": transitions}
+		if type == Animation.TYPE_VALUE:
+			track["update"] = p_anim.value_track_get_update_mode(t)
+		else:
+			track["type"] = type
+		tracks.append(track)
 	return {"length": p_anim.length, "loop": p_anim.loop_mode, "tracks": tracks}
 
 static func animation_from_dict(p_dict: Dictionary) -> Animation:
@@ -102,10 +112,15 @@ static func animation_from_dict(p_dict: Dictionary) -> Animation:
 	anim.length = p_dict.get("length", 1.0)
 	anim.loop_mode = p_dict.get("loop", Animation.LOOP_NONE)
 	for track in p_dict.get("tracks", []):
-		var t := anim.add_track(Animation.TYPE_VALUE)
-		anim.track_set_path(t, NodePath(track.get("path", "")))
+		var path: String = track.get("path", "")
+		var type: int = track.get("type", Animation.TYPE_VALUE)
+		if type == Animation.TYPE_VALUE and (path.contains(":key_weight/") or path.ends_with(":pose")):
+			continue  # (shape keys, from before parts: nothing plays them now)
+		var t := anim.add_track(type)
+		anim.track_set_path(t, NodePath(path))
 		anim.track_set_interpolation_type(t, track.get("interpolation", Animation.INTERPOLATION_LINEAR))
-		anim.value_track_set_update_mode(t, track.get("update", Animation.UPDATE_CONTINUOUS))
+		if type == Animation.TYPE_VALUE:
+			anim.value_track_set_update_mode(t, track.get("update", Animation.UPDATE_CONTINUOUS))
 		var times: PackedFloat32Array = track.get("times", PackedFloat32Array())
 		var values: Array = track.get("values", [])
 		var transitions: PackedFloat32Array = track.get("transitions", PackedFloat32Array())
@@ -113,28 +128,30 @@ static func animation_from_dict(p_dict: Dictionary) -> Animation:
 			anim.track_insert_key(t, times[k], values[k], transitions[k] if k < transitions.size() else 1.0)
 	return anim
 
-## After keys were moved or removed: each animation's key_weight/N tracks
-## follow their keys (p_map[old index] = new index, -1: removed).
-static func remap_weight_tracks(p_body: Node, p_map: PackedInt32Array) -> void:
+## A joint's node path in the body's animations.
+static func part_path(p_part_name: String) -> NodePath:
+	return NodePath("Parts/" + p_part_name)
+
+## After a part was renamed: every animation's tracks of its joint follow it.
+static func rename_part_tracks(p_body: Node, p_old: String, p_new: String) -> void:
+	var player := player_of(p_body)
+	if player == null or not player.has_animation_library("") or p_old == p_new:
+		return
+	var library := player.get_animation_library("")
+	for anim_name in library.get_animation_list():
+		var anim := library.get_animation(anim_name)
+		for t in anim.get_track_count():
+			if str(anim.track_get_path(t)) == "Parts/" + p_old:
+				anim.track_set_path(t, part_path(p_new))
+
+## After a part was taken away: its joint's tracks go.
+static func remove_part_tracks(p_body: Node, p_name: String) -> void:
 	var player := player_of(p_body)
 	if player == null or not player.has_animation_library(""):
 		return
 	var library := player.get_animation_library("")
 	for anim_name in library.get_animation_list():
 		var anim := library.get_animation(anim_name)
-		var removed := []
-		for t in anim.get_track_count():
-			var path := str(anim.track_get_path(t))
-			var at := path.find(":key_weight/")
-			if at < 0:
-				continue
-			var old := path.substr(at + 12).to_int()
-			if old >= p_map.size():
-				continue
-			if p_map[old] < 0:
-				removed.append(t)
-			else:
-				anim.track_set_path(t, NodePath(path.substr(0, at) + ":key_weight/%d" % p_map[old]))
-		removed.reverse()
-		for t in removed:
-			anim.remove_track(t)
+		for t in range(anim.get_track_count() - 1, -1, -1):
+			if str(anim.track_get_path(t)) == "Parts/" + p_name:
+				anim.remove_track(t)

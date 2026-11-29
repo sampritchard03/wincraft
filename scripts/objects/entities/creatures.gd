@@ -308,8 +308,6 @@ func to_save() -> Dictionary:
 			"velocity": body.linear_velocity,
 			"spin": body.angular_velocity,
 			"frozen": frozen,
-			"pose": body.pose,
-			"key_weights": body.key_weights,
 		}
 		entry.merge(own_entry(body))
 		list.append(entry)
@@ -357,8 +355,6 @@ func restore_loaded(p_player: Vector3) -> void:
 		body.linear_velocity = entry.get("velocity", Vector3.ZERO)
 		body.angular_velocity = entry.get("spin", Vector3.ZERO)
 		body.freeze = entry.get("frozen", false)
-		body.pose = entry.get("pose", 0.0)
-		body.key_weights = entry.get("key_weights", PackedFloat32Array())
 		restore_own(body, entry)
 
 
@@ -384,7 +380,11 @@ func own_entry(p_body: DensityBody3D) -> Dictionary:
 
 ## Puts back what own_entry() kept (the shape too).
 func restore_own(p_body: DensityBody3D, p_entry: Dictionary) -> void:
-	if p_entry.get("shape") is Dictionary:
+	# (One saved from before parts, one grid, where its kind has parts now:
+	# its kind's instead, so its animations have parts to move.)
+	var kind: DensityShape = kind_shapes.get(p_body.scene_file_path)
+	var parted: bool = kind == null or not kind.has_parts() or (p_entry.get("shape") is Dictionary and p_entry.shape.has("parts"))
+	if p_entry.get("shape") is Dictionary and parted:
 		p_body.shape = DensityShape.from_dict(p_entry.shape)
 		p_body.set_meta(META_SEEN, p_body.shape)
 	set_unique(p_body, p_entry.get("unique", false), p_entry.get("unique_name", ""))
@@ -392,17 +392,27 @@ func restore_own(p_body: DensityBody3D, p_entry: Dictionary) -> void:
 		p_body.set("facing_offset", float(p_entry.facing))
 	if p_entry.has("facing_pitch") and p_body.get("facing_pitch") != null:
 		p_body.set("facing_pitch", float(p_entry.facing_pitch))
-	if p_entry.get("animation") is Dictionary and not (p_entry.animation as Dictionary).is_empty():
+	if p_entry.get("animation") is Dictionary and _moves_parts(p_entry.animation):
 		set_library(p_body, library_from(p_entry.animation))
 		var plays: String = p_entry.animation.get("plays", "")
 		if plays != "":
 			BodyAnimation.set_plays(p_body, plays)
 
 
+## Whether saved animations (BodyAnimation.to_dict()) move any joints (ones
+## from before parts moved shape keys: nothing plays those now).
+static func _moves_parts(p_animation: Dictionary) -> bool:
+	for anim in (p_animation.get("animations", {}) as Dictionary).values():
+		for track in anim.get("tracks", []):
+			if str(track.get("path", "")).begins_with("Parts/"):
+				return true
+	return false
+
+
 # --- The game's own ------------------------------------------------------------------
 
 ## Makes p_body's kind (its scene) start out as it is now, for every world:
-## its shape (and shape keys) into the scene's shape file, its animations
+## its shape (and its parts) into the scene's shape file, its animations
 ## into their files (the folder the scene's animation files are in, where
 ## it keeps them in files), or into the scene itself. Returns what it did, or
 ## what went wrong. (Only while running from the project: an exported
@@ -492,8 +502,8 @@ func save_as_default(p_body: DensityBody3D) -> String:
 	# (Unique, this world's kind isn't what was saved: it isn't marked so.)
 	if not is_unique(p_body):
 		kind_defaults[path] = _fingerprint(shape, library, p_body.get("facing_offset"), p_body.get("facing_pitch"))
-	return "Saved as the game's own %s: shape (%d keys) in %s, %d animations%s" % [path.get_file().get_basename(),
-			shape.get_key_count(), shape_path.get_file(), library.get_animation_list().size() if library != null else 0,
+	return "Saved as the game's own %s: shape (%d parts) in %s, %d animations%s" % [path.get_file().get_basename(),
+			shape.get_part_count(), shape_path.get_file(), library.get_animation_list().size() if library != null else 0,
 			" (%d in files)" % files if files > 0 else " (in the scene)"]
 
 

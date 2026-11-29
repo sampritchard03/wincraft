@@ -1,103 +1,117 @@
-[gd_scene format=3]
+[gd_scene format=3 uid="uid://vwhpvm0oaduj"]
 
-[ext_resource type="DensityShape" path="res://assets/entities/chiggin/chiggin_shape_v2.res" id="1_shape"]
+[ext_resource type="DensityShape" path="res://assets/entities/chiggin/chiggin_parts.res" id="1_wlnq4"]
 [ext_resource type="Script" path="res://scripts/objects/entities/chiggin.gd" id="2_script"]
 
-[sub_resource type="Animation" id="Animation_wlnq4"]
+[sub_resource type="Animation" id="Animation_nii3w"]
+length = 0.5
 loop_mode = 1
-tracks/0/type = "value"
+tracks/0/type = "rotation_3d"
 tracks/0/imported = false
 tracks/0/enabled = true
-tracks/0/path = NodePath(".:key_weight/4")
+tracks/0/path = NodePath("Parts/leg_l")
 tracks/0/interp = 1
 tracks/0/loop_wrap = true
-tracks/0/keys = {
-"times": PackedFloat32Array(0, 0.5),
-"transitions": PackedFloat32Array(1, 1),
-"update": 0,
-"values": [0.0, 0.0]
-}
-tracks/1/type = "value"
+tracks/0/keys = PackedFloat32Array(0, 1, -0.2105686, 0, -0.26951554, 0.9396926, 0.125, 1, -0.08035995, 0, -0.102856055, 0.9914449, 0.25, 1, 0.053658426, 0, 0.06867966, 0.9961947, 0.375, 1, -0.08035995, 0, -0.102856055, 0.9914449, 0.5, 1, -0.2105686, 0, -0.26951554, 0.9396926)
+tracks/1/type = "rotation_3d"
 tracks/1/imported = false
 tracks/1/enabled = true
-tracks/1/path = NodePath(".:key_weight/5")
+tracks/1/path = NodePath("Parts/leg_r")
 tracks/1/interp = 1
 tracks/1/loop_wrap = true
-tracks/1/keys = {
-"times": PackedFloat32Array(0, 0.5),
-"transitions": PackedFloat32Array(1, 1),
-"update": 0,
-"values": [1.0, 0.0]
-}
-tracks/2/type = "value"
+tracks/1/keys = PackedFloat32Array(0, 1, 0.053658426, 0, 0.06867966, 0.9961947, 0.125, 1, -0.08035995, 0, -0.102856055, 0.9914449, 0.25, 1, -0.2105686, 0, -0.26951554, 0.9396926, 0.375, 1, -0.08035995, 0, -0.102856055, 0.9914449, 0.5, 1, 0.053658426, 0, 0.06867966, 0.9961947)
+tracks/2/type = "rotation_3d"
 tracks/2/imported = false
 tracks/2/enabled = true
-tracks/2/path = NodePath(".:key_weight/6")
+tracks/2/path = NodePath("Parts/body")
 tracks/2/interp = 1
 tracks/2/loop_wrap = true
-tracks/2/keys = {
-"times": PackedFloat32Array(0, 0.5),
-"transitions": PackedFloat32Array(1, 1),
-"update": 0,
-"values": [0.0, 1.0]
-}
-
-[sub_resource type="Animation" id="Animation_nii3w"]
-loop_mode = 1
+tracks/2/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 0.125, 1, -0.06867966, 0, 0.053658426, 0.9961947, 0.25, 1, -8.4215175e-18, 0, 6.5796105e-18, 1, 0.375, 1, 0.06867966, 0, -0.053658426, 0.9961947, 0.5, 1, 1.6843035e-17, 0, -1.3159221e-17, 1)
+tracks/3/type = "position_3d"
+tracks/3/imported = false
+tracks/3/enabled = true
+tracks/3/path = NodePath("Parts/body")
+tracks/3/interp = 1
+tracks/3/loop_wrap = true
+tracks/3/keys = PackedFloat32Array(0, 1, 0, 0, 0, 0.125, 1, 0.2905178, -1.3935957, 0.37184525, 0.25, 1, 0, 0, 0, 0.375, 1, -0.13711643, 1.4543648, -0.17550135, 0.5, 1, 0, 0, 0)
+tracks/4/type = "rotation_3d"
+tracks/4/imported = false
+tracks/4/enabled = true
+tracks/4/path = NodePath("Parts/head")
+tracks/4/interp = 1
+tracks/4/loop_wrap = true
+tracks/4/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 0.125, 1, -5.2636886e-18, 0, -6.7372144e-18, 1, 0.25, 1, 1.0527377e-17, 0, 1.3474429e-17, 1, 0.375, 1, -1.5791065e-17, 0, -2.0211642e-17, 1, 0.5, 1, 2.1054754e-17, 0, 2.6948858e-17, 1)
 
 [sub_resource type="Animation" id="Animation_hlagj"]
-length = 7.0
 loop_mode = 1
-tracks/0/type = "value"
-tracks/0/imported = false
-tracks/0/enabled = true
-tracks/0/path = NodePath(".:key_weight/7")
-tracks/0/interp = 1
-tracks/0/loop_wrap = true
-tracks/0/keys = {
-"times": PackedFloat32Array(0, 3.5, 4.5, 7),
-"transitions": PackedFloat32Array(1, 1, 1, 1),
-"update": 0,
-"values": [0.0, 0.74, 1.0, 0.0]
-}
 
 [sub_resource type="Animation" id="Animation_acvbs"]
+length = 4.0
 loop_mode = 1
-tracks/0/type = "value"
+tracks/0/type = "rotation_3d"
 tracks/0/imported = false
 tracks/0/enabled = true
-tracks/0/path = NodePath(".:key_weight/3")
+tracks/0/path = NodePath("Parts/body")
 tracks/0/interp = 1
 tracks/0/loop_wrap = true
-tracks/0/keys = {
-"times": PackedFloat32Array(0, 0.25, 0.5),
-"transitions": PackedFloat32Array(1, 1, 1),
-"update": 0,
-"values": [0.0, 1.0, 0.0]
-}
-tracks/1/type = "value"
+tracks/0/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 2, 1, 0, 0, 0, 1, 4, 1, 0, 0, 0, 1)
+tracks/1/type = "position_3d"
 tracks/1/imported = false
 tracks/1/enabled = true
-tracks/1/path = NodePath(".:key_weight/4")
+tracks/1/path = NodePath("Parts/body")
 tracks/1/interp = 1
 tracks/1/loop_wrap = true
-tracks/1/keys = {
-"times": PackedFloat32Array(0, 0.5, 0.75),
-"transitions": PackedFloat32Array(1, 1, 1),
-"update": 0,
-"values": [0.0, 0.0, 1.0]
-}
+tracks/1/keys = PackedFloat32Array(0, 1, 0, 0, 0, 2, 1, -0.14592552, 0.82499886, -0.19818306, 4, 1, 0, 0, 0)
+tracks/2/type = "scale_3d"
+tracks/2/imported = false
+tracks/2/enabled = true
+tracks/2/path = NodePath("Parts/body")
+tracks/2/interp = 1
+tracks/2/loop_wrap = true
+tracks/2/keys = PackedFloat32Array(0, 1, 1, 1, 1, 2, 1, 1.03, 1.05, 1.03, 4, 1, 1, 1, 1)
 
-[sub_resource type="AnimationLibrary" id="AnimationLibrary_qpbhm"]
+[sub_resource type="Animation" id="Animation_qpbhm"]
+length = 0.8
+loop_mode = 1
+tracks/0/type = "rotation_3d"
+tracks/0/imported = false
+tracks/0/enabled = true
+tracks/0/path = NodePath("Parts/leg_l")
+tracks/0/interp = 1
+tracks/0/loop_wrap = true
+tracks/0/keys = PackedFloat32Array(0, 1, -0.148942, 0, -0.19063707, 0.9702957, 0.2, 1, -9.211454e-18, 0, -1.17901246e-17, 1, 0.4, 1, 0.148942, 0, 0.19063707, 0.9702957, 0.6, 1, 2.7634364e-17, 0, 3.5370375e-17, 1, 0.8, 1, -0.148942, 0, -0.19063707, 0.9702957)
+tracks/1/type = "rotation_3d"
+tracks/1/imported = false
+tracks/1/enabled = true
+tracks/1/path = NodePath("Parts/leg_r")
+tracks/1/interp = 1
+tracks/1/loop_wrap = true
+tracks/1/keys = PackedFloat32Array(0, 1, 0.148942, 0, 0.19063707, 0.9702957, 0.2, 1, 9.211454e-18, 0, 1.17901246e-17, 1, 0.4, 1, -0.148942, 0, -0.19063707, 0.9702957, 0.6, 1, -2.7634364e-17, 0, -3.5370375e-17, 1, 0.8, 1, 0.148942, 0, 0.19063707, 0.9702957)
+tracks/2/type = "rotation_3d"
+tracks/2/imported = false
+tracks/2/enabled = true
+tracks/2/path = NodePath("Parts/body")
+tracks/2/interp = 1
+tracks/2/loop_wrap = true
+tracks/2/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 0.2, 1, -0.027501179, 0, 0.021486273, 0.99939084, 0.4, 1, -3.3686072e-18, 0, 2.6318443e-18, 1, 0.6, 1, 0.027501179, 0, -0.021486273, 0.99939084, 0.8, 1, 6.7372144e-18, 0, -5.2636886e-18, 1)
+tracks/3/type = "position_3d"
+tracks/3/imported = false
+tracks/3/enabled = true
+tracks/3/path = NodePath("Parts/body")
+tracks/3/interp = 1
+tracks/3/loop_wrap = true
+tracks/3/keys = PackedFloat32Array(0, 1, 0, 0, 0, 0.2, 1, 0.09819126, 0.032842755, 0.12567854, 0.4, 1, 0, 7.347881e-17, 0, 0.6, 1, -0.07359409, 1.1769012, -0.0941968, 0.8, 1, 0, 1.4695762e-16, 0)
+
+[sub_resource type="AnimationLibrary" id="AnimationLibrary_onnhk"]
 _data = {
-&"chiggin_flap": SubResource("Animation_wlnq4"),
-&"chiggin_head_turn": SubResource("Animation_nii3w"),
-&"chiggin_idle": SubResource("Animation_hlagj"),
-&"chiggin_walk": SubResource("Animation_acvbs")
+&"chiggin_flap": SubResource("Animation_nii3w"),
+&"chiggin_head_turn": SubResource("Animation_hlagj"),
+&"chiggin_idle": SubResource("Animation_acvbs"),
+&"chiggin_walk": SubResource("Animation_qpbhm")
 }
 
 [node name="Chiggin" type="DensityBody3D" unique_id=1336257053]
-shape = ExtResource("1_shape")
+shape = ExtResource("1_wlnq4")
 bounce = 0.2
 gravity_scale = 0.212
 angular_damp = 1.0
@@ -109,4 +123,4 @@ script = ExtResource("2_script")
 facing_offset = -142.0
 
 [node name="AnimationPlayer" type="AnimationPlayer" parent="." unique_id=1164557582]
-libraries/ = SubResource("AnimationLibrary_qpbhm")
+libraries/ = SubResource("AnimationLibrary_onnhk")

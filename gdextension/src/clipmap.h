@@ -5,6 +5,7 @@
 #include <godot_cpp/variant/vector3.hpp>
 #include <godot_cpp/variant/vector3i.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -25,10 +26,14 @@ namespace godot {
 // level moves, texels still inside it stay where they are and only the newly
 // covered slabs are computed, on a worker thread.
 //
-// Each level is uploaded as an Image::FORMAT_RGBA8 2D texture array with one
-// layer per z slice (storage z = world texel z mod size), x fastest, then y:
-// layers that changed can be uploaded on their own, a few per frame. The
-// shader interpolates between layers itself: a GPU texel holds the density
+// On the GPU each level's storage is cut into PAGE^3 pages (storage texels,
+// so a page is the same slot whatever the level's origin), and only pages
+// with surface in them are kept, each a layer of one texture array shared
+// by every level (SculptTerrain::upload_level()); a page of nothing but far
+// air or far rock is only an entry in the page table saying which. Changes
+// mark the pages they touch (page_dirty), which go up one layer each, so an
+// edit sends a few small pages rather than whole slices of the level. The
+// shader interpolates between slices itself: a GPU texel holds the density
 // of its slice (R) and of the next one up (G), so one read gives both, then
 // the material (B, A). Here a texel is three bytes: R, the
 // density at its point in 1/16 of the level's texel size
@@ -49,7 +54,33 @@ public:
 	// Brick distances stop counting here (it means "this far or more"), so a
 	// change to one brick only affects distances within this many bricks.
 	static constexpr int MAX_BRICK_DISTANCE = 8;
+	// A brick's byte: its distance (low 4 bits) and the pyramid above it,
+	// a 4-ary tree of world-aligned groups: EMPTY_32 if its group of 4^3
+	// bricks (32^3 texels) has no surface, EMPTY_128 if its group of 16^3
+	// bricks (128^3 texels) has none. Rays cross an empty group in one step
+	// (terrain_common.gdshaderinc, far_distance()).
+	static constexpr uint8_t BRICK_DISTANCE_MASK = 15;
+	// Off for now: building the groups cost ~0.16 ms a level update (CPU,
+	// while sculpting) for ~0.05-0.15 ms less marching (GPU, an Intel HD
+	// 4400). Off, no brick is marked empty and rays step as without it.
+	static constexpr bool PYRAMID = false;
+	static constexpr uint8_t EMPTY_32 = 16;
+	static constexpr uint8_t EMPTY_128 = 32;
+	// Two bytes' worth at once for the GPU while texels are still going up:
+	// the nearer distance, empty only if both say so (safe for either).
+	static uint8_t conservative(uint8_t a, uint8_t b) {
+		return (uint8_t)(std::min(a & BRICK_DISTANCE_MASK, b & BRICK_DISTANCE_MASK) | (a & b & (EMPTY_32 | EMPTY_128)));
+	}
 	static constexpr int TEXEL_BYTES = 3;
+	// Pages on the GPU (see above): PAGE^3 storage texels each.
+	static constexpr int PAGE = 32;
+	int get_pages() const { return size / PAGE; } // a side, per level
+	size_t page_index(const Vector3i &p_page) const { return ((size_t)p_page.z * get_pages() + p_page.y) * get_pages() + p_page.x; }
+	// Whether a worker owns level p_level's texels now (a distance pass
+	// writing them back, or a move): they may be part way through changing.
+	bool busy(int p_level) const { return applying(p_level) || (p_level < (int)jobs.size() && jobs[p_level]); }
+	// A coordinate wrapped into storage (0 .. p_size - 1).
+	static int wrap_storage(int p_value, int p_size) { return wrap(p_value, p_size); }
 
 	// The shader uses level l within this many texels of the camera (largest of
 	// |dx|, |dy|, |dz|), which the level always covers: size / 2 - RECENTER -
@@ -69,9 +100,10 @@ public:
 		// both costs less than two (see queue_fix()), so edits far apart
 		// don't make one pass over everything between them.
 		std::vector<std::pair<Vector3i, Vector3i>> fix_boxes;
-		// Per storage layer: changed since uploaded, 0 = no; 2 = by an edit or
-		// a fix (goes up first: it's where the player is looking), 1 = by a move.
-		std::vector<uint8_t> layer_dirty;
+		// Per page (page_index()): changed since uploaded, 0 = no; 2 = by an
+		// edit or a fix (goes up first: it's where the player is looking), 1 =
+		// by a move.
+		std::vector<uint8_t> page_dirty;
 		// The brick distances on the GPU. While some layers aren't up yet, the
 		// GPU holds texels of older and newer contents at once: each brick
 		// goes up as the least of what it said and says now (safe for both;
@@ -129,9 +161,9 @@ public:
 	void refresh(VoxelWorld &r_world, const Vector3i &p_min, const Vector3i &p_max);
 	// Works out the distances refresh() and moves left to do (see
 	// start_fix()), once a frame: starts a pass per level with work on a
-	// worker thread and writes back those that finished. p_all: all of it
-	// now. Returns whether anything changed.
-	bool fix_pending(const VoxelWorld &p_world, bool p_all);
+	// worker thread, which writes its result back there too, and marks those
+	// written. p_all: all of it now, here. Returns whether anything changed.
+	bool fix_pending(VoxelWorld &r_world, bool p_all);
 	// The slowest finish_job() since the last take, per part ("raw",
 	// "patch", "queue", "pending"), the slowest start_job() ("start") and
 	// per level ("L0".."); then zeroed.
@@ -197,8 +229,9 @@ private:
 	double finish_part_ms[7] = {}; // see take_finish_times(); [4]: start_job(), [5] fix_pending()'s start_fix(), [6] its apply_fix()
 	double finish_level_ms[16] = {};
 	// fix_pending()'s passes, one per level at a time, on a worker thread:
-	// the raw values needed are copied out first, and the result written
-	// back on the main thread a frame or so later.
+	// the raw values needed are copied out first, the pass works out the new
+	// values, and then (the level's texels left to it meanwhile: see
+	// prepare_apply()) writes them back, on the worker too.
 	struct FixJob {
 		Vector3i min, max; // the box asked for (world texels)
 		Vector3i a, n; // read: first texel, size
@@ -215,6 +248,15 @@ private:
 		// worker, and fix_pending() applies them once it has finished.
 		Vector3i shift; // texels to add to the boxes
 		bool dropped = false; // the level was rebuilt: throw the result away
+		// The write-back. Main thread: prepare_apply() sets c0, c1 and requeued
+		// and starts it; the worker writes the texels and fills z0, z1 and
+		// brick_flags; finish_apply() marks them once applied.
+		bool applying = false;
+		std::atomic<bool> applied{ false };
+		Vector3i c0, c1; // what is written: the part still in the level
+		std::vector<std::pair<Vector3i, Vector3i>> requeued; // edited since: not written (queued again)
+		int z0 = INT32_MAX, z1 = INT32_MIN; // the texels changed (world z)
+		std::vector<std::pair<size_t, uint8_t>> brick_flags; // storage brick -> has surface, of the bricks written
 	};
 	std::vector<std::unique_ptr<FixJob>> fix_jobs; // per level, or null
 
@@ -255,17 +297,42 @@ private:
 	//
 	// Main thread: copies what a pass over [p_min, p_max] reads (null if
 	// nothing of it is in the level).
-	std::unique_ptr<FixJob> start_fix(Level &r_level, int p_level, const VoxelWorld &p_world, const Vector3i &p_min, const Vector3i &p_max);
+	// p_copy false: the raw values are left for copy_fix_raw() (on the
+	// worker, while the level's texels and raw values are the pass's).
+	std::unique_ptr<FixJob> start_fix(Level &r_level, int p_level, const VoxelWorld &p_world, const Vector3i &p_min, const Vector3i &p_max, bool p_copy = true);
+	void copy_fix_raw(const Level &p_level, FixJob &r_job) const;
 	// Any thread: the pass itself, from the copy only.
 	static void compute_fix(FixJob &r_job);
 	// Main thread: writes the result. Returns whether a brick's has_surface changed.
-	bool apply_fix(Level &r_level, const FixJob &p_job);
+	bool apply_fix(Level &r_level, FixJob &r_job);
+	// apply_fix() in parts. Main thread: what of the pass is still to be
+	// written (false: nothing). Worker (or main) thread: writes it, noting
+	// what changed; nothing else writes the level's texels meanwhile (its
+	// edits wait in pending_edits, its move's finish waits, shift() waits).
+	// Main thread: marks what changed; returns whether a brick's
+	// has_surface did.
+	bool prepare_apply(const Level &p_level, FixJob &r_job) const;
+	void apply_fix_texels(Level &r_level, FixJob &r_job) const;
+	bool finish_apply(Level &r_level, const FixJob &p_job);
+	// Whether level p_level's pass is running on its worker: copying the raw
+	// values, working out the distances, writing them back. The level's
+	// texels and raw values are the worker's until then (see apply_fix_texels()).
+	bool applying(int p_level) const { return p_level < (int)fix_jobs.size() && fix_jobs[p_level] && fix_jobs[p_level]->applying; }
+	// Main thread: waits for level p_level's write-back and finishes it
+	// (marks, edits it held back), if one is running.
+	void wait_apply(int p_level, VoxelWorld &r_world);
+	// Main thread: edits held back while a write-back ran, done now (unless a
+	// move is running: its finish does them).
+	void replay_pending_edits(int p_level, VoxelWorld &r_world);
 	static void queue_fix(Level &r_level, const Vector3i &p_min, const Vector3i &p_max);
 	// Returns whether any brick's flag changed.
 	bool update_has_surface(Level &r_level, const Vector3i &p_min, const Vector3i &p_max);
 	void update_brick_distances(Level &r_level);
 	// Marks the layers holding world texels z in [p_z0, p_z1] as changed.
-	void mark_layers(Level &r_level, int p_z0, int p_z1, uint8_t p_priority);
+	// Marks the pages holding world texels [p_lo, p_hi] for upload, and those
+	// whose apron reaches into them (a page also holds the row, column and
+	// slice past its far side, for interpolation: the texel below p_lo too).
+	void mark_box(Level &r_level, const Vector3i &p_lo, const Vector3i &p_hi, uint8_t p_priority);
 
 	static int wrap(int p_value, int p_size) {
 		const int m = p_value % p_size;

@@ -7,7 +7,7 @@ extends "res://scripts/features/feature.gd"
 ## Where it meets the ground is found from the shape itself: the middle of
 ## its lowest solid layer (the foot of a stem, say), so it doesn't matter
 ## where the selection's centre was. Only its plain shape is placed (key 0:
-## features are ground, without shape keys).
+## features are ground, one grid: a model's parts merged).
 
 ## The shape files (.res / .tres DensityShapes).
 var shape_paths: PackedStringArray = []
@@ -28,12 +28,10 @@ func _load(p_path: String) -> DensityShape:
 		push_warning("Feature %s: no shape at %s" % [id, p_path])
 		return null
 	var loaded := load(p_path) as DensityShape
-	if loaded == null or loaded.get_key_count() == 0:
+	if loaded == null:
 		push_warning("Feature %s: %s isn't a density shape" % [id, p_path])
 		return null
-	var shape := loaded.duplicate_shape()
-	while shape.get_key_count() > 1:
-		shape.remove_key(shape.get_key_count() - 1)
+	var shape := loaded.merged().duplicate_shape()  # (a model's parts as one)
 	shape.set_origin(shape.get_origin() - foot_of(shape))
 	return shape
 

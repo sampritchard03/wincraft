@@ -1,38 +1,37 @@
 extends Node
 ## The object editor: press M looking at a ball, frog or other body to edit
 ## it (M again to leave). The body holds still and a panel and timeline
-## appear. The usual tools sculpt and paint it (the panel's "Sculpt" picks
-## whether brushes change the shape itself or one key).
+## appear. The usual tools sculpt and paint it.
 ##
-## Shape keys: a body's shape can hold several keys (like a mesh's shape
-## keys), each with a name and a weight slider: a key at 1 shows all of it,
-## and several at once add up (a mouth key and a leg key both at 1: mouth
-## open and leg out). Key 0 is the plain shape the others are added to.
-## Clicking a key's name makes it the current key (the key buttons act on
-## it, and "Sculpt: Current key" sculpts it). "Add key" makes a new key of
-## how the body looks now and makes it current. Grab or snake hook on one key
-## moves its parts (weighing it in then moves them there, keeping their
-## shape), other brushes add to that key only. Sculpting "All keys" changes
-## the shape itself where the brush is on it as shown, so what you add
-## follows the part it's on in every key.
+## Parts: an entity's model can be several rigid parts on joints (a body, a
+## head, legs: DensityShape), each its own grid. Click a part's name to make
+## it the current part (tinted while it is). "New part here" puts a new,
+## empty part on the current one with its joint (pivot) where the crosshair
+## goes into the body; then "Brush: gives what it's on to the current part"
+## moves what you brush over into it (cutting a model into parts). "Pivot
+## here" moves the current part's joint to the crosshair, "Merge away" gives
+## its solid back to the part it hangs from. "Brush" also picks whether
+## brushes sculpt whichever part they're on (adding: the part most solid
+## there) or only the current one. Where parts meet they join smoothly.
 ##
-## Animation: each weight is keyed on a track of its own (".:key_weight/2"
-## ...), with Auto key as you move its slider; I keys every weight in use at
-## the current frame, U removes the keys there, Y plays / pauses, , and .
-## step a frame (Shift: to the previous / next key). Tab frees the mouse for
-## the panels (settings, animations, export). "Plays by itself" picks the
-## animation the body plays on its own when not being edited (a ball's
-## "ball1", say): it's saved with the world's objects.
+## Animation: the current part's sliders turn (and move) it about its joint;
+## each joint is keyed on tracks of its own ("Parts/head" rotation and
+## position), with Auto key as you move a slider; I keys every joint that's
+## moved (or keyed already) at the current frame, U removes the keys there,
+## Y plays / pauses, , and . step a frame (Shift: to the previous / next
+## key). Tab frees the mouse for the panels (settings, animations, export).
+## "Plays by itself" picks the animation the body plays on its own when not
+## being edited (a ball's "ball1", say): it's saved with the world's objects.
 ##
 ## The animations live on the body itself, in its AnimationPlayer (made if
-## it has none), so the frog's AnimationTree, say, can play what you make here.
+## it has none), so a frog's AnimationTree plays what you make here.
 ##
-## Shape keys and animation are for entities only (entity.gd: balls, frogs,
+## Parts and animation are for entities only (entity.gd: balls, frogs,
 ## chiggins): a plain physics object (P, Ctrl+O, a piece cut off) is loose
 ## ground, one shape, so for one the editor shows only its sculpting and
 ## physics settings.
 ##
-## A frog or chiggin (creatures.gd): what's changed here (its shape,
+## A frog or chiggin (creatures.gd): what's changed here (its shape, parts,
 ## animations, facing) is this one's own until "Update others" gives it to
 ## the rest of its kind, or, marked unique, to those of its kind with the
 ## same unique name.
@@ -74,15 +73,19 @@ var timeline_panel: PanelContainer
 var title_label: Label
 var help_label: Label
 var status_label: Label
-var weights_box: VBoxContainer
-var weight_sliders: Array[HSlider] = []
-var key_buttons: Array[Button] = []
-var edit_key_select: OptionButton
-var key_name_edit: LineEdit
+var parts_box: VBoxContainer
+var part_buttons: Array[Button] = []
+var part_name_edit: LineEdit
+var sculpt_select: OptionButton
+var current_part := 0  # the part the part buttons and sliders act on
+## What brushes do: whichever part they're on, the current part only, or
+## give what they're on to the current part.
+enum Sculpt { ANY, CURRENT, ASSIGN }
+var sculpt_mode := Sculpt.ANY
+var kept_targets := {}  # body instance id -> [current part, sculpt mode] when it was last closed
+var turn_sliders: Array[HSlider] = []  # the current part's joint, degrees about x, y, z
+var move_spins: Array[SpinBox] = []  # and moved (its own units)
 var plays_select: OptionButton
-var current_key := 0  # the key the key buttons act on
-var sculpt_target := -1  # what brushes edit: -1 all keys, -2 the current key, else that key
-var kept_targets := {}  # body instance id -> [current key, sculpt target] when it was last closed
 var physics_check: CheckBox
 var voxel_select: OptionButton
 ## The voxel sizes offered (finer: more detail, but a smaller object fits:
@@ -107,10 +110,10 @@ var unique_check: CheckBox
 var unique_name_edit: LineEdit
 var library_before: AnimationLibrary = null  # a creature's animations when it was opened
 var updating_ui := false  # filling the panels in: their signals are ignored
-var entity_controls: Array[Control] = []  # shown only for an entity (shape keys, animation)
+var entity_controls: Array[Control] = []  # shown only for an entity (parts, animation)
 var plain_label: Label  # shown instead, for a plain physics object
 var seen_shape: DensityShape = null
-var seen_keys := -1
+var seen_parts := -1  # its structure version (parts added, renamed...)
 ## Dragging the centre of mass (not automatic): pressed on its star, it
 ## follows the crosshair across the plane facing the camera.
 var com_dragging := false
@@ -182,7 +185,7 @@ func has_point(p_position: Vector2) -> bool:
 			or (timeline_panel.visible and timeline_panel.get_global_rect().has_point(p_position)))
 
 
-## Whether the body being edited may have shape keys and animations.
+## Whether the body being edited may have parts and animations.
 func _is_entity() -> bool:
 	return is_instance_valid(body) and PhysicsObject.body_is_entity(body)
 
@@ -231,14 +234,10 @@ func open(p_body: DensityBody3D) -> void:
 	var names := player.get_animation_list()
 	var plays: String = BodyAnimation.get_plays(body)
 	anim_name = plays if plays != "" else (names[0] if not names.is_empty() else "")
-	if not _has_pose_tracks():
-		body.pose = 0.0  # (keys are weighed in on top of key 0)
-	# The keys it was left on, if it's been open before.
-	var kept: Array = kept_targets.get(body.get_instance_id(), [current_key, -1])
-	var key_count := body.shape.get_key_count()
-	current_key = clampi(kept[0], 0, maxi(key_count - 1, 0))
-	sculpt_target = kept[1] if kept[1] < key_count else -1
-	body.edit_key = -1
+	# The part it was left on, if it's been open before.
+	var kept: Array = kept_targets.get(body.get_instance_id(), [0, Sculpt.ANY])
+	current_part = clampi(kept[0], 0, body.get_part_count() - 1)
+	sculpt_mode = kept[1]
 	time = 0.0
 	playing = false
 	physics_check.set_pressed_no_signal(false)
@@ -254,12 +253,14 @@ func close() -> void:
 	ui.visible = false
 	line_mesh.clear_surfaces()
 	if is_instance_valid(body):
-		kept_targets[body.get_instance_id()] = [current_key, sculpt_target]
+		kept_targets[body.get_instance_id()] = [current_part, sculpt_mode]
 		if library_before != null and Creatures.library_dict(Creatures.library_of(body)) == Creatures.library_dict(library_before):
 			Creatures.set_library(body, library_before)  # (unchanged: its kind's again)
 		library_before = null
 		body.remove_meta("editing")
-		body.edit_key = -1
+		body.edit_part = -1
+		body.assign_part = -1
+		body.highlighted_part = -1
 		body.freeze = was_frozen
 		body.sleeping = false
 		if is_instance_valid(player):
@@ -270,6 +271,8 @@ func close() -> void:
 		var plays: String = BodyAnimation.get_plays(body)
 		if plays != "":
 			BodyAnimation.set_plays(body, plays)
+		if body.has_method("refresh_animation"):
+			body.refresh_animation()  # (a creature's tree, for what was changed here)
 	body = null
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
@@ -289,13 +292,13 @@ func _process(_delta: float) -> void:
 		else:
 			playing = false
 			play_button.text = "Play (Y)"
-	# Undo / redo may have swapped the shape (and its keys) under us.
-	if body.shape != seen_shape or body.shape.get_key_count() != seen_keys:
+	# Undo / redo may have swapped the shape (and its parts) under us.
+	if body.shape != seen_shape or body.shape.get_structure_version() != seen_parts:
 		seen_shape = body.shape
-		seen_keys = body.shape.get_key_count()
+		seen_parts = body.shape.get_structure_version()
 		_refresh_ui()
 	if playing:
-		_show_weights()
+		_show_pose()
 	if com_dragging:
 		if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) or world.assume_captured:
 			_drag_com()
@@ -351,47 +354,59 @@ func _new_animation(p_name := "anim") -> void:
 	_show_time()
 	_refresh_ui()
 
-## Keys the body's key weights that are in use (not 0, or already on a
-## track) at the current time.
+## Keys every joint that's moved from rest (or keyed already) at the
+## current time.
 func _insert_keys() -> void:
-	if not _is_entity() or body.shape.get_key_count() < 2:
+	if not _is_entity():
 		return
 	if _anim() == null:
 		_new_animation()
-	for k in body.shape.get_key_count():
-		var path := _weight_path(k)
-		if body.get_key_weight(k) != 0.0 or _anim().find_track(path, Animation.TYPE_VALUE) >= 0:
-			_set_key(_anim(), path, Animation.TYPE_VALUE, body.get_key_weight(k))
+	for k in body.get_part_count():
+		_insert_part_keys(k, false)
 	timeline.queue_redraw()
 
-## Whether any of the body's animations moves its `pose` (the frog's do:
-## left alone then).
-func _has_pose_tracks() -> bool:
-	for anim_key in player.get_animation_list():
-		if player.get_animation(anim_key).find_track(NodePath(".:pose"), Animation.TYPE_VALUE) >= 0:
-			return true
-	return false
-
-func _weight_path(p_key: int) -> NodePath:
-	return NodePath(".:key_weight/%d" % p_key)
-
-## Keys one key weight at the current time.
-func _insert_weight_key(p_key: int) -> void:
-	if not is_instance_valid(body):
+## Keys part p_part's joint at the current time: its rotation, and its
+## position if it's moved (or keyed already). p_always: even at rest.
+func _insert_part_keys(p_part: int, p_always := true) -> void:
+	var node := body.get_part_node(p_part)
+	if node == null:
 		return
 	if _anim() == null:
 		_new_animation()
-	_set_key(_anim(), _weight_path(p_key), Animation.TYPE_VALUE, body.get_key_weight(p_key))
+	var path := BodyAnimation.part_path(body.shape.get_part_name(p_part))
+	var anim := _anim()
+	var turned := not node.quaternion.is_equal_approx(Quaternion.IDENTITY)
+	var moved := not node.position.is_zero_approx()
+	if p_always or turned or anim.find_track(path, Animation.TYPE_ROTATION_3D) >= 0:
+		_set_key(anim, path, Animation.TYPE_ROTATION_3D, node.quaternion)
+	if moved or anim.find_track(path, Animation.TYPE_POSITION_3D) >= 0:
+		_set_key(anim, path, Animation.TYPE_POSITION_3D, node.position)
 	timeline.queue_redraw()
 
-## The weight sliders as the body has them.
-func _show_weights() -> void:
+## The current part's sliders as its joint has it.
+func _show_pose() -> void:
 	if not is_instance_valid(body):
 		return
+	var node := body.get_part_node(current_part)
 	updating_ui = true
-	for k in weight_sliders.size():
-		weight_sliders[k].value = body.get_key_weight(k)
+	var turn := node.rotation_degrees if node != null else Vector3.ZERO
+	var at := node.position if node != null else Vector3.ZERO
+	for a in turn_sliders.size():
+		turn_sliders[a].value = wrapf(turn[a], -180.0, 180.0)
+		move_spins[a].value = at[a]
 	updating_ui = false
+
+## The current part's joint from its sliders (auto key: keyed).
+func _pose_from_sliders() -> void:
+	if updating_ui or not is_instance_valid(body):
+		return
+	var node := body.get_part_node(current_part)
+	if node == null:
+		return
+	node.rotation_degrees = Vector3(turn_sliders[0].value, turn_sliders[1].value, turn_sliders[2].value)
+	node.position = Vector3(move_spins[0].value, move_spins[1].value, move_spins[2].value)
+	if auto_key:
+		_insert_part_keys(current_part)
 
 func _set_key(p_anim: Animation, p_path: NodePath, p_type: Animation.TrackType, p_value) -> void:
 	var track := p_anim.find_track(p_path, p_type)
@@ -484,7 +499,7 @@ func _show_time() -> void:
 	player.seek(time, true)
 	if not playing:
 		player.pause()
-	_show_weights()
+	_show_pose()
 
 
 # --- Drawing --------------------------------------------------------------------
@@ -597,36 +612,63 @@ func _make_panels() -> void:
 	scroll.add_child(box)
 	title_label = Label.new()
 	box.add_child(title_label)
-	plain_label = _label("A plain physics object: one shape, no shape keys or animation (those are for entities: balls, frogs, chiggins)")
+	plain_label = _label("A plain physics object: one shape, no parts or animation (those are for entities: balls, frogs, chiggins)")
 	plain_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	box.add_child(plain_label)
-	var keys_label := _label("Shape keys (click a name: current key; weights add up)")
-	box.add_child(keys_label)
-	weights_box = VBoxContainer.new()
-	box.add_child(weights_box)
-	var key_row := HBoxContainer.new()
-	box.add_child(key_row)
-	_button(key_row, "Add key", _add_key)
-	_button(key_row, "<", func() -> void: _move_key(-1))
-	_button(key_row, ">", func() -> void: _move_key(1))
-	_button(key_row, "Reset", _reset_key)
-	_button(key_row, "Remove", _remove_key)
-	key_name_edit = LineEdit.new()
-	key_name_edit.placeholder_text = "Name the current key (Enter)"
-	key_name_edit.text_submitted.connect(func(t: String) -> void:
-		_rename_key(t)
-		key_name_edit.text = ""
-		key_name_edit.release_focus())
-	box.add_child(key_name_edit)
-	var sculpt_label := _label("Sculpt")
+	var parts_label := _label("Parts (click a name: the current part, tinted)")
+	box.add_child(parts_label)
+	parts_box = VBoxContainer.new()
+	box.add_child(parts_box)
+	var part_row := HBoxContainer.new()
+	box.add_child(part_row)
+	_button(part_row, "New part here", _add_part).tooltip_text = "A new, empty part on the current one, its joint where the crosshair goes into the body; brushes then give it what they're on"
+	_button(part_row, "Pivot here", _pivot_here).tooltip_text = "Moves the current part's joint (what it turns about) to where the crosshair goes into the body"
+	_button(part_row, "Merge away", _remove_part).tooltip_text = "Takes the current part away: its solid joins the part it hangs from"
+	part_name_edit = LineEdit.new()
+	part_name_edit.placeholder_text = "Name the current part (Enter)"
+	part_name_edit.text_submitted.connect(func(t: String) -> void:
+		_rename_part(t)
+		part_name_edit.text = ""
+		part_name_edit.release_focus())
+	box.add_child(part_name_edit)
+	var sculpt_label := _label("Brush")
 	box.add_child(sculpt_label)
-	edit_key_select = OptionButton.new()
-	edit_key_select.focus_mode = Control.FOCUS_NONE
-	edit_key_select.item_selected.connect(func(i: int) -> void:
+	sculpt_select = OptionButton.new()
+	sculpt_select.focus_mode = Control.FOCUS_NONE
+	sculpt_select.add_item("Sculpts the part it's on", Sculpt.ANY)
+	sculpt_select.add_item("Sculpts the current part only", Sculpt.CURRENT)
+	sculpt_select.add_item("Gives what it's on to the current part", Sculpt.ASSIGN)
+	sculpt_select.item_selected.connect(func(i: int) -> void:
 		if not updating_ui and is_instance_valid(body):
-			sculpt_target = edit_key_select.get_item_id(i)
+			sculpt_mode = sculpt_select.get_item_id(i) as Sculpt
 			_apply_sculpt_target())
-	box.add_child(edit_key_select)
+	box.add_child(sculpt_select)
+	var pose_label := _label("Current part's joint: turn (degrees) and move")
+	box.add_child(pose_label)
+	var pose_box := VBoxContainer.new()
+	box.add_child(pose_box)
+	turn_sliders.clear()
+	move_spins.clear()
+	for axis in ["X", "Y", "Z"]:
+		var row := HBoxContainer.new()
+		pose_box.add_child(row)
+		row.add_child(_label(axis))
+		var slider := HSlider.new()
+		slider.min_value = -180.0
+		slider.max_value = 180.0
+		slider.step = 1.0
+		slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		slider.focus_mode = Control.FOCUS_NONE
+		slider.value_changed.connect(func(_v: float) -> void: _pose_from_sliders())
+		row.add_child(slider)
+		turn_sliders.append(slider)
+		var spin := _spin(row, -64.0, 64.0, 0.25, func(_v: float) -> void: _pose_from_sliders())
+		spin.tooltip_text = "Moves the part along its %s" % axis.to_lower()
+		move_spins.append(spin)
+	var pose_row := HBoxContainer.new()
+	pose_box.add_child(pose_row)
+	_button(pose_row, "Rest", _rest_part).tooltip_text = "The current part back to how it is at rest"
+	_button(pose_row, "Key part", func() -> void: _insert_part_keys(current_part)).tooltip_text = "Keys the current part's joint at this frame"
 	physics_check = _check(box, "Physics on (test it; off puts it back)", _set_physics)
 	auto_com_check = _check(box, "Auto centre of mass", func(on: bool) -> void:
 		if is_instance_valid(body):
@@ -654,7 +696,7 @@ func _make_panels() -> void:
 	group_row = VBoxContainer.new()
 	box.add_child(group_row)
 	var update_button := _button(group_row, "Update others", _update_others)
-	update_button.tooltip_text = "Gives this one's shape, shape keys, animations and facing to the rest of its kind (those not unique), or, if it's unique, to those of its kind with its unique name. Until then, what's changed here is this one's alone. Ctrl+Z undoes"
+	update_button.tooltip_text = "Gives this one's shape, parts, animations and facing to the rest of its kind (those not unique), or, if it's unique, to those of its kind with its unique name. Until then, what's changed here is this one's alone. Ctrl+Z undoes"
 	unique_check = _check(group_row, "Is unique", func(on: bool) -> void:
 		if is_instance_valid(body):
 			Creatures.set_unique(body, on, unique_name_edit.text)
@@ -671,7 +713,7 @@ func _make_panels() -> void:
 		unique_name_edit.release_focus())
 	unique_name_edit.text_changed.connect(set_name)
 	group_row.add_child(unique_name_edit)
-	autokey_check = _check(box, "Auto key the weight sliders", func(on: bool) -> void: auto_key = on)
+	autokey_check = _check(box, "Auto key the joint sliders", func(on: bool) -> void: auto_key = on)
 	autokey_check.set_pressed_no_signal(true)
 	# (Here, not along the bottom: that row is full.)
 	var plays_label := _label("Plays by itself (when not editing)")
@@ -691,8 +733,8 @@ func _make_panels() -> void:
 		else:
 			body.set_meta(BodyAnimation.META, chosen))
 	box.add_child(plays_select)
-	entity_controls = [keys_label, weights_box, key_row, key_name_edit, sculpt_label, edit_key_select,
-			autokey_check, plays_label, plays_select]
+	entity_controls = [parts_label, parts_box, part_row, part_name_edit, sculpt_label, sculpt_select,
+			pose_label, pose_box, autokey_check, plays_label, plays_select]
 	var voxel_row := HBoxContainer.new()
 	box.add_child(voxel_row)
 	var voxel_label := Label.new()
@@ -713,14 +755,14 @@ func _make_panels() -> void:
 	mirror_row.add_child(mirror_label)
 	for keep_right in [false, true]:
 		var mirror_button := _button(mirror_row, "Left onto right" if not keep_right else "Right onto left", func() -> void: _mirror(keep_right))
-		mirror_button.tooltip_text = "Once: cuts it in half at the mirror symmetry's plane (E on it; a creature's runs down its middle) and makes the other half this half's mirror image, shape keys too, so symmetry lines up. Ctrl+Z undoes. (Shift+E in the world: the side you're looking from)"
+		mirror_button.tooltip_text = "Once: cuts it in half at the mirror symmetry's plane (E on it; a creature's runs down its middle) and makes the other half this half's mirror image (a part on this side, a leg say, gets a mirror-image twin on the other), so symmetry lines up. Ctrl+Z undoes. (Shift+E in the world: the side you're looking from)"
 	var files := HBoxContainer.new()
 	box.add_child(files)
-	_button(files, "Import model", _import_model).tooltip_text = "Replaces this one's model with a saved shape (.res); Shape keys it hasn't got are kept, empty, so the animations still find them: sculpt them again"
+	_button(files, "Import model", _import_model).tooltip_text = "Replaces this one's model with a saved shape (.res): its parts, by name, are what the animations move"
 	_button(files, "Export model", _export_model)
 	_button(files, "Export scene", _export_scene)
 	make_default_button = _button(files, "Make game default", _make_default)
-	make_default_button.tooltip_text = "A frog or chiggin: every one, in every world, starts out with this shape, these shape keys and these animations (writes the game's files)"
+	make_default_button.tooltip_text = "A frog or chiggin: every one, in every world, starts out with this shape, these parts and these animations (writes the game's files)"
 
 	# Animation: along the bottom.
 	timeline_panel = PanelContainer.new()
@@ -796,7 +838,7 @@ func _make_panels() -> void:
 	rows.add_child(status_label)
 	help_label = Label.new()
 	help_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	help_label.text = "The usual tools sculpt and paint the body.   M: leave   I: key the weights   U: delete key   Y: play   , .: frame (Shift: key)   Tab: mouse for these panels"
+	help_label.text = "The usual tools sculpt and paint the body.   M: leave   I: key the joints   U: delete key   Y: play   , .: frame (Shift: key)   Tab: mouse for these panels"
 	rows.add_child(help_label)
 
 func _label(p_text: String) -> Label:
@@ -905,18 +947,17 @@ func _refresh_ui() -> void:
 		return
 	updating_ui = true
 	var shape: DensityShape = body.shape
-	var keys := shape.get_key_count()
-	current_key = clampi(current_key, 0, maxi(keys - 1, 0))
-	if sculpt_target >= keys:
-		sculpt_target = -1
+	var parts := shape.get_part_count()
+	current_part = clampi(current_part, 0, parts - 1)
 	var entity := _is_entity()
-	title_label.text = "Object editor: %s   (%s)" % [body.name, "%d shape keys" % keys if entity else "plain object"]
+	title_label.text = "Object editor: %s   (%s)" % [body.name, ("%d parts" % parts if parts > 1 else "one part") if entity else "plain object"]
 	plain_label.visible = not entity
 	for control in entity_controls:
 		control.visible = entity
 	timeline_panel.visible = entity
 	if not entity:
-		sculpt_target = -1
+		sculpt_mode = Sculpt.ANY
+		current_part = 0
 	facing_row.visible = body.get("facing_offset") != null
 	if facing_row.visible:
 		facing_spin.set_value_no_signal(body.facing_offset)
@@ -942,54 +983,32 @@ func _refresh_ui() -> void:
 		voxel_select.set_item_metadata(voxel_select.item_count - 1, v)
 		if is_equal_approx(v, own):
 			voxel_select.select(voxel_select.item_count - 1)
-	edit_key_select.clear()
-	edit_key_select.add_item("All keys (the shape itself)", -1)
-	edit_key_select.add_item("Current key (%s)" % shape.get_key_label(current_key), -2)
-	for k in keys:
-		edit_key_select.add_item("%s only" % shape.get_key_label(k), k)
-	edit_key_select.select(edit_key_select.get_item_index(sculpt_target))
-	_apply_sculpt_target()
-	# A row per key: its name (click: the current key) and weight (key 0 is
-	# usually the plain shape the others are added to: its slider only
-	# works once it has a weight).
-	for child in weights_box.get_children():
+	sculpt_select.select(sculpt_select.get_item_index(sculpt_mode))
+	# A row per part (indented as it hangs from its parent): its name
+	# (click: the current part).
+	for child in parts_box.get_children():
 		child.queue_free()
-	weight_sliders.clear()
-	key_buttons.clear()
-	for k in keys:
-		var row := HBoxContainer.new()
-		weights_box.add_child(row)
+	part_buttons.clear()
+	for k in parts:
+		var depth := 0
+		var up := shape.get_part_parent(k)
+		while up >= 0 and depth < 16:
+			depth += 1
+			up = shape.get_part_parent(up)
 		var name_button := Button.new()
-		name_button.text = shape.get_key_label(k)
+		name_button.text = "    ".repeat(depth) + shape.get_part_name(k)
+		name_button.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		name_button.toggle_mode = true
-		name_button.button_pressed = k == current_key
+		name_button.button_pressed = k == current_part
 		name_button.focus_mode = Control.FOCUS_NONE
-		name_button.custom_minimum_size.x = 96
 		name_button.clip_text = true
-		name_button.tooltip_text = "Make %s the current key" % shape.get_key_label(k)
+		name_button.tooltip_text = "Make %s the current part" % shape.get_part_name(k)
 		var picked := k
-		name_button.pressed.connect(func() -> void: _set_current_key(picked))
-		row.add_child(name_button)
-		key_buttons.append(name_button)
-		var slider := HSlider.new()
-		slider.min_value = 0.0
-		slider.max_value = 1.0
-		slider.step = 0.01
-		slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		slider.focus_mode = Control.FOCUS_NONE
-		slider.value = body.get_key_weight(k)
-		slider.editable = k > 0 or body.get_key_weight(0) != 0.0
-		var key := k
-		slider.value_changed.connect(func(v: float) -> void:
-			if updating_ui or not is_instance_valid(body):
-				return
-			body.set_key_weight(key, v)
-			if auto_key:
-				_insert_weight_key(key)
-			if current_key != key:
-				_set_current_key(key))
-		row.add_child(slider)
-		weight_sliders.append(slider)
+		name_button.pressed.connect(func() -> void: _set_current_part(picked))
+		parts_box.add_child(name_button)
+		part_buttons.append(name_button)
+	_apply_sculpt_target()
+	_show_pose()
 	auto_com_check.set_pressed_no_signal(body.auto_center_of_mass)
 	anim_select.clear()
 	var names := player.get_animation_list()
@@ -1010,43 +1029,32 @@ func _refresh_ui() -> void:
 			plays_select.select(i + 1)
 	updating_ui = false
 
-## The key the key buttons act on.
-func _current_key() -> int:
-	return clampi(current_key, 0, maxi(body.shape.get_key_count() - 1, 0))
-
 ## (In place: a slider being dragged stays.)
-func _set_current_key(p_key: int) -> void:
-	current_key = p_key
-	for k in key_buttons.size():
-		key_buttons[k].set_pressed_no_signal(k == current_key)
-	var at := edit_key_select.get_item_index(-2)
-	if at >= 0:
-		edit_key_select.set_item_text(at, "Current key (%s)" % body.shape.get_key_label(current_key))
+func _set_current_part(p_part: int) -> void:
+	current_part = p_part
+	for k in part_buttons.size():
+		part_buttons[k].set_pressed_no_signal(k == current_part)
 	_apply_sculpt_target()
+	_show_pose()
 
-## Brushes edit what "Sculpt" says (the current key follows it).
+## Brushes do what "Brush" says; the current part is tinted.
 func _apply_sculpt_target() -> void:
 	if not is_instance_valid(body):
 		return
-	body.edit_key = _current_key() if sculpt_target == -2 else sculpt_target
+	var parts := body.get_part_count()
+	body.edit_part = current_part if sculpt_mode == Sculpt.CURRENT and parts > 1 else -1
+	body.assign_part = current_part if sculpt_mode == Sculpt.ASSIGN and parts > 1 else -1
+	body.highlighted_part = current_part if parts > 1 and _is_entity() else -1
 
-func _rename_key(p_name: String) -> void:
-	if not is_instance_valid(body) or body.shape.get_key_count() == 0:
+## The current part back to rest (auto key: keyed so).
+func _rest_part() -> void:
+	var node := body.get_part_node(current_part) if is_instance_valid(body) else null
+	if node == null:
 		return
-	var k := _current_key()
-	_change_shape(func(s: DensityShape) -> void: s.set_key_name(k, p_name))
-
-## After keys moved: animation tracks and the body's weights follow them
-## (p_map[old] = new, -1 removed).
-func _remap_keys(p_map: PackedInt32Array) -> void:
-	BodyAnimation.remap_weight_tracks(body, p_map)
-	var old: PackedFloat32Array = body.key_weights
-	var weights := PackedFloat32Array()
-	weights.resize(body.shape.get_key_count())
-	for i in mini(old.size(), p_map.size()):
-		if p_map[i] >= 0 and p_map[i] < weights.size():
-			weights[p_map[i]] = old[i]
-	body.key_weights = weights
+	node.transform = Transform3D.IDENTITY
+	_show_pose()
+	if auto_key:
+		_insert_part_keys(current_part)
 
 ## Changes a copy of the body's shape with p_change (given the copy), as one undo step.
 func _change_shape(p_change: Callable) -> void:
@@ -1060,78 +1068,83 @@ func _change_shape(p_change: Callable) -> void:
 			"part_shapes": [], "part_transform": body.global_transform, "parts": []})
 	_refresh_ui()
 
-## A new last key, as the body looks now (pose and key weights), picked for
-## sculpting and shown.
-func _add_key() -> void:
+## Where the crosshair goes into the body, in part p_part's own space
+## (as its joint has it now), or null.
+func _aimed_in_part(p_part: int):
+	var inside = _aimed_inside()
+	if inside == null:
+		notice = "Aim at the body (the crosshair on it)"
+		notice_until = Time.get_ticks_msec() + 5000
+		return null
+	return body.get_part_transform(p_part).affine_inverse() * body.to_local(inside)
+
+## A new part on the current one, its joint where the crosshair goes into
+## the body; made current, brushes giving it what they're on.
+func _add_part() -> void:
 	if not _is_entity():
 		return
-	var added := body.shape.get_key_count()
-	if added == 0:
+	if body.get_part_count() >= 16:
+		notice = "At most 16 parts"
+		notice_until = Time.get_ticks_msec() + 5000
 		return
-	var weights: PackedFloat32Array = body.key_weights
-	_change_shape(func(s: DensityShape) -> void: s.add_key(body.pose, weights))
-	# Shown as it was: the new key alone, at 1 (it has the others in it).
-	var shown := PackedFloat32Array()
-	shown.resize(added + 1)
-	shown[added] = 1.0
-	body.key_weights = shown
-	body.pose = 0.0
-	current_key = added
-	if auto_key:
-		_insert_keys()
+	var at = _aimed_in_part(current_part)
+	if at == null:
+		return
+	var parent := current_part
+	var added := [-1]
+	_change_shape(func(s: DensityShape) -> void: added[0] = s.add_part("part", parent, at))
+	if added[0] < 0:
+		return
+	current_part = added[0]
+	sculpt_mode = Sculpt.ASSIGN
 	_refresh_ui()
+	notice = "New part %s: brush over what belongs to it, then name it" % body.shape.get_part_name(current_part)
+	notice_until = Time.get_ticks_msec() + 10000
 
-## Moves the current key one place earlier (-1) or later (1).
-func _move_key(p_by: int) -> void:
+## The current part's joint to where the crosshair goes into the body (the
+## part stays where it is).
+func _pivot_here() -> void:
 	if not is_instance_valid(body):
 		return
-	var k := _current_key()
-	var to := k + p_by
-	if to < 0 or to >= body.shape.get_key_count():
+	if current_part == 0:
+		notice = "The root part has no joint of its own: pick another part"
+		notice_until = Time.get_ticks_msec() + 5000
 		return
-	_change_shape(func(s: DensityShape) -> void: s.move_key(k, to))
-	var map := PackedInt32Array(range(body.shape.get_key_count()))
-	map[k] = to
-	map[to] = k
-	_remap_keys(map)
-	current_key = to
-	if sculpt_target == k:
-		sculpt_target = to
-	elif sculpt_target == to:
-		sculpt_target = k
+	var at = _aimed_in_part(body.shape.get_part_parent(current_part))
+	if at == null:
+		return
+	var k := current_part
+	_change_shape(func(s: DensityShape) -> void: s.move_part_pivot(k, at))
+
+## The current part goes, its solid joining the part it hangs from.
+func _remove_part() -> void:
+	if not is_instance_valid(body) or current_part == 0:
+		return
+	var k := current_part
+	var part_name := body.shape.get_part_name(k)
+	var parent := body.shape.get_part_parent(k)
+	_change_shape(func(s: DensityShape) -> void: s.remove_part(k, true))
+	BodyAnimation.remove_part_tracks(body, part_name)
+	current_part = parent
 	_refresh_ui()
 
-## The current key back to the plain shape (no motion, nothing of its own).
-func _reset_key() -> void:
-	if not is_instance_valid(body):
+func _rename_part(p_name: String) -> void:
+	if not is_instance_valid(body) or p_name.strip_edges() == "":
 		return
-	var k := _current_key()
-	_change_shape(func(s: DensityShape) -> void: s.reset_key(k))
-
-func _remove_key() -> void:
-	if not is_instance_valid(body) or body.shape.get_key_count() <= 1:
-		return
-	var k := _current_key()
-	var count := body.shape.get_key_count()
-	_change_shape(func(s: DensityShape) -> void: s.remove_key(k))
-	var map := PackedInt32Array()
-	for i in count:
-		map.append(-1 if i == k else (i if i < k else i - 1))
-	_remap_keys(map)
-	if sculpt_target >= 0:
-		sculpt_target = -1
-	current_key = maxi(k - 1, 0)
-	body.pose = minf(body.pose, body.shape.get_key_count() - 1)
-	_refresh_ui()
+	var k := current_part
+	var old := body.shape.get_part_name(k)
+	var got := [old]
+	_change_shape(func(s: DensityShape) -> void: got[0] = s.set_part_name(k, p_name))
+	BodyAnimation.rename_part_tracks(body, old, got[0])
 
 func _update_status() -> void:
 	var anim := _anim()
 	var frame := roundi(time * fps)
-	status_label.text = "%s   frame %d / %d (%.2f s)   current key: %s" % [anim_name if anim != null else "(no animation: I keys one)", frame,
-			roundi(anim.length * fps) if anim != null else 0, time, body.shape.get_key_label(_current_key())]
+	status_label.text = "%s   frame %d / %d (%.2f s)   current part: %s" % [anim_name if anim != null else "(no animation: I keys one)", frame,
+			roundi(anim.length * fps) if anim != null else 0, time, body.shape.get_part_name(current_part)]
 	if Time.get_ticks_msec() < notice_until:
 		status_label.text += "      " + notice
-	world.info_label.text = "Object editor - %d shape keys   %d FPS" % [body.shape.get_key_count(), Engine.get_frames_per_second()]
+	world.info_label.text = "Object editor - %d parts   %d FPS" % [body.shape.get_part_count(), Engine.get_frames_per_second()]
 
 
 # --- Files --------------------------------------------------------------------------
@@ -1166,15 +1179,13 @@ func _make_default() -> void:
 		notice = world.creatures.save_as_default(body)
 	notice_until = Time.get_ticks_msec() + 8000
 
-## The shape with its pose keys (load it with Ctrl+O, or set it as a body's shape).
+## The shape with its parts (load it with Ctrl+O, or set it as a body's shape).
 func _export_model() -> void:
 	var shape: DensityShape = body.shape.duplicate_shape()
 	_open_dialog(FileDialog.FILE_MODE_SAVE_FILE, "*.res ; Density shape", func(path: String) -> void: _save(shape, path))
 
 ## Replaces the body's model with a saved shape (an export, a Ctrl+P), as one
-## undo step. Its keys stay where the animations expect them: the shape's own
-## first, then any of the old one's past those, empty (named as before), to
-## sculpt again.
+## undo step. Its parts are what the animations move, by name.
 func _import_model() -> void:
 	_open_dialog(FileDialog.FILE_MODE_OPEN_FILE, "*.res, *.tres ; Density shape", import_model_from)
 
@@ -1187,31 +1198,19 @@ func import_model_from(path: String) -> void:
 	var before: DensityShape = body.shape
 	var after: DensityShape = loaded.duplicate_shape()
 	if not _is_entity():
-		after = PhysicsObject.conform_shape(after)  # (one shape: no shape keys; its voxel size kept)
-	var own := after.get_key_count()
-	var old := before.get_key_count() if before != null and _is_entity() else 0
-	if own > 0:
-		for k in mini(own, old):
-			if after.get_key_name(k) == "" and before.get_key_name(k) != "":
-				after.set_key_name(k, before.get_key_name(k))
-		for k in range(own, old):
-			after.set_key_name(after.add_key(0.0), before.get_key_name(k))
+		after = PhysicsObject.conform_shape(after)  # (one shape: no parts; its voxel size kept)
 	body.shape = after
-	var weights: PackedFloat32Array = body.key_weights
-	weights.resize(after.get_key_count())
-	body.key_weights = weights
-	body.pose = minf(body.pose, maxf(after.get_key_count() - 1, 0))
 	world._push_history({"body": body, "before": before, "after": after,
 			"part_shapes": [], "part_transform": body.global_transform, "parts": []})
-	current_key = mini(current_key, maxi(after.get_key_count() - 1, 0))
-	notice = "Imported %s" % path.get_file() + (" (%d of its keys empty: sculpt them again)" % (old - own) if old > own and own > 0 else "")
+	current_part = mini(current_part, after.get_part_count() - 1)
+	notice = "Imported %s" % path.get_file()
 	notice_until = Time.get_ticks_msec() + 8000
 	_refresh_ui()
 
 static func _voxel_text(p_size: float) -> String:
 	return ("%.3f" % p_size).rstrip("0").rstrip(".")
 
-## Samples the body's shape again at p_size (its keys too), as one undo
+## Samples the body's shape again at p_size (its parts too), as one undo
 ## step. A shape too big for that many voxels gets the finest that fits.
 ## The mirror buttons: the symmetry put on it first if it isn't (mirror,
 ## along where a creature faces, or the view).
@@ -1275,7 +1274,7 @@ func export_scene_to(path: String) -> void:
 		root.name = path.get_file().get_basename().validate_node_name()
 		root.shape = body.shape.duplicate_shape()
 		for property in ["mass", "bounce", "friction", "gravity_scale", "linear_damp", "angular_damp", "rolling_resistance",
-				"auto_material_properties", "auto_center_of_mass", "center_of_mass", "collide_with_bodies", "drawn", "color", "material", "pose", "key_weights"]:
+				"auto_material_properties", "auto_center_of_mass", "center_of_mass", "collide_with_bodies", "drawn", "color", "material"]:
 			root.set(property, body.get(property))
 		var animator := AnimationPlayer.new()
 		animator.name = "AnimationPlayer"
@@ -1310,7 +1309,7 @@ class Timeline extends Control:
 		draw_rect(Rect2(Vector2.ZERO, size), Color(0.08, 0.08, 0.1, 0.9))
 		var anim: Animation = editor._anim()
 		if anim == null or anim.length <= 0.0:
-			draw_string(get_theme_default_font(), Vector2(8, h * 0.6), "No animation yet: move a key's weight slider (or press I, or New)")
+			draw_string(get_theme_default_font(), Vector2(8, h * 0.6), "No animation yet: turn a part with its sliders (or press I, or New)")
 			return
 		var fps: float = editor.fps
 		var frames := roundi(anim.length * fps)

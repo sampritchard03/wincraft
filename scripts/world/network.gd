@@ -734,44 +734,19 @@ func _describe(p_body: DensityBody3D) -> Dictionary:
 			"position": _wrapped(p_body.global_position), "turn": p_body.global_basis.get_rotation_quaternion(),
 			"velocity": p_body.linear_velocity, "spin": p_body.angular_velocity, "frozen": frozen, "pose": _pose_of(p_body), "animation": BodyAnimation.to_dict(p_body)}
 
-## A body's pose: its `pose`, or [pose, key weights] while it weighs keys in.
-func _pose_of(p_body: DensityBody3D) -> Variant:
-	var weights: PackedFloat32Array = p_body.key_weights
-	for w in weights:
-		if w != 0.0:
-			return [p_body.pose, weights]
-	return p_body.pose
+## A body's pose: where its joints have its parts (DensityBody3D.get_part_pose()).
+func _pose_of(p_body: DensityBody3D) -> PackedFloat32Array:
+	return p_body.get_part_pose()
 
 func _set_pose(p_body: DensityBody3D, p_pose: Variant) -> void:
-	if p_pose is Array:
-		p_body.pose = p_pose[0]
-		p_body.key_weights = p_pose[1]
-	else:
-		p_body.pose = p_pose
-		if not p_body.key_weights.is_empty():
-			p_body.key_weights = PackedFloat32Array()
+	if p_pose is PackedFloat32Array:
+		p_body.set_part_pose(p_pose)
 
-## A copy's pose a step towards the owner's (key weights eased, so an
-## animation 20 updates a second still plays smoothly).
+## A copy's pose a step towards the owner's (eased, so an animation 20
+## updates a second still plays smoothly).
 func _glide_pose(p_body: DensityBody3D, p_pose: Variant, p_k: float) -> void:
-	var target_pose: float = p_pose[0] if p_pose is Array else p_pose
-	var target: PackedFloat32Array = p_pose[1] if p_pose is Array else PackedFloat32Array()
-	var k := minf(p_k * 1.6, 1.0)
-	if absf(p_body.pose - target_pose) > 1e-4:
-		p_body.pose = target_pose if absf(p_body.pose - target_pose) > 2.0 else lerpf(p_body.pose, target_pose, k)
-	var weights: PackedFloat32Array = p_body.key_weights
-	var n := maxi(weights.size(), target.size())
-	var changed := false
-	var glided := PackedFloat32Array()
-	glided.resize(n)
-	for i in n:
-		var have := weights[i] if i < weights.size() else 0.0
-		var want := target[i] if i < target.size() else 0.0
-		var v := want if absf(want - have) < 1e-3 else lerpf(have, want, k)
-		glided[i] = v
-		changed = changed or v != have
-	if changed:
-		p_body.key_weights = glided
+	if p_pose is PackedFloat32Array:
+		p_body.blend_part_pose(p_pose, minf(p_k * 1.6, 1.0))
 
 ## Finds objects made here (thrown, dropped, P, imported, cut off) and gives
 ## them ids, and objects removed here (X, broken, fallen out), and tells

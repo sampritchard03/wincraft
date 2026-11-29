@@ -1,202 +1,103 @@
 [gd_scene format=3]
 
-[ext_resource type="DensityShape" path="res://assets/entities/frog/forg_shape_v2.res" id="1_r13a2"]
+[ext_resource type="DensityShape" path="res://assets/entities/frog/forg_parts.res" id="1_vp4l2"]
 [ext_resource type="Script" path="res://scripts/objects/entities/forg.gd" id="2_5crkg"]
 
-[sub_resource type="Animation" id="Animation_vp4l2"]
+[sub_resource type="Animation" id="Animation_6he6j"]
 length = 4.0
 loop_mode = 1
-tracks/0/type = "value"
+tracks/0/type = "rotation_3d"
 tracks/0/imported = false
 tracks/0/enabled = true
-tracks/0/path = NodePath(".:pose")
+tracks/0/path = NodePath("Parts/body")
 tracks/0/interp = 1
 tracks/0/loop_wrap = true
-tracks/0/keys = {
-"times": PackedFloat32Array(6.6666665),
-"transitions": PackedFloat32Array(1),
-"update": 0,
-"values": [0.0]
-}
-tracks/1/type = "value"
+tracks/0/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 2, 1, 0, 0, 0, 1, 4, 1, 0, 0, 0, 1)
+tracks/1/type = "position_3d"
 tracks/1/imported = false
 tracks/1/enabled = true
-tracks/1/path = NodePath(".:key_weight/1")
+tracks/1/path = NodePath("Parts/body")
 tracks/1/interp = 1
 tracks/1/loop_wrap = true
-tracks/1/keys = {
-"times": PackedFloat32Array(0, 2),
-"transitions": PackedFloat32Array(1, 1),
-"update": 0,
-"values": [0.0, 0.0]
-}
-tracks/2/type = "value"
+tracks/1/keys = PackedFloat32Array(0, 1, 0, 0, 0, 2, 1, 0.054804206, 0.29225016, 0.057602048, 4, 1, 0, 0, 0)
+tracks/2/type = "scale_3d"
 tracks/2/imported = false
 tracks/2/enabled = true
-tracks/2/path = NodePath(".:key_weight/2")
+tracks/2/path = NodePath("Parts/body")
 tracks/2/interp = 1
 tracks/2/loop_wrap = true
-tracks/2/keys = {
-"times": PackedFloat32Array(0, 2),
-"transitions": PackedFloat32Array(1, 1),
-"update": 0,
-"values": [0.0, 0.0]
-}
-tracks/3/type = "value"
-tracks/3/imported = false
-tracks/3/enabled = true
-tracks/3/path = NodePath(".:key_weight/3")
-tracks/3/interp = 1
-tracks/3/loop_wrap = true
-tracks/3/keys = {
-"times": PackedFloat32Array(0, 2),
-"transitions": PackedFloat32Array(1, 1),
-"update": 0,
-"values": [0.0, 0.0]
-}
-tracks/4/type = "value"
-tracks/4/imported = false
-tracks/4/enabled = true
-tracks/4/path = NodePath(".:key_weight/4")
-tracks/4/interp = 1
-tracks/4/loop_wrap = true
-tracks/4/keys = {
-"times": PackedFloat32Array(0, 2),
-"transitions": PackedFloat32Array(1, 1),
-"update": 0,
-"values": [0.0, 0.0]
-}
-tracks/5/type = "value"
-tracks/5/imported = false
-tracks/5/enabled = true
-tracks/5/path = NodePath(".:key_weight/5")
-tracks/5/interp = 1
-tracks/5/loop_wrap = true
-tracks/5/keys = {
-"times": PackedFloat32Array(0, 2, 3),
-"transitions": PackedFloat32Array(1, 1, 1),
-"update": 0,
-"values": [0.0, 0.0, 1.0]
-}
-
-[sub_resource type="Animation" id="Animation_6he6j"]
-length = 0.29166666
-tracks/0/type = "value"
-tracks/0/imported = false
-tracks/0/enabled = true
-tracks/0/path = NodePath(".:pose")
-tracks/0/interp = 1
-tracks/0/loop_wrap = true
-tracks/0/keys = {
-"times": PackedFloat32Array(),
-"transitions": PackedFloat32Array(),
-"update": 0,
-"values": []
-}
-tracks/1/type = "value"
-tracks/1/imported = false
-tracks/1/enabled = true
-tracks/1/path = NodePath(".:key_weight/1")
-tracks/1/interp = 1
-tracks/1/loop_wrap = true
-tracks/1/keys = {
-"times": PackedFloat32Array(0),
-"transitions": PackedFloat32Array(1),
-"update": 0,
-"values": [0.0]
-}
-tracks/2/type = "value"
-tracks/2/imported = false
-tracks/2/enabled = true
-tracks/2/path = NodePath(".:key_weight/2")
-tracks/2/interp = 1
-tracks/2/loop_wrap = true
-tracks/2/keys = {
-"times": PackedFloat32Array(0),
-"transitions": PackedFloat32Array(1),
-"update": 0,
-"values": [0.0]
-}
-tracks/3/type = "value"
-tracks/3/imported = false
-tracks/3/enabled = true
-tracks/3/path = NodePath(".:key_weight/4")
-tracks/3/interp = 1
-tracks/3/loop_wrap = true
-tracks/3/keys = {
-"times": PackedFloat32Array(0),
-"transitions": PackedFloat32Array(1),
-"update": 0,
-"values": [0.0]
-}
-tracks/4/type = "value"
-tracks/4/imported = false
-tracks/4/enabled = true
-tracks/4/path = NodePath(".:key_weight/3")
-tracks/4/interp = 1
-tracks/4/loop_wrap = true
-tracks/4/keys = {
-"times": PackedFloat32Array(0),
-"transitions": PackedFloat32Array(1),
-"update": 0,
-"values": [1.0]
-}
+tracks/2/keys = PackedFloat32Array(0, 1, 1, 1, 1, 2, 1, 1.04, 1.07, 1.04, 4, 1, 1, 1, 1)
 
 [sub_resource type="Animation" id="Animation_ln31x"]
-loop_mode = 1
-tracks/0/type = "value"
+length = 0.3
+tracks/0/type = "rotation_3d"
 tracks/0/imported = false
 tracks/0/enabled = true
-tracks/0/path = NodePath(".:key_weight/4")
+tracks/0/path = NodePath("Parts/body")
 tracks/0/interp = 1
 tracks/0/loop_wrap = true
-tracks/0/keys = {
-"times": PackedFloat32Array(0),
-"transitions": PackedFloat32Array(1),
-"update": 0,
-"values": [1.0]
-}
+tracks/0/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 0.15, 1, -0.102208234, 0, -0.06637481, 0.99254614, 0.3, 1, -0.102208234, 0, -0.06637481, 0.99254614)
+tracks/1/type = "position_3d"
+tracks/1/imported = false
+tracks/1/enabled = true
+tracks/1/path = NodePath("Parts/body")
+tracks/1/interp = 1
+tracks/1/loop_wrap = true
+tracks/1/keys = PackedFloat32Array(0, 1, 0, 0, 0, 0.15, 1, 0.18863666, 0.070807695, -0.2904749, 0.3, 1, 0.18863666, 0.070807695, -0.2904749)
+tracks/2/type = "rotation_3d"
+tracks/2/imported = false
+tracks/2/enabled = true
+tracks/2/path = NodePath("Parts/leg_l")
+tracks/2/interp = 1
+tracks/2/loop_wrap = true
+tracks/2/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 0.15, 1, 0.38725495, 0, 0.25148633, 0.8870108, 0.3, 1, 0.38725495, 0, 0.25148633, 0.8870108)
+tracks/3/type = "rotation_3d"
+tracks/3/imported = false
+tracks/3/enabled = true
+tracks/3/path = NodePath("Parts/leg_r")
+tracks/3/interp = 1
+tracks/3/loop_wrap = true
+tracks/3/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 0.15, 1, 0.38725495, 0, 0.25148633, 0.8870108, 0.3, 1, 0.38725495, 0, 0.25148633, 0.8870108)
 
-[sub_resource type="AnimationLibrary" id="AnimationLibrary_r8ovg"]
+[sub_resource type="Animation" id="Animation_c72q5"]
+tracks/0/type = "rotation_3d"
+tracks/0/imported = false
+tracks/0/enabled = true
+tracks/0/path = NodePath("Parts/body")
+tracks/0/interp = 1
+tracks/0/loop_wrap = true
+tracks/0/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 1, 1, -0.07309495, 0, -0.047468416, 0.9961947)
+tracks/1/type = "position_3d"
+tracks/1/imported = false
+tracks/1/enabled = true
+tracks/1/path = NodePath("Parts/body")
+tracks/1/interp = 1
+tracks/1/loop_wrap = true
+tracks/1/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 1, 0.13385999, -0.44074786, -0.20612645)
+tracks/2/type = "rotation_3d"
+tracks/2/imported = false
+tracks/2/enabled = true
+tracks/2/path = NodePath("Parts/leg_l")
+tracks/2/interp = 1
+tracks/2/loop_wrap = true
+tracks/2/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 1, 1, -0.18152153, 0, -0.11788147, 0.976296)
+tracks/3/type = "rotation_3d"
+tracks/3/imported = false
+tracks/3/enabled = true
+tracks/3/path = NodePath("Parts/leg_r")
+tracks/3/interp = 1
+tracks/3/loop_wrap = true
+tracks/3/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 1, 1, -0.18152153, 0, -0.11788147, 0.976296)
+
+[sub_resource type="AnimationLibrary" id="AnimationLibrary_gfhjo"]
 _data = {
-&"idle": SubResource("Animation_vp4l2"),
-&"jump": SubResource("Animation_6he6j"),
-&"jump_start": SubResource("Animation_ln31x")
+&"idle": SubResource("Animation_6he6j"),
+&"jump": SubResource("Animation_ln31x"),
+&"jump_start": SubResource("Animation_c72q5")
 }
-
-[sub_resource type="AnimationNodeAnimation" id="AnimationNodeAnimation_ceu8k"]
-animation = &"idle"
-
-[sub_resource type="AnimationNodeAnimation" id="AnimationNodeAnimation_7gd30"]
-animation = &"jump"
-
-[sub_resource type="AnimationNodeAnimation" id="AnimationNodeAnimation_xhc4f"]
-animation = &"jump_start"
-
-[sub_resource type="AnimationNodeStateMachineTransition" id="AnimationNodeStateMachineTransition_4go0e"]
-advance_mode = 2
-
-[sub_resource type="AnimationNodeStateMachineTransition" id="AnimationNodeStateMachineTransition_o0o1h"]
-
-[sub_resource type="AnimationNodeStateMachineTransition" id="AnimationNodeStateMachineTransition_b5rvr"]
-switch_mode = 2
-advance_mode = 2
-
-[sub_resource type="AnimationNodeStateMachineTransition" id="AnimationNodeStateMachineTransition_vinxw"]
-switch_mode = 2
-
-[sub_resource type="AnimationNodeStateMachine" id="AnimationNodeStateMachine_kw1xq"]
-states/Start/position = Vector2(186.66667, 93.99999)
-states/idle/node = SubResource("AnimationNodeAnimation_ceu8k")
-states/idle/position = Vector2(344, 46.666668)
-states/jump/node = SubResource("AnimationNodeAnimation_7gd30")
-states/jump/position = Vector2(584.6666, 80.666664)
-states/jump_start/node = SubResource("AnimationNodeAnimation_xhc4f")
-states/jump_start/position = Vector2(441.33334, 168.66669)
-transitions = ["Start", "idle", SubResource("AnimationNodeStateMachineTransition_4go0e"), "idle", "jump_start", SubResource("AnimationNodeStateMachineTransition_o0o1h"), "jump_start", "jump", SubResource("AnimationNodeStateMachineTransition_b5rvr"), "jump", "idle", SubResource("AnimationNodeStateMachineTransition_vinxw")]
 
 [node name="Forg" type="DensityBody3D" unique_id=620801818]
-shape = ExtResource("1_r13a2")
+shape = ExtResource("1_vp4l2")
 bounce = 0.29
 gravity_scale = 0.212
 angular_damp = 0.0
@@ -208,8 +109,4 @@ script = ExtResource("2_5crkg")
 facing_offset = -33.0
 
 [node name="AnimationPlayer" type="AnimationPlayer" parent="." unique_id=733800626]
-libraries/ = SubResource("AnimationLibrary_r8ovg")
-
-[node name="AnimationTree" type="AnimationTree" parent="." unique_id=415585382]
-tree_root = SubResource("AnimationNodeStateMachine_kw1xq")
-anim_player = NodePath("../AnimationPlayer")
+libraries/ = SubResource("AnimationLibrary_gfhjo")

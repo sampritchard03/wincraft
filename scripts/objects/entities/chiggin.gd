@@ -10,7 +10,7 @@ extends "res://scripts/objects/entities/creature.gd"
 ##   chiggin_walk       walking
 ##   chiggin_flap       in the air, or knocked over
 ##   chiggin_head_turn  (optional) played at the same time as the others;
-##                      without it, the turn_l / turn_r shape keys
+##                      without it, its head looks about by itself
 ##
 ## It faces along its +x (where the beak is).
 
@@ -47,7 +47,6 @@ func _model_forward() -> Vector3:
 
 func _ready() -> void:
 	super()
-	anim_blend[IDLE] = 1.0
 	wander_timer = randf_range(1.0, 4.0)
 	var a := randf() * TAU
 	wander_dir = Vector3(cos(a), 0.0, sin(a))

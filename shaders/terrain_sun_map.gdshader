@@ -42,7 +42,7 @@ void fragment() {
 		}
 		float s;
 		float far;
-		float d = density(start - sun_dir * t, s, far);
+		float d = density_ray(start - sun_dir * t, -sun_dir, s, far);
 		if (d > 0.0) {
 			// Where it crossed, between the last point in air and this one.
 			hit = mix(t_prev, t, clamp(-d_prev / (d - d_prev), 0.0, 1.0));

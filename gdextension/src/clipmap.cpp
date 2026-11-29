@@ -5,6 +5,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <set>
+#include <thread>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 using namespace godot;
 
@@ -20,6 +29,53 @@ void Clipmap::configure(int p_size, int p_level_count) {
 	fix_jobs.clear();
 	fix_jobs.resize(p_level_count);
 }
+
+namespace {
+// Background clipmap work (generating a moved level's new slab, a level's
+// distance pass) runs below the main thread's priority: on a 4-core CPU,
+// several levels moving at once (each a thread), their passes and the
+// upload packing all at the same priority made the main thread and the
+// packing crawl while moving (frames of 20+ ms, packing at ~1 MB in 8 ms).
+void lower_thread_priority() {
+#ifdef __linux__
+	setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 5);
+#endif
+}
+
+// At most a few levels generate at once (the cores less the main thread and
+// one for the rest), the finest waiting first: the level nearest the camera
+// is the one that shows, and with all of them sharing the cores equally it
+// took as long as the farthest.
+class GenerationGate {
+public:
+	static GenerationGate &get() {
+		static GenerationGate gate;
+		return gate;
+	}
+	void enter(int p_level) {
+		std::unique_lock<std::mutex> lock(mutex);
+		waiting.insert(p_level);
+		ready.wait(lock, [&] { return running < limit && *waiting.begin() == p_level; });
+		waiting.erase(waiting.find(p_level));
+		running++;
+		ready.notify_all(); // (the next finest may go too, if there's room)
+	}
+	void leave() {
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			running--;
+		}
+		ready.notify_all();
+	}
+
+private:
+	std::mutex mutex;
+	std::condition_variable ready;
+	std::multiset<int> waiting;
+	int running = 0;
+	const int limit = std::clamp((int)std::thread::hardware_concurrency() - 2, 1, 4);
+};
+} // namespace
 
 void Clipmap::cancel_jobs() {
 	for (std::unique_ptr<Job> &job : jobs) {
@@ -37,6 +93,9 @@ void Clipmap::cancel_jobs() {
 }
 
 void Clipmap::shift(VoxelWorld &r_world, const Vector3i &p_offset) {
+	for (int l = 0; l < (int)levels.size(); l++) {
+		wait_apply(l, r_world); // (its worker writes the texels by their old place)
+	}
 	for (int l = 0; l < (int)levels.size(); l++) {
 		Level &level = levels[l];
 		const int extent = size * level.scale;
@@ -97,21 +156,38 @@ float Clipmap::texel_value(const Level &p_level, const Vector3i &p_texel) const 
 }
 
 int Clipmap::brick_value(const Level &p_level, const Vector3i &p_texel) const {
-	return p_level.bricks[brick_index(Vector3i(floor_div(p_texel.x, BRICK), floor_div(p_texel.y, BRICK), floor_div(p_texel.z, BRICK)))];
+	return p_level.bricks[brick_index(Vector3i(floor_div(p_texel.x, BRICK), floor_div(p_texel.y, BRICK), floor_div(p_texel.z, BRICK)))] & BRICK_DISTANCE_MASK;
 }
 
-void Clipmap::mark_layers(Level &r_level, int p_z0, int p_z1, uint8_t p_priority) {
-	// The GPU layer for slice z also holds slice z + 1's densities (see
-	// SculptTerrain::upload_level()), so the slice below changes too.
-	if (p_z1 - p_z0 + 2 >= size) {
-		for (uint8_t &d : r_level.layer_dirty) {
-			d = std::max(d, p_priority);
-		}
-		return;
+void Clipmap::mark_box(Level &r_level, const Vector3i &p_lo, const Vector3i &p_hi, uint8_t p_priority) {
+	const int pages = get_pages();
+	if ((int)r_level.page_dirty.size() != pages * pages * pages) {
+		r_level.page_dirty.assign((size_t)pages * pages * pages, p_priority);
 	}
-	for (int z = p_z0 - 1; z <= p_z1; z++) {
-		uint8_t &d = r_level.layer_dirty[wrap(z, size)];
-		d = std::max(d, p_priority);
+	// Per axis, the pages the texels (and the one before, whose page's apron
+	// holds them) fall in: storage wraps, so a range may go round.
+	int first[3], count[3];
+	for (int a = 0; a < 3; a++) {
+		const int lo = p_lo[a] - 1, hi = p_hi[a];
+		// (Within a page of going all the way round: it may end in the page
+		// it began in, which would count as one.)
+		if (hi - lo + 1 > size - PAGE) {
+			first[a] = 0;
+			count[a] = pages;
+		} else {
+			first[a] = wrap(lo, size) / PAGE;
+			const int last = wrap(hi, size) / PAGE;
+			count[a] = (last - first[a] + pages) % pages + 1;
+		}
+	}
+	for (int z = 0; z < count[2]; z++) {
+		for (int y = 0; y < count[1]; y++) {
+			for (int x = 0; x < count[0]; x++) {
+				const Vector3i page((first[0] + x) % pages, (first[1] + y) % pages, (first[2] + z) % pages);
+				uint8_t &d = r_level.page_dirty[page_index(page)];
+				d = std::max(d, p_priority);
+			}
+		}
 	}
 }
 
@@ -189,7 +265,7 @@ bool Clipmap::write_texels(Level &r_level, int p_level, VoxelWorld &r_world, con
 			}
 		}
 	}
-	mark_layers(r_level, p_min.z, p_max.z, 2);
+	mark_box(r_level, p_min, p_max, 2);
 	return update_has_surface(r_level, p_min, p_max);
 }
 
@@ -292,6 +368,12 @@ void Clipmap::refresh(VoxelWorld &r_world, const Vector3i &p_min, const Vector3i
 		if (!level.valid) {
 			continue;
 		}
+		if (applying(l)) {
+			// A pass is writing its texels on a worker: redo this edit once
+			// it's done (fix_pending(), or the move's finish if one is running).
+			level.pending_edits.push_back({ p_min, p_max });
+			continue;
+		}
 		const int s = level.scale;
 		Vector3i lo = level.origin, hi = level.origin + Vector3i(size - 1, size - 1, size - 1);
 		const Job *job = jobs[l].get();
@@ -392,17 +474,66 @@ void Clipmap::update_brick_distances(Level &r_level) {
 			}
 		}
 	}
+	// The pyramid above the bricks: which world-aligned groups of 4^3 bricks
+	// (32^3 texels) and 16^3 bricks (128^3) hold no surface at all. A group
+	// reaching outside the level's box counts as holding surface (what's
+	// outside is unknown here). See EMPTY_32.
+	auto groups = [&](int p_bricks, std::vector<uint8_t> &r_full, Vector3i &r_g0, Vector3i &r_gn) {
+		r_g0 = Vector3i(floor_div(first.x, p_bricks), floor_div(first.y, p_bricks), floor_div(first.z, p_bricks));
+		const Vector3i g1(floor_div(first.x + nb - 1, p_bricks), floor_div(first.y + nb - 1, p_bricks), floor_div(first.z + nb - 1, p_bricks));
+		r_gn = g1 - r_g0 + Vector3i(1, 1, 1);
+		r_full.assign((size_t)r_gn.x * r_gn.y * r_gn.z, 0);
+		for (int gz = 0; gz < r_gn.z; gz++) {
+			for (int gy = 0; gy < r_gn.y; gy++) {
+				for (int gx = 0; gx < r_gn.x; gx++) {
+					const Vector3i g = r_g0 + Vector3i(gx, gy, gz);
+					// Partly outside the box: not known empty.
+					bool full = g.x * p_bricks < first.x || g.y * p_bricks < first.y || g.z * p_bricks < first.z ||
+							(g.x + 1) * p_bricks > first.x + nb || (g.y + 1) * p_bricks > first.y + nb || (g.z + 1) * p_bricks > first.z + nb;
+					for (int bz = 0; bz < p_bricks && !full; bz++) {
+						for (int by = 0; by < p_bricks && !full; by++) {
+							for (int bx = 0; bx < p_bricks && !full; bx++) {
+								full = d[pat(g.x * p_bricks + bx - first.x, g.y * p_bricks + by - first.y, g.z * p_bricks + bz - first.z)] == 0;
+							}
+						}
+					}
+					r_full[((size_t)gz * r_gn.y + gy) * r_gn.x + gx] = full;
+				}
+			}
+		}
+	};
+	std::vector<uint8_t> full32, full128;
+	Vector3i g32_0, g32_n, g128_0, g128_n;
+	if (PYRAMID) {
+		groups(4, full32, g32_0, g32_n);
+		groups(16, full128, g128_0, g128_n);
+	}
+	// Each brick's group, per axis (looked up per row and per brick below,
+	// rather than worked out with divisions for each of the 32^3 bricks,
+	// which nearly doubled what the pyramid added to this: ~0.26 ms a call).
+	std::vector<int> g32x(nb), g32y(nb), g32z(nb), g128x(nb), g128y(nb), g128z(nb);
+	for (int i = 0; i < nb && PYRAMID; i++) {
+		g32x[i] = floor_div(first.x + i, 4) - g32_0.x;
+		g32y[i] = floor_div(first.y + i, 4) - g32_0.y;
+		g32z[i] = floor_div(first.z + i, 4) - g32_0.z;
+		g128x[i] = floor_div(first.x + i, 16) - g128_0.x;
+		g128y[i] = floor_div(first.y + i, 16) - g128_0.y;
+		g128z[i] = floor_div(first.z + i, 16) - g128_0.z;
+	}
 	// Write back (wrapped), noting the storage layers that changed.
 	for (int z = 0; z < nb; z++) {
 		const int layer = wrap(first.z + z, nb);
 		for (int y = 0; y < nb; y++) {
 			const size_t row = ((size_t)layer * nb + wrap(first.y + y, nb)) * nb;
 			const uint8_t *in = &d[pat(0, y, z)];
+			const uint8_t *row32 = PYRAMID ? &full32[((size_t)g32z[z] * g32_n.y + g32y[y]) * g32_n.x] : nullptr;
+			const uint8_t *row128 = PYRAMID ? &full128[((size_t)g128z[z] * g128_n.y + g128y[y]) * g128_n.x] : nullptr;
 			int wx = wx0;
 			for (int x = 0; x < nb; x++) {
+				const uint8_t value = !PYRAMID ? in[x] : (uint8_t)(in[x] | (row32[g32x[x]] ? 0 : EMPTY_32) | (row128[g128x[x]] ? 0 : EMPTY_128));
 				uint8_t &stored = r_level.bricks[row + wx];
-				if (stored != in[x]) {
-					stored = in[x];
+				if (stored != value) {
+					stored = value;
 					r_level.bricks_dirty = true;
 					r_level.brick_layers_dirty[layer] = 1;
 				}
@@ -449,7 +580,7 @@ void Clipmap::queue_fix(Level &r_level, const Vector3i &p_min, const Vector3i &p
 	boxes.emplace_back(lo, hi);
 }
 
-bool Clipmap::fix_pending(const VoxelWorld &p_world, bool p_all) {
+bool Clipmap::fix_pending(VoxelWorld &r_world, bool p_all) {
 	bool changed = false;
 	double copy_ms = 0.0, apply_ms = 0.0;
 	auto ms_since = [](std::chrono::steady_clock::time_point p_from) {
@@ -458,6 +589,16 @@ bool Clipmap::fix_pending(const VoxelWorld &p_world, bool p_all) {
 	for (int l = 1; l < (int)levels.size(); l++) {
 		Level &level = levels[l];
 		std::unique_ptr<FixJob> &job = fix_jobs[l];
+		if (job && job->applying) {
+			// Its write-back: done (the worker's), marked here.
+			if (!p_all && !job->applied) {
+				continue;
+			}
+			const auto t = std::chrono::steady_clock::now();
+			wait_apply(l, r_world);
+			apply_ms += ms_since(t);
+			changed = true;
+		}
 		if (job) {
 			if (!p_all && !job->finished) {
 				continue;
@@ -486,9 +627,25 @@ bool Clipmap::fix_pending(const VoxelWorld &p_world, bool p_all) {
 			// level is still right after a move (apply_fix() clips to it).
 			if (level.valid && !jobs[l]) {
 				const auto t = std::chrono::steady_clock::now();
-				level.distances_stale |= apply_fix(level, *job);
+				if (p_all) {
+					level.distances_stale |= apply_fix(level, *job);
+					changed = true;
+				} else if (prepare_apply(level, *job)) {
+					// Written back on the worker (the level's texels are
+					// its until then: see applying()), marked when done.
+					job->applying = true;
+					job->applied = false;
+					FixJob *raw = job.get();
+					Level *target = &level;
+					job->thread = std::thread([this, raw, target]() {
+						lower_thread_priority();
+						apply_fix_texels(*target, *raw);
+						raw->applied = true;
+					});
+					apply_ms += ms_since(t);
+					continue;
+				}
 				apply_ms += ms_since(t);
-				changed = true;
 			} else if (level.valid) {
 				queue_fix(level, job->min, job->max); // a move is running: again after it
 			}
@@ -509,7 +666,7 @@ bool Clipmap::fix_pending(const VoxelWorld &p_world, bool p_all) {
 			while (!level.fix_boxes.empty()) {
 				const auto [lo, hi] = level.fix_boxes.back();
 				level.fix_boxes.pop_back();
-				std::unique_ptr<FixJob> now = start_fix(level, l, p_world, lo, hi);
+				std::unique_ptr<FixJob> now = start_fix(level, l, r_world, lo, hi);
 				if (now) {
 					compute_fix(*now);
 					bricks_changed |= apply_fix(level, *now);
@@ -536,15 +693,29 @@ bool Clipmap::fix_pending(const VoxelWorld &p_world, bool p_all) {
 		level.fix_boxes[best] = level.fix_boxes.back();
 		level.fix_boxes.pop_back();
 		const auto t = std::chrono::steady_clock::now();
-		job = start_fix(level, l, p_world, lo, hi);
+		job = start_fix(level, l, r_world, lo, hi, false);
+		if (job && !prepare_apply(level, *job)) {
+			job.reset();
+		}
 		copy_ms += ms_since(t);
 		if (!job) {
 			continue;
 		}
+		// The whole pass on a worker: copying the raw values it reads, working
+		// it out, writing it back. The level's texels and raw values are its
+		// meanwhile (see applying()): copying and writing back on the main
+		// thread took up to ~15 and ~25 ms a frame each in a sculpted world.
+		job->applying = true;
+		job->applied = false;
 		FixJob *raw = job.get();
-		raw->thread = std::thread([raw]() {
+		Level *target = &level;
+		raw->thread = std::thread([this, raw, target]() {
+			lower_thread_priority();
+			copy_fix_raw(*target, *raw);
 			compute_fix(*raw);
 			raw->finished = true;
+			apply_fix_texels(*target, *raw);
+			raw->applied = true;
 		});
 	}
 	finish_part_ms[5] = std::max(finish_part_ms[5], copy_ms);
@@ -552,7 +723,7 @@ bool Clipmap::fix_pending(const VoxelWorld &p_world, bool p_all) {
 	return changed;
 }
 
-std::unique_ptr<Clipmap::FixJob> Clipmap::start_fix(Level &r_level, int p_level, const VoxelWorld &p_world, const Vector3i &p_min, const Vector3i &p_max) {
+std::unique_ptr<Clipmap::FixJob> Clipmap::start_fix(Level &r_level, int p_level, const VoxelWorld &p_world, const Vector3i &p_min, const Vector3i &p_max, bool p_copy) {
 	// Written: within CLAMP texels of the box. Read: CLAMP texels further,
 	// so every crossing near a written texel is seen.
 	const int W = FIX_REACH - 1, R = 2 * FIX_REACH;
@@ -575,20 +746,8 @@ std::unique_ptr<Clipmap::FixJob> Clipmap::start_fix(Level &r_level, int p_level,
 	const Vector3i n = j.n;
 	const int s = r_level.scale;
 	j.saturated = std::abs((int)VoxelWorld::encode_texel(DENSITY_CLAMP, p_level));
-	// The raw values, a row at a time (x wraps at most once along one).
-	j.raw.resize((size_t)n.x * n.y * n.z);
-	std::vector<int> wx(n.x);
-	for (int x = 0; x < n.x; x++) {
-		wx[x] = wrap(j.a.x + x, size);
-	}
-	uint8_t *out = j.raw.data();
-	for (int z = 0; z < n.z; z++) {
-		for (int y = 0; y < n.y; y++) {
-			const uint8_t *row = &r_level.raw[((size_t)wrap(j.a.z + z, size) * size + wrap(j.a.y + y, size)) * size];
-			for (int x = 0; x < n.x; x++) {
-				*out++ = row[wx[x]];
-			}
-		}
+	if (p_copy) {
+		copy_fix_raw(r_level, j);
 	}
 	// Which chunks are edited (only their "at least" values are clamped).
 	const int C = VoxelWorld::CHUNK;
@@ -607,6 +766,25 @@ std::unique_ptr<Clipmap::FixJob> Clipmap::start_fix(Level &r_level, int p_level,
 	}
 	(void)C;
 	return job;
+}
+
+void Clipmap::copy_fix_raw(const Level &p_level, FixJob &r_job) const {
+	// The raw values, a row at a time (x wraps at most once along one).
+	const Vector3i n = r_job.n;
+	r_job.raw.resize((size_t)n.x * n.y * n.z);
+	std::vector<int> wx(n.x);
+	for (int x = 0; x < n.x; x++) {
+		wx[x] = wrap(r_job.a.x + x, size);
+	}
+	uint8_t *out = r_job.raw.data();
+	for (int z = 0; z < n.z; z++) {
+		for (int y = 0; y < n.y; y++) {
+			const uint8_t *row = &p_level.raw[((size_t)wrap(r_job.a.z + z, size) * size + wrap(r_job.a.y + y, size)) * size];
+			for (int x = 0; x < n.x; x++) {
+				*out++ = row[wx[x]];
+			}
+		}
+	}
 }
 
 void Clipmap::compute_fix(FixJob &r_job) {
@@ -787,35 +965,41 @@ void Clipmap::update_stale_distances() {
 	});
 }
 
-bool Clipmap::apply_fix(Level &r_level, const FixJob &p_job) {
+bool Clipmap::prepare_apply(const Level &p_level, FixJob &r_job) const {
 	// Only the part still in the level: it may have moved since the copy was
 	// taken. Texels are stored by world position, so those still in it are
 	// the same texels and the pass's result for them still holds (the new
 	// ones around them get their own pass, queued by the move).
-	const Vector3i last = r_level.origin + Vector3i(size - 1, size - 1, size - 1);
-	Vector3i c0, c1;
+	const Vector3i last = p_level.origin + Vector3i(size - 1, size - 1, size - 1);
 	for (int a = 0; a < 3; a++) {
-		c0[a] = std::max(p_job.wa[a], r_level.origin[a]);
-		c1[a] = std::min(p_job.wb[a], last[a]);
-		if (c0[a] > c1[a]) {
+		r_job.c0[a] = std::max(r_job.wa[a], p_level.origin[a]);
+		r_job.c1[a] = std::min(r_job.wb[a], last[a]);
+		if (r_job.c0[a] > r_job.c1[a]) {
 			return false;
 		}
 	}
 	// Texels edited again since the copy was taken hold their new raw values
 	// until the next pass (queued for them): not this pass's older ones.
-	std::vector<std::pair<Vector3i, Vector3i>> requeued;
-	for (const auto &box : r_level.fix_boxes) {
+	r_job.requeued.clear();
+	for (const auto &box : p_level.fix_boxes) {
 		bool overlaps = true;
 		for (int a = 0; a < 3; a++) {
-			overlaps = overlaps && box.first[a] <= c1[a] && box.second[a] >= c0[a];
+			overlaps = overlaps && box.first[a] <= r_job.c1[a] && box.second[a] >= r_job.c0[a];
 		}
 		if (overlaps) {
-			requeued.push_back(box);
+			r_job.requeued.push_back(box);
 		}
 	}
+	r_job.z0 = INT32_MAX;
+	r_job.z1 = INT32_MIN;
+	r_job.brick_flags.clear();
+	return true;
+}
+
+void Clipmap::apply_fix_texels(Level &r_level, FixJob &r_job) const {
+	const Vector3i c0 = r_job.c0, c1 = r_job.c1;
 	std::vector<std::pair<int, int>> skip;
-	int z0 = INT32_MAX, z1 = INT32_MIN;
-	const Vector3i wn = p_job.wb - p_job.wa + Vector3i(1, 1, 1);
+	const Vector3i wn = r_job.wb - r_job.wa + Vector3i(1, 1, 1);
 	std::vector<int> wx(c1.x - c0.x + 1);
 	for (int x = c0.x; x <= c1.x; x++) {
 		wx[x - c0.x] = wrap(x, size);
@@ -823,10 +1007,10 @@ bool Clipmap::apply_fix(Level &r_level, const FixJob &p_job) {
 	for (int z = c0.z; z <= c1.z; z++) {
 		for (int y = c0.y; y <= c1.y; y++) {
 			uint8_t *row = &r_level.texels[((size_t)wrap(z, size) * size + wrap(y, size)) * size * TEXEL_BYTES];
-			const int8_t *result = p_job.result.data() + ((size_t)(z - p_job.wa.z) * wn.y + (y - p_job.wa.y)) * wn.x;
+			const int8_t *result = r_job.result.data() + ((size_t)(z - r_job.wa.z) * wn.y + (y - r_job.wa.y)) * wn.x;
 			// The x spans of this row that are queued again.
 			skip.clear();
-			for (const auto &[lo, hi] : requeued) {
+			for (const auto &[lo, hi] : r_job.requeued) {
 				if (y >= lo.y && z >= lo.z && y <= hi.y && z <= hi.z) {
 					skip.emplace_back(lo.x, hi.x);
 				}
@@ -840,20 +1024,96 @@ bool Clipmap::apply_fix(Level &r_level, const FixJob &p_job) {
 					continue;
 				}
 				uint8_t &stored = row[wx[x - c0.x] * TEXEL_BYTES];
-				const uint8_t q = (uint8_t)(result[x - p_job.wa.x] + 128);
+				const uint8_t q = (uint8_t)(result[x - r_job.wa.x] + 128);
 				if (stored != q) {
 					stored = q;
-					z0 = std::min(z0, z);
-					z1 = std::max(z1, z);
+					r_job.z0 = std::min(r_job.z0, z);
+					r_job.z1 = std::max(r_job.z1, z);
 				}
 			}
 		}
 	}
-	if (z0 > z1) {
+	if (r_job.z0 > r_job.z1) {
+		return;
+	}
+	// Which of the bricks written hold surface now (update_has_surface()'s
+	// test), for finish_apply() to set.
+	const Vector3i b0(floor_div(c0.x, BRICK), floor_div(c0.y, BRICK), floor_div(c0.z, BRICK));
+	const Vector3i b1(floor_div(c1.x, BRICK), floor_div(c1.y, BRICK), floor_div(c1.z, BRICK));
+	for (int bz = b0.z; bz <= b1.z; bz++) {
+		for (int by = b0.y; by <= b1.y; by++) {
+			for (int bx = b0.x; bx <= b1.x; bx++) {
+				bool surface = false;
+				for (int z = bz * BRICK; z < (bz + 1) * BRICK && !surface; z++) {
+					for (int y = by * BRICK; y < (by + 1) * BRICK && !surface; y++) {
+						const uint8_t *row = &r_level.texels[texel_index(Vector3i(bx * BRICK, y, z)) * TEXEL_BYTES]; // a brick row never wraps
+						for (int x = 0; x < BRICK; x++) {
+							const int q = (int)row[x * TEXEL_BYTES] - 128;
+							surface |= q > -DENSITY_LIMIT && q < DENSITY_LIMIT;
+						}
+					}
+				}
+				r_job.brick_flags.emplace_back(brick_index(Vector3i(bx, by, bz)), (uint8_t)surface);
+			}
+		}
+	}
+}
+
+bool Clipmap::finish_apply(Level &r_level, const FixJob &p_job) {
+	if (p_job.z0 > p_job.z1) {
 		return false;
 	}
-	mark_layers(r_level, z0, z1, 2);
-	return update_has_surface(r_level, c0, c1);
+	mark_box(r_level, Vector3i(p_job.c0.x, p_job.c0.y, p_job.z0), Vector3i(p_job.c1.x, p_job.c1.y, p_job.z1), 2);
+	bool changed = false;
+	for (const auto &[brick, surface] : p_job.brick_flags) {
+		uint8_t &flag = r_level.has_surface[brick];
+		changed |= flag != surface;
+		flag = surface;
+	}
+	return changed;
+}
+
+bool Clipmap::apply_fix(Level &r_level, FixJob &r_job) {
+	if (!prepare_apply(r_level, r_job)) {
+		return false;
+	}
+	apply_fix_texels(r_level, r_job);
+	return finish_apply(r_level, r_job);
+}
+
+void Clipmap::wait_apply(int p_level, VoxelWorld &r_world) {
+	if (!applying(p_level)) {
+		return;
+	}
+	std::unique_ptr<FixJob> job = std::move(fix_jobs[p_level]);
+	if (job->thread.joinable()) {
+		job->thread.join();
+	}
+	Level &level = levels[p_level];
+	if (level.valid && !job->dropped) {
+		level.distances_stale |= finish_apply(level, *job);
+	}
+	replay_pending_edits(p_level, r_world);
+}
+
+void Clipmap::replay_pending_edits(int p_level, VoxelWorld &r_world) {
+	Level &level = levels[p_level];
+	if (jobs[p_level] || !level.valid) {
+		return; // (the move's finish does them)
+	}
+	const int s = level.scale;
+	const Vector3i last = level.origin + Vector3i(size - 1, size - 1, size - 1);
+	bool bricks_changed = false;
+	for (const auto &edit : level.pending_edits) {
+		for_each_repeat(r_world, edit.first, edit.second, level.origin, last, s, [&](const Vector3i &t0, const Vector3i &t1) {
+			bricks_changed |= write_texels(level, p_level, r_world, t0, t1);
+			if (p_level > 0) {
+				queue_fix(level, t0, t1);
+			}
+		});
+	}
+	level.pending_edits.clear();
+	level.distances_stale |= bricks_changed;
 }
 
 // --- Moving ----------------------------------------------------------------------
@@ -993,8 +1253,11 @@ void Clipmap::start_job(int p_level, const Vector3i &p_target, const VoxelWorld 
 		job->finished = true;
 	} else {
 		Job *raw = job.get();
-		raw->thread = std::thread([run, raw]() {
+		raw->thread = std::thread([run, raw, p_level]() {
+			lower_thread_priority();
+			GenerationGate::get().enter(p_level);
 			run(raw, 1);
+			GenerationGate::get().leave();
 			raw->finished = true;
 		});
 	}
@@ -1056,7 +1319,7 @@ void Clipmap::finish_job(int p_level, VoxelWorld &r_world) {
 	const int nb = size / BRICK;
 	if (job->reset) {
 		level.texels.swap(job->texels);
-		level.layer_dirty.assign(size, 1);
+		level.page_dirty.assign((size_t)get_pages() * get_pages() * get_pages(), 1);
 		level.has_surface.assign((size_t)nb * nb * nb, 0);
 		level.bricks.assign(level.has_surface.size(), MAX_BRICK_DISTANCE);
 		level.bricks_dirty = true;
@@ -1095,7 +1358,7 @@ void Clipmap::finish_job(int p_level, VoxelWorld &r_world) {
 		part_ms[0] += since(t);
 		t = std::chrono::steady_clock::now();
 		// (The worker wrote the edited chunks too: see take_patches().)
-		mark_layers(level, slab.lo.z, slab.hi.z, 1);
+		mark_box(level, slab.lo, slab.hi, 1);
 		part_ms[1] += since(t);
 		t = std::chrono::steady_clock::now();
 		if (coarse) {
@@ -1149,10 +1412,12 @@ int Clipmap::follow(VoxelWorld &r_world, const Vector3 &p_center, int p_threads,
 	for (int l = 0; l < (int)levels.size(); l++) {
 		Level &level = levels[l];
 		if (jobs[l]) {
-			// Spread finishing over frames: at most one per call.
-			if (!p_wait && (!jobs[l]->finished || finished_one)) {
+			// Spread finishing over frames: at most one per call; not while a
+			// pass is writing the level's texels (the finish may swap them).
+			if (!p_wait && (!jobs[l]->finished || finished_one || applying(l))) {
 				continue;
 			}
+			wait_apply(l, r_world);
 			finish_job(l, r_world);
 			moved |= 1 << l;
 			finished_one = true;

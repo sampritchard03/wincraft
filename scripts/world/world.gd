@@ -18,12 +18,16 @@ var creature := 0
 ## A message shown in the status panel for a moment (notice_until, msec).
 var notice := ""
 var notice_until := 0
-## Half-resolution pass that tells the terrain shader where rays can start
-## (see terrain_prepass.gdshader). Its camera follows `camera`. Off unless
-## use_prepass: at 320x180 it cost more than it saved (about 0.6 ms a frame
-## on an Intel HD 4400), as the full image re-marches from where it stops.
-@export var use_prepass := false
+## The march pass (terrain_prepass.gdshader): where each pixel's ray hits
+## the terrain, worked out in a pass of its own before the terrain shader
+## shades it, at the same size. Its camera is `camera`'s, copied just before
+## each frame is drawn (_sync_prepass_camera()): the terrain shader takes
+## its hits as they are, so the two must match exactly.
 @export var prepass_viewport : SubViewport
+## The body pass (terrain_bodies.gdshader): the nearest drawn body each
+## pixel's ray hits, likewise in a pass of its own, made by _make_body_pass().
+var body_viewport: SubViewport
+var body_camera: Camera3D
 @export var prepass_camera : Camera3D
 ## Sphere showing where and how big the brush is.
 @export var brush_preview : MeshInstance3D
@@ -490,8 +494,9 @@ func _finish_ready(p_start: int) -> void:
 	material.set_shader_parameter("block_textures", _load_block_textures())
 	material.set_shader_parameter("water_texture", _load_water_texture())
 	material.set_shader_parameter("prepass_texture", prepass_viewport.get_texture())
-	material.set_shader_parameter("use_prepass", use_prepass)
-	prepass_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS if use_prepass else SubViewport.UPDATE_DISABLED
+	prepass_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	_make_body_pass()
+	RenderingServer.frame_pre_draw.connect(_sync_prepass_camera)
 	terrain.update_view(camera.global_position)  # builds and uploads the clipmap
 	sun_shadows = SunShadows.new(terrain)
 	add_child(sun_shadows)
@@ -643,11 +648,55 @@ func _save_objects() -> void:
 	if not terrain.save_path.is_empty():
 		objects.save(_objects_path(), creatures.to_save())
 
+## The body pass: a viewport like the march pass's (Prepass in world.tscn),
+## inside the view, so it renders before the view does; the march pass is
+## moved inside it in turn, so it renders before the body pass, which stops
+## each ray at its terrain hit (bodies behind the ground cost next to nothing).
+func _make_body_pass() -> void:
+	body_viewport = SubViewport.new()
+	body_viewport.name = "Bodies"
+	body_viewport.own_world_3d = true
+	body_viewport.handle_input_locally = false
+	body_viewport.use_hdr_2d = true  # (a float target)
+	body_viewport.size = prepass_viewport.size
+	body_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	body_camera = Camera3D.new()
+	body_camera.fov = prepass_camera.fov
+	body_camera.far = prepass_camera.far
+	body_viewport.add_child(body_camera)
+	var quad := MeshInstance3D.new()
+	var prepass_quad := prepass_viewport.get_node("TerrainView") as MeshInstance3D
+	quad.mesh = prepass_quad.mesh  # (the screen-filling quad)
+	quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	quad.extra_cull_margin = prepass_quad.extra_cull_margin
+	var body_material := ShaderMaterial.new()
+	body_material.shader = load("res://shaders/terrain_bodies.gdshader")
+	quad.material_override = body_material
+	body_viewport.add_child(quad)
+	camera.get_viewport().add_child(body_viewport)
+	body_camera.current = true
+	prepass_viewport.reparent(body_viewport)
+	body_material.set_shader_parameter("prepass_texture", prepass_viewport.get_texture())
+	terrain.body_material = body_material
+	terrain.material.set_shader_parameter("body_texture", body_viewport.get_texture())
+
+## The march and body passes' cameras are `camera`, exactly (their hits are
+## used as they are): copied just before each frame is drawn. Straight to the
+## RenderingServer too: a node's new transform only reaches it when the
+## scene tree next flushes transform changes, which is after this frame is
+## drawn, so the passes saw the camera a frame late (terrain and bodies
+## shifting about while it moved).
 func _sync_prepass_camera() -> void:
-	if not use_prepass:
+	if not is_instance_valid(camera) or not camera.is_inside_tree():
 		return
-	prepass_camera.global_transform = camera.global_transform
-	prepass_camera.fov = camera.fov
+	var view := camera.global_transform
+	for pass_camera: Camera3D in [prepass_camera, body_camera]:
+		if pass_camera == null:
+			continue
+		pass_camera.global_transform = view
+		pass_camera.fov = camera.fov
+		RenderingServer.camera_set_transform(pass_camera.get_camera_rid(), view)
+		RenderingServer.camera_set_perspective(pass_camera.get_camera_rid(), camera.fov, camera.near, camera.far)
 
 ## Scales the low-resolution view up to fill the window, and fits the HUD
 ## to the window; the color panel (bottom left, above the HUD's bar) shrinks
@@ -665,7 +714,10 @@ func _fit_screen() -> void:
 		if sub.size.x != width:
 			sub.size = Vector2i(width, _view_height)
 			screen.size = Vector2(sub.size)
-			prepass_viewport.size = sub.size / 2
+	if prepass_viewport.size != sub.size:
+		prepass_viewport.size = sub.size  # (the march pass: pixel for pixel)
+	if body_viewport != null and body_viewport.size != sub.size:
+		body_viewport.size = sub.size
 	var view := Vector2(screen.size)
 	var fit := minf(window.x / view.x, window.y / view.y)
 	screen.scale = Vector2(fit, fit)
@@ -1013,7 +1065,7 @@ func _material_under_crosshair() -> int:
 			return body.material
 		# A little inside, so the nearest grid point is solid.
 		var inside: Vector3 = aimed.position + dir * 0.6 * _voxel_scale(body)
-		var m: int = body.shape.get_material_at(body.to_local(inside), body.pose, body.key_weights)
+		var m: int = body.get_material_at(inside)
 		return m if m >= 0 else body.material
 	if hit != null:
 		return terrain.get_block_material(hit)
@@ -1301,8 +1353,6 @@ func _process(delta: float) -> void:
 	sun_shadows.update(camera.global_position)
 	t = _time_step("sun_shadows", t)
 
-	_sync_prepass_camera()
-	t = _time_step("prepass", t)
 	if PRINT_FRAME_TIMES:
 		_report_frame_times(delta)
 
@@ -2395,7 +2445,7 @@ func _bodies_to_terrain() -> void:
 		if not is_instance_valid(body) or body.shape == null:
 			continue
 		network.use(body)
-		terrain.stamp_shape(body.shape, _snapped_transform(body), -1, true, body.pose)
+		terrain.stamp_shape(body.shape, _snapped_transform(body), -1, true)
 		body.highlighted = false
 		objects.remove(body)
 	terrain.end_stroke()
@@ -2693,7 +2743,7 @@ func _copy_selection() -> void:
 ## All a body needs to be made again (Ctrl+V): as it's saved.
 func _body_copy(p_body: DensityBody3D) -> Dictionary:
 	var c := {"position": p_body.global_position, "basis": p_body.global_basis, "frozen": p_body.freeze,
-			"pose": p_body.pose, "key_weights": p_body.key_weights}
+			"pose": p_body.get_part_pose()}
 	var extent := Vector3(p_body.shape.get_size()) * p_body.shape.get_voxel_size() * p_body.global_basis.get_scale()
 	c["size"] = maxf(extent.x, maxf(extent.y, extent.z))
 	if p_body.scene_file_path != "":
@@ -2734,8 +2784,7 @@ func _paste_bodies() -> void:
 			continue
 		body.global_transform = Transform3D(c.basis, position)
 		body.freeze = c.frozen
-		body.pose = c.pose
-		body.key_weights = c.key_weights
+		body.set_part_pose(c.pose)
 		body.linear_velocity = Vector3.ZERO
 		body.angular_velocity = Vector3.ZERO
 		body.sleeping = false

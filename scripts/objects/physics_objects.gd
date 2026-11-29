@@ -48,7 +48,7 @@ func throw(p_from: Vector3, p_dir: Vector3, p_carry: Vector3, p_material := -1) 
 
 
 ## Adds a plain physics object made of p_shape (a selection, an imported
-## file, a piece cut off) at p_position. Plain objects have no shape keys
+## file, a piece cut off) at p_position. Plain objects have no parts
 ## and terrain-sized voxels: p_shape is made so if it isn't
 ## (PhysicsObject.conform_shape()). Its mass goes with its volume (a ball is
 ## about 1).
@@ -148,7 +148,6 @@ func entry_of(p_body: DensityBody3D) -> Dictionary:
 		"sleeping": p_body.sleeping,
 		"mass": p_body.mass,
 		"frozen": p_body.freeze,
-		"key_weights": p_body.key_weights,
 		"animation": BodyAnimation.to_dict(p_body),  # its animations, and the one it plays
 	}
 
@@ -172,7 +171,6 @@ func restore(p_entry: Dictionary, p_position: Vector3) -> DensityBody3D:
 	body.sleeping = p_entry.get("sleeping", false)
 	body.mass = p_entry.get("mass", 1.0)
 	body.freeze = p_entry.get("frozen", false)
-	body.key_weights = p_entry.get("key_weights", PackedFloat32Array())
 	BodyAnimation.apply(body, p_entry.get("animation", {}))
 	return body
 
