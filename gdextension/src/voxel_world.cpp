@@ -1038,6 +1038,12 @@ void VoxelWorld::for_each_feature(const Vector3 &p_lo, const Vector3 &p_hi, F p_
 	}
 }
 
+void VoxelWorld::features_in(const Vector3 &p_lo, const Vector3 &p_hi, std::vector<std::pair<const FeatureInstance *, Vector3>> &r_out) const {
+	for_each_feature(p_lo, p_hi, [&](const FeatureInstance &p_instance, const Vector3 &p_shift) {
+		r_out.emplace_back(&p_instance, p_shift);
+	});
+}
+
 float VoxelWorld::feature_value(const FeatureInstance &p_instance, const Vector3 &p, MaterialId *r_material) const {
 	const FeatureShape &shape = feature_shapes[p_instance.shape];
 	const Vector3 g = (p_instance.to_local.xform(p - p_instance.origin) - shape.origin) / shape.voxel_size;

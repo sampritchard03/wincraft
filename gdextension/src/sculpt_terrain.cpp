@@ -322,6 +322,14 @@ Variant SculptTerrain::find_island(const Vector3 &p_near) const {
 	return world.find_island(p_near, top) ? Variant(top) : Variant();
 }
 
+void SculptTerrain::set_gpu_generation(bool p_on) {
+	gpu_generation = p_on;
+	if (opened) {
+		finish_gpu_edits();
+		clipmap.set_gpu_generation(p_on && clip_gpu.set_generator(p_on ? &world : nullptr));
+	}
+}
+
 void SculptTerrain::set_clip_size(int p_size) {
 	ERR_FAIL_COND_MSG(p_size < 2 * Clipmap::BRICK || p_size % Clipmap::BRICK != 0, vformat("SculptTerrain.clip_size must be a multiple of %d.", Clipmap::BRICK));
 	clip_size = p_size;
@@ -346,6 +354,11 @@ bool SculptTerrain::open_world() {
 	if (opened) {
 		save_world();
 	}
+	for (GpuBatch &batch : gpu_batches) {
+		clip_gpu.free_results(batch.buffer);
+	}
+	gpu_batches.clear();
+	gpu_queued.clear();
 	clipmap.cancel_jobs(); // they read the generator settings
 	cache_generation++;
 	world.configure(island_settings);
@@ -358,31 +371,10 @@ bool SculptTerrain::open_world() {
 	island_settings = world.get_settings(); // a saved world keeps its own
 	const int64_t opened_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
 	clipmap.configure(clip_size, clip_levels);
-	// The page pool and table now (empty), while the game is loading:
-	// making them later means a frame that does it all at once.
-	{
-		clip_pool.unref();
-		pool_layers = 0;
-		pool_free.clear();
-		pool_regrown = false;
-		const int pages = clipmap.get_pages();
-		page_layer.assign(clip_levels, std::vector<int32_t>((size_t)pages * pages * pages, PAGE_AIR));
-		page_table_image = Image::create_empty(pages * pages, pages * clip_levels, false, Image::FORMAT_RG8);
-		page_table_image->fill(Color(0, 0, 0, 0)); // (all far air until uploaded)
-		page_table = ImageTexture::create_from_image(page_table_image);
-		page_table_dirty = false;
-		grow_pool();
-	}
-	// Brick distances of all levels: layer l * bricks + z holds slice z of level l.
-	const int nb = clipmap.get_brick_count();
-	TypedArray<Image> brick_layers;
-	brick_layers.resize(nb * clip_levels);
-	const Ref<Image> blank_bricks = Image::create_empty(nb, nb, false, Image::FORMAT_R8);
-	for (int i = 0; i < nb * clip_levels; i++) {
-		brick_layers[i] = blank_bricks;
-	}
-	brick_texture.instantiate();
-	brick_texture->create_from_images(brick_layers);
+	// The levels' textures on the GPU (empty until their blocks go up), and
+	// unedited ground generated there.
+	clip_gpu.init(clip_size, clip_levels);
+	clipmap.set_gpu_generation(gpu_generation && clip_gpu.set_generator(&world));
 	UtilityFunctions::print(vformat("SculptTerrain: %d x %d x %d world opened in %d ms, %d edited chunks",
 			island_settings.world_size, island_settings.world_height, island_settings.world_size, opened_ms,
 			world.get_edited_chunk_count()));
@@ -404,6 +396,7 @@ bool SculptTerrain::save_world_as(const String &p_path) {
 }
 
 bool SculptTerrain::save_world() {
+	finish_gpu_edits();
 	if (!opened || save_path.is_empty()) {
 		return true;
 	}
@@ -432,7 +425,11 @@ void SculptTerrain::_notification(int p_what) {
 			if (singleton == this) {
 				singleton = nullptr;
 			}
-			save_world();
+			save_world(); // (takes in the brush dabs still on the GPU)
+			for (GpuBatch &batch : gpu_batches) {
+				clip_gpu.free_results(batch.buffer);
+			}
+			gpu_batches.clear();
 			break;
 	}
 }
@@ -458,36 +455,55 @@ void SculptTerrain::update_view(const Vector3 &p_camera_position, bool p_wait) {
 		view_times[p_part] = std::max(view_times[p_part], std::chrono::duration<double, std::milli>(now - t).count());
 		t = now;
 	};
+	// Brush dabs the GPU has done, into the world.
+	take_gpu_results(p_wait);
 	// Level 0 is built at once the first time, so there is something to see.
 	const int moved = clipmap.follow(world, p_camera_position, worker_count(), true, p_wait);
 	lap(VIEW_FOLLOW);
-	clipmap.fix_pending(world, p_wait);
-	lap(VIEW_FIX);
-	// Brick distances, once for everything that changed them this frame
-	// (edits, moves, fixes), before they go up.
-	clipmap.update_stale_distances();
-	lap(VIEW_DISTANCES);
-	// Upload changed layers, nearest level first, for about UPLOAD_BUDGET_MS
-	// a frame (each layer is clip_size^2 * 4 bytes), so a move's layers go up
-	// a few each frame instead of a big lump on one; a level that moved
-	// switches to its new origin once all of its changed layers are up.
+	// Upload changed blocks, nearest level first, for about UPLOAD_BUDGET_MS
+	// a frame, so a move's blocks go up a few each frame instead of a big
+	// lump on one; a level that moved switches to its new origin once all of
+	// its changed blocks are up.
 	bool changed = moved != 0;
 	const auto deadline = p_wait ? std::chrono::steady_clock::time_point::max()
 								 : std::chrono::steady_clock::now() + std::chrono::microseconds((int64_t)(UPLOAD_BUDGET_MS * 1000.0));
 	bool uploaded = false;
+	generated_this_frame = 0;
 	std::fill(std::begin(upload_ms), std::end(upload_ms), 0.0);
-	// Layers an edit or fix changed first (every level), then moves'.
-	for (uint8_t priority : { (uint8_t)2, (uint8_t)1 }) {
-		for (int l = 0; l < clipmap.get_level_count(); l++) {
-			changed |= upload_level(l, deadline, uploaded, priority);
+	// Blocks an edit changed first (every level), then moves'.
+	// Generated on the GPU (its budget shared out), moves coarsest first:
+	// a coarse level left behind leaves the view's far edge empty, a fine
+	// one only shows the next coarser for a moment, and they take fewer
+	// blocks. Sent from here, finest first (the CPU's time is the limit,
+	// and coarse levels' slabs are generated on workers meanwhile).
+	for (int l = 0; l < clipmap.get_level_count(); l++) {
+		changed |= upload_level(l, deadline, uploaded, 2);
+	}
+	const int count = clipmap.get_level_count();
+	for (int k = 0; k < count; k++) {
+		changed |= upload_level(clipmap.is_gpu_generation() ? count - 1 - k : k, deadline, uploaded, 1);
+	}
+	// Coarse levels' distance fixes whose blocks are up (all of them if
+	// p_wait), then the GPU's work for the frame (ClipGpu::flush()).
+	int64_t fix_budget = p_wait ? INT64_MAX : FIX_BUDGET_TEXELS;
+	const int nb = clipmap.get_brick_count();
+	for (int l = 0; l < clipmap.get_level_count(); l++) {
+		const Clipmap::Level &level = clipmap.level(l);
+		if (l > 0) {
+			const int saturated = std::abs((int)VoxelWorld::encode_texel(DENSITY_CLAMP, l));
+			const Vector3i last = level.origin + Vector3i(clip_size - 1, clip_size - 1, clip_size - 1);
+			const Vector3i margin(Clipmap::FIX_MARGIN, Clipmap::FIX_MARGIN, Clipmap::FIX_MARGIN);
+			for (const auto &[lo, hi] : clipmap.take_ready_fixes(l, fix_budget, p_wait)) {
+				clip_gpu.queue_fix(l, lo, hi, (lo - margin).max(level.origin), (hi + margin).min(last), saturated);
+			}
 		}
+		Vector3i first;
+		for (int a = 0; a < 3; a++) {
+			first[a] = Clipmap::wrap_storage(floor_div(level.origin[a], Clipmap::BRICK), nb);
+		}
+		clip_gpu.set_first_brick(l, first);
 	}
-	pool_regrown = false;
-	if (page_table_dirty && page_table.is_valid()) {
-		// (Tiny: a few KB. With the pages it points to, before they're drawn.)
-		page_table->update(page_table_image);
-		page_table_dirty = false;
-	}
+	flush_gpu();
 	{
 		const auto before = std::chrono::steady_clock::now();
 		if (changed) {
@@ -532,154 +548,53 @@ bool SculptTerrain::upload_level(int p_level, std::chrono::steady_clock::time_po
 		return false;
 	}
 	const int n = clipmap.get_size();
-	const int pages = clipmap.get_pages();
 	bool changed = false;
-	// Brick distances are tiny, but a layer is a call of its own: only the
-	// changed ones go up.
 	auto t = std::chrono::steady_clock::now();
 	auto lap = [&](double &r_ms) {
 		const auto now = std::chrono::steady_clock::now();
 		r_ms += std::chrono::duration<double, std::milli>(now - t).count();
 		t = now;
 	};
-	const int nb = clipmap.get_brick_count();
-	const int64_t brick_layer_bytes = (int64_t)nb * nb;
-	if (level.page_dirty.size() != (size_t)pages * pages * pages) {
-		level.page_dirty.assign((size_t)pages * pages * pages, 1);
+	const size_t block_count = (size_t)clipmap.get_blocks() * clipmap.get_blocks() * clipmap.get_blocks();
+	if (level.block_dirty.size() != block_count) {
+		level.block_dirty.assign(block_count, 1);
 	}
-	auto any_layer_dirty = [&]() {
-		return std::any_of(level.page_dirty.begin(), level.page_dirty.end(), [](uint8_t d) { return d != 0; });
-	};
-	// Brick distances: the least of old and new while texels are still
-	// going up (see Clipmap::Level::bricks_gpu), exact otherwise.
-	auto upload_bricks = [&](bool p_conservative) {
-		if (level.bricks_gpu.size() != level.bricks.size()) {
-			level.bricks_gpu.assign(level.bricks.size(), 0); // blank GPU texels: no skipping yet
-		}
-		PackedByteArray bytes;
-		bytes.resize(brick_layer_bytes);
-		for (int z = 0; z < nb; z++) {
-			if (z < (int)level.brick_layers_dirty.size() && !level.brick_layers_dirty[z]) {
-				continue;
-			}
-			uint8_t *gpu = &level.bricks_gpu[(size_t)z * brick_layer_bytes];
-			const uint8_t *now = &level.bricks[(size_t)z * brick_layer_bytes];
-			for (int64_t i = 0; i < brick_layer_bytes; i++) {
-				gpu[i] = p_conservative ? Clipmap::conservative(gpu[i], now[i]) : now[i];
-			}
-			std::memcpy(bytes.ptrw(), gpu, brick_layer_bytes);
-			brick_texture->update_layer(Image::create_from_data(nb, nb, false, Image::FORMAT_R8, bytes), p_level * nb + z);
-			upload_bytes += brick_layer_bytes;
-		}
-		std::fill(level.brick_layers_dirty.begin(), level.brick_layers_dirty.end(), 0);
-		level.bricks_dirty = false;
-	};
-	if (level.bricks_dirty && p_min_priority == 2) {
-		const bool pending = any_layer_dirty();
-		upload_bricks(pending);
-		level.bricks_conservative |= pending;
-	}
-	lap(upload_ms[UPLOAD_BRICKS]);
-	// Changed pages go up a batch at a time: packed side by side on worker
-	// threads (and looked over: one of only far air or far rock needs no
-	// layer), then handed to the GPU here, until the frame's time is used up
+	// Changed blocks go up a batch at a time: packed side by side on worker
+	// threads, then queued for the compute shader that writes them in
+	// (ClipGpu::flush(), once a frame), until the frame's time is used up
 	// (always at least one batch a frame, so a move gets done). Level 0's
-	// first contents go up at once so there is something to see; so does
-	// everything after the pool has grown (its layers came back blank).
-	const bool unlimited = (p_level == 0 && !level.published) || pool_regrown;
-	std::vector<int> dirty;
-	for (int i = 0; i < (int)level.page_dirty.size(); i++) {
-		if (level.page_dirty[i] >= p_min_priority) {
-			dirty.push_back(i);
-		}
-	}
-	// First every changed page looked over (side by side, reading only):
-	// one of nothing but far air or far rock (most of what a move brings in)
-	// is settled at once, an entry in the table; only those with surface are
-	// packed and go up, as the frame's time allows. (Packing each before
-	// knowing made a move several times the work it was with whole slices:
-	// levels lagged behind a moving camera, detail popping in and out.)
-	std::vector<int32_t> dirty_kind(dirty.size());
-	if (!dirty.empty()) {
-		WorkerPool::get().run((int)dirty.size(), [&](int i) {
-			dirty_kind[i] = page_kind(p_level, dirty[i]);
-		});
-	}
+	// first contents go up at once so there is something to see.
+	const bool unlimited = p_level == 0 && !level.published;
 	std::vector<int> todo;
-	for (size_t i = 0; i < dirty.size(); i++) {
-		const int index = dirty[i];
-		if (dirty_kind[i] == 0) {
-			todo.push_back(index);
-			continue;
+	for (int i = 0; i < (int)level.block_dirty.size(); i++) {
+		if (level.block_dirty[i] >= p_min_priority) {
+			todo.push_back(i);
 		}
-		int32_t &slot = page_layer[p_level][index];
-		if (slot >= 0) {
-			pool_free.push_back(slot);
-		}
-		if (slot != dirty_kind[i]) {
-			set_page_entry(p_level, index, dirty_kind[i]);
-		}
-		level.page_dirty[index] = 0;
 	}
-	lap(upload_ms[UPLOAD_PACK]);
-	PackedByteArray buffers[UPLOAD_BATCH];
-	int32_t kinds[UPLOAD_BATCH];
+	// Level 0's blocks the world sends over a brush dab's work that it
+	// hasn't taken in yet would undo it: take it in first.
+	if (p_level == 0 && !todo.empty() && (!gpu_batches.empty() || !gpu_queued.empty())) {
+		std::vector<uint8_t> marked(level.block_dirty.size(), 0);
+		for (int i : todo) {
+			marked[i] = 1;
+		}
+		if (gpu_dabs_touch(marked)) {
+			finish_gpu_edits();
+		}
+	}
 	size_t next = 0;
 	while (next < todo.size()) {
-		if (!unlimited && r_uploaded && std::chrono::steady_clock::now() >= p_deadline) {
+		if (!unlimited && r_uploaded && (std::chrono::steady_clock::now() >= p_deadline || generated_this_frame >= GENERATE_BUDGET)) {
 			break;
 		}
 		const int count = (int)std::min<size_t>(UPLOAD_BATCH, todo.size() - next);
-		uint8_t *out[UPLOAD_BATCH];
-		for (int i = 0; i < count; i++) {
-			buffers[i].resize((int64_t)POOL_WIDTH * POOL_HEIGHT * 4);
-			out[i] = buffers[i].ptrw();
-		}
 		lap(upload_ms[UPLOAD_OTHER]);
-		WorkerPool::get().run(count, [&](int i) {
-			kinds[i] = pack_page(p_level, todo[next + i], out[i]);
-		});
+		generated_this_frame += queue_level_blocks(p_level, std::vector<int>(todo.begin() + next, todo.begin() + next + count));
 		lap(upload_ms[UPLOAD_PACK]);
-		for (int i = 0; i < count; i++) {
-			const int index = todo[next + i];
-			int32_t &slot = page_layer[p_level][index];
-			if (kinds[i] != 0) {
-				// Only far air or far rock: no layer, the table says which.
-				if (slot >= 0) {
-					pool_free.push_back(slot);
-				}
-				if (slot != kinds[i]) {
-					set_page_entry(p_level, index, kinds[i]);
-				}
-			} else {
-				if (slot < 0) {
-					if (pool_free.empty() && !grow_pool()) {
-						ERR_PRINT_ONCE("SculptTerrain: the clipmap's page pool is full: some terrain isn't drawn.");
-						level.page_dirty[index] = 0;
-						continue;
-					}
-					const int layer = pool_free.back();
-					pool_free.pop_back();
-					set_page_entry(p_level, index, layer);
-				}
-				clip_pool->update_layer(Image::create_from_data(POOL_WIDTH, POOL_HEIGHT, false, Image::FORMAT_RGBA8, buffers[i]), slot);
-				upload_bytes += buffers[i].size();
-				layers_uploaded++;
-			}
-			level.page_dirty[index] = 0;
-		}
-		lap(upload_ms[UPLOAD_GPU]);
 		next += count;
 		r_uploaded = true;
 	}
-	const bool all_up = !any_layer_dirty();
-	if (all_up && level.bricks_conservative) {
-		// Every layer is up: the exact distances (skipping as far as they can).
-		std::fill(level.brick_layers_dirty.begin(), level.brick_layers_dirty.end(), 1);
-		upload_bricks(false);
-		level.bricks_conservative = false;
-		lap(upload_ms[UPLOAD_BRICKS]);
-	}
+	const bool all_up = std::none_of(level.block_dirty.begin(), level.block_dirty.end(), [](uint8_t d) { return d != 0; });
 	if (all_up && (!level.published || level.published_origin != level.origin)) {
 		level.published_origin = level.origin;
 		level.published = true;
@@ -688,178 +603,79 @@ bool SculptTerrain::upload_level(int p_level, std::chrono::steady_clock::time_po
 	return changed;
 }
 
-int32_t SculptTerrain::page_kind(int p_level, int p_page) const {
+int SculptTerrain::queue_level_blocks(int p_level, const std::vector<int> &p_all) {
+	// Packed side by side on worker threads, for the compute shader that
+	// writes them in (ClipGpu::flush()); blocks known to be all the
+	// generator's aren't even looked at.
 	const Clipmap::Level &level = clipmap.level(p_level);
-	const int n = clipmap.get_size(), pages = clipmap.get_pages();
-	constexpr int P = Clipmap::PAGE, T = P + 1;
+	std::vector<int> p_indices;
+	std::vector<Vector3i> generated;
+	{
+		const int nb = clipmap.get_blocks();
+		for (int index : p_all) {
+			if (index < (int)level.block_generated.size() && level.block_generated[index]) {
+				generated.emplace_back(index % nb, (index / nb) % nb, index / (nb * nb));
+			} else {
+				p_indices.push_back(index);
+			}
+		}
+	}
+	constexpr int B = Clipmap::BLOCK;
 	constexpr int TB = Clipmap::TEXEL_BYTES;
-	const uint8_t far_air = (uint8_t)(128 - DENSITY_LIMIT), far_rock = (uint8_t)(128 + DENSITY_LIMIT);
+	const int n = clipmap.get_size();
+	const int blocks = clipmap.get_blocks();
+	const int count = (int)p_indices.size();
+	std::vector<Vector3i> batch_blocks(count);
+	std::vector<uint32_t> batch_texels((size_t)count * ClipGpu::BLOCK_TEXELS);
 	const uint8_t *texels = level.texels.data();
-	const Vector3i page(p_page % pages, (p_page / pages) % pages, p_page / (pages * pages));
-	// (What pack_page() reads: the page and the row, column and slice past it.)
-	const uint8_t first = texels[level.texels.empty() ? 0 : ((size_t)page.z * P * n + (size_t)page.y * P) * n * TB + (size_t)page.x * P * TB];
-	const bool air = first <= far_air;
-	if (!air && first < far_rock) {
-		return 0;
-	}
-	int x_of[T];
-	for (int k = 0; k < T; k++) {
-		x_of[k] = Clipmap::wrap_storage(page.x * P + k, n);
-	}
-	for (int lz = 0; lz <= P; lz++) {
-		const int z = Clipmap::wrap_storage(page.z * P + lz, n);
-		for (int ly = 0; ly < T; ly++) {
-			const uint8_t *row = texels + ((size_t)z * n + Clipmap::wrap_storage(page.y * P + ly, n)) * n * TB;
-			for (int lx = 0; lx < T; lx++) {
-				const uint8_t d = row[(size_t)x_of[lx] * TB];
-				if (air ? d > far_air : d < far_rock) {
-					return 0;
-				}
+	WorkerPool::get().run(count, [&](int i) {
+		const int index = p_indices[i];
+		const Vector3i block(index % blocks, (index / blocks) % blocks, index / (blocks * blocks));
+		batch_blocks[i] = block;
+		uint32_t *out = batch_texels.data() + (size_t)i * ClipGpu::BLOCK_TEXELS;
+		for (int z = 0; z < B; z++) {
+			for (int y = 0; y < B; y++, out += B) {
+				// (A texel's 4 bytes are the packed uint, little-endian.)
+				std::memcpy(out, texels + (((size_t)(block.z * B + z) * n + block.y * B + y) * n + block.x * B) * TB, B * TB);
 			}
 		}
-	}
-	return air ? PAGE_AIR : PAGE_SOLID;
-}
-
-int32_t SculptTerrain::pack_page(int p_level, int p_page, uint8_t *r_out) const {
-	const Clipmap::Level &level = clipmap.level(p_level);
-	const int n = clipmap.get_size(), pages = clipmap.get_pages();
-	constexpr int P = Clipmap::PAGE, T = P + 1;
-	constexpr int TB = Clipmap::TEXEL_BYTES;
-	const uint8_t far_air = (uint8_t)(128 - DENSITY_LIMIT), far_rock = (uint8_t)(128 + DENSITY_LIMIT);
-	const uint8_t *texels = level.texels.data();
-	const Vector3i page(p_page % pages, (p_page / pages) % pages, p_page / (pages * pages));
-	bool air = true, rock = true;
-	int x_of[T], y_of[T];
-	for (int k = 0; k < T; k++) {
-		x_of[k] = Clipmap::wrap_storage(page.x * P + k, n);
-		y_of[k] = Clipmap::wrap_storage(page.y * P + k, n);
-	}
-	// A GPU texel: this slice's density, the next slice's (the next page's
-	// first, for the last), then the material, so the shader gets both
-	// densities it interpolates between in one read.
-	for (int lz = 0; lz < P; lz++) {
-		const int z = Clipmap::wrap_storage(page.z * P + lz, n), z1 = Clipmap::wrap_storage(z + 1, n);
-		const int tx = (lz % PAGE_TILES) * T, ty = (lz / PAGE_TILES) * T;
-		for (int ly = 0; ly < T; ly++) {
-			const uint8_t *here_row = texels + ((size_t)z * n + y_of[ly]) * n * TB;
-			const uint8_t *above_row = texels + ((size_t)z1 * n + y_of[ly]) * n * TB;
-			uint8_t *w = r_out + ((size_t)(ty + ly) * POOL_WIDTH + tx) * 4;
-			for (int lx = 0; lx < T; lx++, w += 4) {
-				const uint8_t *here = here_row + (size_t)x_of[lx] * TB;
-				const uint8_t a = above_row[(size_t)x_of[lx] * TB];
-				w[0] = here[0];
-				w[1] = a;
-				w[2] = here[1];
-				w[3] = here[2];
-				air = air && here[0] <= far_air && a <= far_air;
-				rock = rock && here[0] >= far_rock && a >= far_rock;
-			}
+	});
+	// Blocks all of whose texels are the generator's go up as just that;
+	// the rest whole, the generator's texels marked.
+	std::vector<uint8_t> generate(count, 0); // 1 some, 2 all
+	WorkerPool::get().run(count, [&](int i) {
+		const uint32_t *in = batch_texels.data() + (size_t)i * ClipGpu::BLOCK_TEXELS;
+		int marked = 0;
+		for (int t = 0; t < ClipGpu::BLOCK_TEXELS; t++) {
+			marked += (in[t] >> 24) == Clipmap::GENERATE;
 		}
-	}
-	return air ? PAGE_AIR : (rock ? PAGE_SOLID : 0);
-}
-
-Dictionary SculptTerrain::verify_clip_pages() {
-	Dictionary result;
-	int checked = 0, wrong_kind = 0, missing = 0, wrong_data = 0;
-	String first;
-	std::vector<uint8_t> want((size_t)POOL_WIDTH * POOL_HEIGHT * 4);
-	for (int l = 0; l < clipmap.get_level_count() && l < (int)page_layer.size(); l++) {
-		const Clipmap::Level &level = clipmap.level(l);
-		if (!level.valid || clipmap.busy(l)) {
-			continue; // (its texels may be changing under us)
+		generate[i] = marked == 0 ? 0 : (marked == ClipGpu::BLOCK_TEXELS ? 2 : 1);
+	});
+	std::vector<Vector3i> sent;
+	std::vector<uint32_t> sent_texels;
+	std::vector<uint8_t> sent_generate;
+	for (int i = 0; i < count; i++) {
+		if (generate[i] == 2) {
+			generated.push_back(batch_blocks[i]);
+			continue;
 		}
-		for (int i = 0; i < (int)page_layer[l].size() && i < (int)level.page_dirty.size(); i++) {
-			if (level.page_dirty[i] != 0) {
-				continue; // (waiting to go up: the GPU may hold its old look)
-			}
-			checked++;
-			const int32_t kind = pack_page(l, i, want.data());
-			const int32_t entry = page_layer[l][i];
-			// The table on the GPU too (its image is what was last sent).
-			const int pages = clipmap.get_pages();
-			const Color c = page_table_image->get_pixel(i % pages + ((i / pages) % pages) * pages, i / (pages * pages) + l * pages);
-			const int stored = (int)std::lround(c.r * 255.0f) + 256 * (int)std::lround(c.g * 255.0f);
-			const int32_t table = stored == 0 ? PAGE_AIR : (stored == 1 ? PAGE_SOLID : stored - 2);
-			auto note = [&](const String &p_what) {
-				if (first.is_empty()) {
-					first = vformat("level %d page %d: %s (kind %d, entry %d, table %d)", l, i, p_what, kind, entry, table);
-				}
-			};
-			if (table != entry) {
-				wrong_kind++;
-				note("table differs from entry");
-				continue;
-			}
-			if (kind != 0) {
-				if (entry != kind) {
-					wrong_kind++;
-					note("should be air / rock");
-				}
-				continue;
-			}
-			if (entry < 0) {
-				missing++;
-				note("has surface but no layer");
-				continue;
-			}
-			const PackedByteArray got = clip_pool->get_layer_data(entry)->get_data();
-			if (got.size() != (int64_t)want.size() || memcmp(got.ptr(), want.data(), want.size()) != 0) {
-				wrong_data++;
-				note("GPU layer differs");
-			}
-		}
+		sent.push_back(batch_blocks[i]);
+		sent_generate.push_back(generate[i]);
+		const uint32_t *in = batch_texels.data() + (size_t)i * ClipGpu::BLOCK_TEXELS;
+		sent_texels.insert(sent_texels.end(), in, in + ClipGpu::BLOCK_TEXELS);
 	}
-	result["checked"] = checked;
-	result["wrong_kind"] = wrong_kind;
-	result["missing"] = missing;
-	result["wrong_data"] = wrong_data;
-	result["first"] = first;
-	return result;
-}
-
-bool SculptTerrain::grow_pool() {
-	const int layers = pool_layers == 0 ? MIN_POOL_LAYERS : std::min(pool_layers * 2, MAX_POOL_LAYERS);
-	if (layers <= pool_layers) {
-		return false;
+	clip_gpu.queue_blocks(p_level, sent, sent_texels, sent_generate, level.origin);
+	clip_gpu.queue_generated(p_level, generated, level.origin);
+	upload_bytes += (int64_t)sent.size() * ClipGpu::BLOCK_TEXELS * 4;
+	layers_uploaded += (int64_t)sent.size();
+	for (int index : p_all) {
+		clipmap.level(p_level).block_dirty[index] = 0;
 	}
-	TypedArray<Image> images;
-	images.resize(layers);
-	const Ref<Image> blank = Image::create_empty(POOL_WIDTH, POOL_HEIGHT, false, Image::FORMAT_RGBA8);
-	for (int i = 0; i < layers; i++) {
-		images[i] = blank;
+	int generating = (int)generated.size();
+	for (uint8_t g : sent_generate) {
+		generating += g != 0;
 	}
-	clip_pool.instantiate();
-	clip_pool->create_from_images(images);
-	for (int layer = layers - 1; layer >= pool_layers; layer--) {
-		pool_free.push_back(layer); // (lowest first off the back)
-	}
-	if (pool_layers > 0) {
-		// The pages it held keep their layers but came back blank: up again.
-		for (int l = 0; l < clipmap.get_level_count() && l < (int)page_layer.size(); l++) {
-			Clipmap::Level &level = clipmap.level(l);
-			for (size_t i = 0; i < page_layer[l].size() && i < level.page_dirty.size(); i++) {
-				if (page_layer[l][i] >= 0) {
-					level.page_dirty[i] = 2;
-				}
-			}
-		}
-		pool_regrown = true;
-		UtilityFunctions::print(vformat("SculptTerrain: clipmap page pool grown to %d pages", layers));
-	}
-	pool_layers = layers;
-	bind_material();
-	return true;
-}
-
-void SculptTerrain::set_page_entry(int p_level, int p_page, int32_t p_layer) {
-	page_layer[p_level][p_page] = p_layer;
-	const int pages = clipmap.get_pages();
-	const int stored = p_layer == PAGE_AIR ? 0 : (p_layer == PAGE_SOLID ? 1 : p_layer + 2);
-	const int x = p_page % pages, y = (p_page / pages) % pages, z = p_page / (pages * pages);
-	page_table_image->set_pixel(x + y * pages, z + p_level * pages, Color((stored & 255) / 255.0f, (stored >> 8) / 255.0f, 0.0f));
-	page_table_dirty = true;
+	return generating;
 }
 
 void SculptTerrain::bind_material() {
@@ -891,13 +707,15 @@ void SculptTerrain::bind_material() {
 		extents.push_back(Vector3((hi - lo).maxi(0)));
 	}
 	int count = 0;
-	while (count < clipmap.get_level_count() && clipmap.level(count).published && clip_pool.is_valid()) {
+	while (count < clipmap.get_level_count() && clipmap.level(count).published && clip_gpu.is_ready()) {
 		count++;
 	}
 	for (const Ref<ShaderMaterial> &m : clip_materials()) {
-		m->set_shader_parameter("clip_pool", clip_pool);
-		m->set_shader_parameter("clip_pages", page_table);
-		m->set_shader_parameter("clip_bricks", brick_texture);
+		for (int l = 0; l < MAX_CLIP_LEVELS; l++) {
+			// (Every sampler bound: an unused level's to level 0's.)
+			m->set_shader_parameter(vformat("clip_level%d", l), clip_gpu.get_texture(l < clipmap.get_level_count() ? l : 0));
+		}
+		m->set_shader_parameter("clip_bricks", clip_gpu.get_bricks());
 		m->set_shader_parameter("clip_brick_count", (float)clipmap.get_brick_count());
 		m->set_shader_parameter("clip_count", count);
 		m->set_shader_parameter("clip_origin", origins);
@@ -914,7 +732,7 @@ void SculptTerrain::bind_material() {
 }
 
 Dictionary SculptTerrain::take_view_times() {
-	static const char *const names[VIEW_PART_COUNT] = { "follow", "fix", "distances", "upload", "load", "unload", "bodies", "selection", "save" };
+	static const char *const names[VIEW_PART_COUNT] = { "follow", "upload", "load", "unload", "bodies", "selection", "save" };
 	Dictionary times;
 	for (int i = 0; i < VIEW_PART_COUNT; i++) {
 		times[names[i]] = view_times[i];
@@ -923,7 +741,7 @@ Dictionary SculptTerrain::take_view_times() {
 	for (const auto &[name, ms] : clipmap.take_finish_times()) {
 		times[String("finish.") + name.c_str()] = ms;
 	}
-	static const char *const upload_names[UPLOAD_PART_COUNT] = { "upload.bricks", "upload.pack", "upload.gpu", "upload.bind", "upload.other" };
+	static const char *const upload_names[UPLOAD_PART_COUNT] = { "upload.pack", "upload.gpu", "upload.bind", "upload.other" };
 	for (int i = 0; i < UPLOAD_PART_COUNT; i++) {
 		times[upload_names[i]] = upload_ms_max[i];
 		upload_ms_max[i] = 0.0;
@@ -953,24 +771,6 @@ Vector3i SculptTerrain::get_clip_origin(int p_level) const {
 	return clipmap.level(p_level).world_origin();
 }
 
-static bool texel_in_level(const Vector3i &p_texel, int p_size) {
-	return p_texel.x >= 0 && p_texel.y >= 0 && p_texel.z >= 0 && p_texel.x < p_size && p_texel.y < p_size && p_texel.z < p_size;
-}
-
-double SculptTerrain::get_clip_texel(int p_level, const Vector3i &p_texel) const {
-	ERR_FAIL_INDEX_V(p_level, clipmap.get_level_count(), 0.0);
-	const Clipmap::Level &level = clipmap.level(p_level);
-	ERR_FAIL_COND_V(!level.valid || !texel_in_level(p_texel, clipmap.get_size()), 0.0);
-	return clipmap.texel_value(level, level.origin + p_texel);
-}
-
-int SculptTerrain::get_clip_brick(int p_level, const Vector3i &p_texel) const {
-	ERR_FAIL_INDEX_V(p_level, clipmap.get_level_count(), 0);
-	const Clipmap::Level &level = clipmap.level(p_level);
-	ERR_FAIL_COND_V(!level.valid || !texel_in_level(p_texel, clipmap.get_size()), 0);
-	return clipmap.brick_value(level, level.origin + p_texel);
-}
-
 double SculptTerrain::get_lod_density(const Vector3i &p_point, int p_level) {
 	world.prepare(p_point, p_point, p_level);
 	MaterialId material;
@@ -982,6 +782,7 @@ double SculptTerrain::get_lod_density(const Vector3i &p_point, int p_level) {
 SculptTerrain *SculptTerrain::singleton = nullptr;
 
 void SculptTerrain::shift_origin(const Vector3i &p_offset) {
+	finish_gpu_edits();
 	const int size = world.world_size();
 	ERR_FAIL_COND_MSG(!opened, "SculptTerrain: call open_world() first.");
 	ERR_FAIL_COND_MSG(p_offset.y != 0 || p_offset.x % size != 0 || p_offset.z % size != 0,
@@ -1046,6 +847,7 @@ TypedArray<Vector3i> SculptTerrain::get_edited_chunks() const {
 }
 
 PackedByteArray SculptTerrain::get_chunk_data(const Vector3i &p_chunk) const {
+	const_cast<SculptTerrain *>(this)->finish_gpu_edits();
 	std::vector<int8_t> density;
 	std::vector<MaterialId> materials;
 	if (!world.read_chunk(p_chunk, density, materials)) {
@@ -1063,6 +865,7 @@ PackedByteArray SculptTerrain::get_chunk_data(const Vector3i &p_chunk) const {
 }
 
 bool SculptTerrain::set_chunk_data(const Vector3i &p_chunk, const PackedByteArray &p_data) {
+	finish_gpu_edits();
 	const int CH = VoxelWorld::CHUNK;
 	const int64_t expected = (int64_t)VoxelWorld::CHUNK_POINTS * 3;
 	const PackedByteArray raw = p_data.decompress(expected, FileAccess::COMPRESSION_ZSTD);
@@ -1156,6 +959,7 @@ Array SculptTerrain::take_changes() {
 }
 
 bool SculptTerrain::apply_change(const Vector3i &p_chunk, const PackedByteArray &p_change, bool p_remote) {
+	finish_gpu_edits();
 	const int CH = VoxelWorld::CHUNK;
 	const int N = VoxelWorld::CHUNK_POINTS;
 	ERR_FAIL_COND_V(p_change.size() < 4, false);
@@ -1513,8 +1317,6 @@ void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
 Dictionary SculptTerrain::get_stats() const {
 	Dictionary stats;
 	stats["edited_chunks"] = world.get_edited_chunk_count();
-	stats["clip_pages"] = pool_layers - (int)pool_free.size(); // pages on the GPU
-	stats["clip_pool_layers"] = pool_layers;
 	stats["memory_mb"] = world.get_memory_bytes() >> 20;
 	stats["full_chunks"] = world.get_full_chunk_count();
 	stats["loaded_chunks"] = world.get_loaded_chunk_count();
@@ -1522,6 +1324,8 @@ Dictionary SculptTerrain::get_stats() const {
 	stats["unsaved_chunks"] = world.get_dirty_chunk_count();
 	stats["region_files"] = world.get_region_file_count();
 	stats["last_error"] = world.get_last_error();
+	stats["gpu_dabs"] = gpu_dab_count; // brush dabs done on the GPU
+	stats["cpu_dabs"] = cpu_dab_count; // and here
 	return stats;
 }
 
@@ -1678,6 +1482,7 @@ Color SculptTerrain::scatter_color(const Color &p_color, double p_scatter, int x
 }
 
 void SculptTerrain::paint_color(const Vector3 &p_center, double p_radius, const Color &p_color, double p_opacity, double p_hardness, double p_scatter, int p_seed) {
+	finish_gpu_edits();
 	ERR_FAIL_COND_MSG(!opened, "SculptTerrain: call open_world() first.");
 	if (p_radius <= 0.0) {
 		return;
@@ -1738,6 +1543,7 @@ void SculptTerrain::paint_color(const Vector3 &p_center, double p_radius, const 
 }
 
 int SculptTerrain::paint_fill(const Vector3 &p_from, double p_radius, double p_threshold, int p_material, const Color &p_color, double p_opacity, double p_scatter, int p_seed) {
+	finish_gpu_edits();
 	ERR_FAIL_COND_V_MSG(!opened, 0, "SculptTerrain: call open_world() first.");
 	const int C = VoxelWorld::CHUNK;
 	const int R = std::clamp((int)std::ceil(p_radius), 1, 256);
@@ -1914,6 +1720,61 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 	const int margin = (int)std::ceil(C) + 1;
 	const Vector3i rlo = lo - Vector3i(margin, margin, margin), rhi = hi + Vector3i(margin, margin, margin);
 	const Vector3i n = rhi - rlo + Vector3i(1, 1, 1);
+	Vector3i clone_shift;
+	if (p_mode == BRUSH_CLONE) {
+		clone_shift = Vector3i((int)std::lround(options.clone_offset.x), (int)std::lround(options.clone_offset.y), (int)std::lround(options.clone_offset.z));
+		if (clone_shift == Vector3i()) {
+			return; // (copying onto itself)
+		}
+	}
+	const float blend = std::clamp(s / r, 0.0f, 1.0f);
+	// Flatten: towards the plane set for the stroke (set_flatten_plane()),
+	// or else one through the centre facing the surface there.
+	const Vector3 plane_point = flatten_plane_set ? flatten_point : p_center;
+	const Vector3 plane_normal = p_mode != BRUSH_FLATTEN ? Vector3() : (flatten_plane_set ? flatten_normal : get_normal(p_center, p_radius * 0.5));
+	// Pinch squeezes across the surface, not into it: along the plane
+	// facing the surface's general direction at the centre. Clay strips
+	// lay along that plane too.
+	const Vector3 surface_normal = (p_mode == BRUSH_PINCH || p_mode == BRUSH_CLAY) ? get_normal(p_center, p_radius * 0.5) : Vector3();
+	// Clay strips: the plane they fill to, a fifth of the radius out (in,
+	// negative: scraping).
+	const float clay_depth = r * 0.2f * (s < 0.0f ? -1.0f : 1.0f);
+	const float layer = options.layer_height * (s < 0.0f ? -1.0f : 1.0f);
+	// On the GPU if it can be (the same steps, see gpu_dab()).
+	{
+		ClipGpu::Dab dab;
+		dab.mode = p_mode;
+		dab.center = p_center;
+		dab.radius = r;
+		dab.strength = s;
+		if (p_material >= 0) {
+			uint8_t bytes[2];
+			render_bytes((MaterialId)p_material, bytes);
+			dab.material = bytes[0] | bytes[1] << 8;
+		}
+		dab.lo = lo;
+		dab.hi = hi;
+		dab.read_lo = rlo;
+		dab.read_hi = rhi;
+		dab.falloff = options.falloff;
+		dab.shape = options.shape;
+		dab.flatten_mode = options.flatten_mode;
+		dab.blend = blend;
+		dab.layer = layer;
+		dab.clay_depth = clay_depth;
+		dab.pinch_k = pinch_k;
+		dab.plane_point = plane_point;
+		dab.plane_normal = plane_normal;
+		dab.surface_normal = surface_normal;
+		dab.stroke_direction = options.stroke_direction;
+		dab.clone_shift = clone_shift;
+		dab.redistance = p_mode != BRUSH_PAINT && p_mode != BRUSH_SMOOTH && p_mode != BRUSH_LAYER && p_mode != BRUSH_CLAY;
+		if (gpu_dab(dab)) {
+			return;
+		}
+	}
+	finish_gpu_edits(); // (reading the world below)
+	cpu_dab_count++;
 	auto index = [&](int x, int y, int z) { return ((size_t)(z - rlo.z) * n.y + (y - rlo.y)) * n.x + (x - rlo.x); };
 	std::vector<float> before((size_t)n.x * n.y * n.z);
 	std::vector<MaterialId> materials_before(before.size());
@@ -1927,12 +1788,7 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 	// Clone: what's there, from the offset (whole voxels: copied, not resampled).
 	std::vector<float> source;
 	std::vector<MaterialId> source_materials;
-	Vector3i clone_shift;
 	if (p_mode == BRUSH_CLONE) {
-		clone_shift = Vector3i((int)std::lround(options.clone_offset.x), (int)std::lround(options.clone_offset.y), (int)std::lround(options.clone_offset.z));
-		if (clone_shift == Vector3i()) {
-			return; // (copying onto itself)
-		}
 		source.resize(before.size());
 		source_materials.resize(before.size());
 		world.read_points(rlo + clone_shift, rhi + clone_shift, source.data(), worker_count(), source_materials.data());
@@ -1952,19 +1808,6 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 	//   CLONE: towards the ground at the offset.
 	// They fade out towards the brush edge (brush_falloff()); the distance
 	// repair below puts back what that bends.
-	const float blend = std::clamp(s / r, 0.0f, 1.0f);
-	// Flatten: towards the plane set for the stroke (set_flatten_plane()),
-	// or else one through the centre facing the surface there.
-	const Vector3 plane_point = flatten_plane_set ? flatten_point : p_center;
-	const Vector3 plane_normal = p_mode != BRUSH_FLATTEN ? Vector3() : (flatten_plane_set ? flatten_normal : get_normal(p_center, p_radius * 0.5));
-	// Pinch squeezes across the surface, not into it: along the plane
-	// facing the surface's general direction at the centre. Clay strips
-	// lay along that plane too.
-	const Vector3 surface_normal = (p_mode == BRUSH_PINCH || p_mode == BRUSH_CLAY) ? get_normal(p_center, p_radius * 0.5) : Vector3();
-	// Clay strips: the plane they fill to, a fifth of the radius out (in,
-	// negative: scraping).
-	const float clay_depth = r * 0.2f * (s < 0.0f ? -1.0f : 1.0f);
-	const float layer = options.layer_height * (s < 0.0f ? -1.0f : 1.0f);
 	auto sample_before = [&](const Vector3 &q) {
 		const Vector3 c = q.clamp(Vector3(rlo), Vector3(rhi) - Vector3(1, 1, 1) * 0.001f);
 		const int x0 = (int)std::floor(c.x), y0 = (int)std::floor(c.y), z0 = (int)std::floor(c.z);
@@ -2476,6 +2319,231 @@ void SculptTerrain::commit_edit(const Vector3i &lo, const Vector3i &hi, const Ve
 	brush_lap(BRUSH_T_REFRESH);
 }
 
+// --- Brush dabs on the GPU ---------------------------------------------------------
+
+bool SculptTerrain::gpu_dab(const ClipGpu::Dab &p_dab) {
+	// Not with a selection or blocks (done here: see mask_to_selection(),
+	// snap_to_blocks()), and only where level 0 holds all it reads.
+	if (!gpu_brushes || !clip_gpu.is_ready() || has_selection() || blocky_size >= 2 || clipmap.get_level_count() == 0) {
+		return false;
+	}
+	const Vector3i rn = p_dab.read_hi - p_dab.read_lo + Vector3i(1, 1, 1);
+	if (rn.x > ClipGpu::MAX_DAB_SIDE || rn.y > ClipGpu::MAX_DAB_SIDE || rn.z > ClipGpu::MAX_DAB_SIDE || !clipmap.holds(0, p_dab.read_lo, p_dab.read_hi) ||
+			(p_dab.mode == BRUSH_CLONE && !clipmap.holds(0, p_dab.read_lo + p_dab.clone_shift, p_dab.read_hi + p_dab.clone_shift))) {
+		return false;
+	}
+	// What it reads must be up on the GPU.
+	upload_finest_now(p_dab.read_lo, p_dab.read_hi);
+	if (p_dab.mode == BRUSH_CLONE) {
+		upload_finest_now(p_dab.read_lo + p_dab.clone_shift, p_dab.read_hi + p_dab.clone_shift);
+	}
+	if (!clip_gpu.queue_dab(p_dab)) {
+		return false;
+	}
+	gpu_queued.emplace_back(p_dab.lo, p_dab.hi);
+	gpu_dab_count++;
+	brush_lap(BRUSH_T_BRUSH);
+	return true;
+}
+
+void SculptTerrain::upload_finest_now(const Vector3i &p_lo, const Vector3i &p_hi) {
+	Clipmap::Level &level = clipmap.level(0);
+	const int nb = clipmap.get_blocks(), B = Clipmap::BLOCK;
+	if (level.block_dirty.size() != (size_t)nb * nb * nb) {
+		return;
+	}
+	std::vector<int> marked;
+	for (int z = floor_div(p_lo.z, B); z <= floor_div(p_hi.z, B); z++) {
+		for (int y = floor_div(p_lo.y, B); y <= floor_div(p_hi.y, B); y++) {
+			for (int x = floor_div(p_lo.x, B); x <= floor_div(p_hi.x, B); x++) {
+				const int index = (int)clipmap.block_index(Vector3i(Clipmap::wrap_storage(x, nb), Clipmap::wrap_storage(y, nb), Clipmap::wrap_storage(z, nb)));
+				if (level.block_dirty[index] != 0) {
+					marked.push_back(index);
+				}
+			}
+		}
+	}
+	if (marked.empty()) {
+		return;
+	}
+	// (Over a dab not taken in yet: take it in first, see upload_level().)
+	if (!gpu_batches.empty() || !gpu_queued.empty()) {
+		std::vector<uint8_t> mask(level.block_dirty.size(), 0);
+		for (int index : marked) {
+			mask[index] = 1;
+		}
+		if (gpu_dabs_touch(mask)) {
+			finish_gpu_edits();
+		}
+	}
+	queue_level_blocks(0, marked);
+}
+
+bool SculptTerrain::gpu_dabs_touch(const std::vector<uint8_t> &p_blocks) const {
+	const int nb = clipmap.get_blocks(), B = Clipmap::BLOCK;
+	auto touches = [&](const std::pair<Vector3i, Vector3i> &p_box) {
+		for (int z = floor_div(p_box.first.z, B); z <= floor_div(p_box.second.z, B); z++) {
+			for (int y = floor_div(p_box.first.y, B); y <= floor_div(p_box.second.y, B); y++) {
+				for (int x = floor_div(p_box.first.x, B); x <= floor_div(p_box.second.x, B); x++) {
+					if (p_blocks[clipmap.block_index(Vector3i(Clipmap::wrap_storage(x, nb), Clipmap::wrap_storage(y, nb), Clipmap::wrap_storage(z, nb)))]) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	};
+	for (const GpuBatch &batch : gpu_batches) {
+		for (const auto &box : batch.boxes) {
+			if (touches(box)) {
+				return true;
+			}
+		}
+	}
+	for (const auto &box : gpu_queued) {
+		if (touches(box)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void SculptTerrain::flush_gpu() {
+	clip_gpu.flush();
+	if (gpu_queued.empty()) {
+		return;
+	}
+	GpuBatch batch;
+	batch.id = next_gpu_batch++;
+	batch.boxes = std::move(gpu_queued);
+	gpu_queued.clear();
+	batch.buffer = clip_gpu.read_results(callable_mp(this, &SculptTerrain::gpu_results).bind(batch.id));
+	if (!batch.buffer.is_valid()) {
+		return; // (the GPU couldn't run them: they never happened)
+	}
+	gpu_batches.push_back(std::move(batch));
+}
+
+void SculptTerrain::gpu_results(const PackedByteArray &p_data, int64_t p_batch) {
+	for (GpuBatch &batch : gpu_batches) {
+		if (batch.id == p_batch && !batch.arrived) {
+			batch.data = p_data;
+			batch.arrived = true;
+		}
+	}
+}
+
+void SculptTerrain::take_gpu_results(bool p_wait) {
+	if (p_wait && !gpu_queued.empty()) {
+		flush_gpu();
+	}
+	while (!gpu_batches.empty()) {
+		GpuBatch &batch = gpu_batches.front();
+		if (!batch.arrived) {
+			if (!p_wait) {
+				break;
+			}
+			batch.data = clip_gpu.read_results_now(batch.buffer);
+			batch.arrived = true;
+		}
+		const uint32_t *data = (const uint32_t *)batch.data.ptr();
+		int64_t at = 0;
+		for (const auto &[lo, hi] : batch.boxes) {
+			const Vector3i n = hi - lo + Vector3i(1, 1, 1);
+			const int64_t count = (int64_t)n.x * n.y * n.z;
+			if ((at + count) * 4 > batch.data.size()) {
+				ERR_PRINT("SculptTerrain: a brush dab's results are missing.");
+				break;
+			}
+			commit_gpu_dab(lo, hi, data + at);
+			at += count;
+		}
+		clip_gpu.free_results(batch.buffer);
+		gpu_batches.pop_front();
+	}
+	if (stroke_ending && gpu_batches.empty() && gpu_queued.empty()) {
+		end_stroke();
+	}
+}
+
+void SculptTerrain::commit_gpu_dab(const Vector3i &p_lo, const Vector3i &p_hi, const uint32_t *p_data) {
+	const int CH = VoxelWorld::CHUNK;
+	const Vector3i n = p_hi - p_lo + Vector3i(1, 1, 1);
+	auto at = [&](int x, int y, int z) { return p_data[((size_t)(z - p_lo.z) * n.y + (y - p_lo.y)) * n.x + (x - p_lo.x)]; };
+	const uint32_t CHANGED = 1u << 24;
+	const Vector3i c0 = VoxelWorld::chunk_of(p_lo.x, p_lo.y, p_lo.z), c1 = VoxelWorld::chunk_of(p_hi.x, p_hi.y, p_hi.z);
+	Vector3i changed_lo = p_hi, changed_hi = p_lo;
+	std::vector<Vector3i> created, mip_chunks;
+	for (int cz = c0.z; cz <= c1.z; cz++) {
+		for (int cy = c0.y; cy <= c1.y; cy++) {
+			for (int cx = c0.x; cx <= c1.x; cx++) {
+				const Vector3i c(cx, cy, cz);
+				Vector3i a, b;
+				for (int k = 0; k < 3; k++) {
+					a[k] = std::max(c[k] * CH, p_lo[k]);
+					b[k] = std::min(c[k] * CH + CH - 1, p_hi[k]);
+				}
+				bool any = false;
+				for (int z = a.z; z <= b.z && !any; z++) {
+					for (int y = a.y; y <= b.y && !any; y++) {
+						for (int x = a.x; x <= b.x && !any; x++) {
+							any = (at(x, y, z) & CHANGED) != 0;
+						}
+					}
+				}
+				if (!any) {
+					continue;
+				}
+				const bool was_edited = world.chunk_edited(c);
+				const VoxelWorld::ChunkData data = world.edit_chunk(c);
+				if (data.density == nullptr) {
+					continue; // beyond the world's top or bottom
+				}
+				if (!was_edited) {
+					created.push_back(c);
+				}
+				record_chunk(c, data);
+				for (int z = a.z; z <= b.z; z++) {
+					for (int y = a.y; y <= b.y; y++) {
+						for (int x = a.x; x <= b.x; x++) {
+							const uint32_t v = at(x, y, z);
+							if (!(v & CHANGED)) {
+								continue;
+							}
+							const size_t i = ((size_t)(z - c.z * CH) * CH + (y - c.y * CH)) * CH + (x - c.x * CH);
+							data.density[i] = (int8_t)((int)(v & 0xFF) - 128);
+							// The GPU has render_bytes(): the material only if
+							// that changed (an id it can't show stays as it was).
+							const uint8_t g = (uint8_t)(v >> 8), bb = (uint8_t)(v >> 16);
+							uint8_t now[2];
+							render_bytes(data.material[i], now);
+							if (now[0] != g || now[1] != bb) {
+								data.material[i] = (g & 0x80) ? (MaterialId)(MATERIAL_COLOR_BIT | (g & 0x7F) << 8 | bb) : (MaterialId)g;
+							}
+							changed_lo = changed_lo.min(Vector3i(x, y, z));
+							changed_hi = changed_hi.max(Vector3i(x, y, z));
+						}
+					}
+				}
+				mip_chunks.push_back(c);
+			}
+		}
+	}
+	if (mip_chunks.empty()) {
+		return;
+	}
+	WorkerPool::get().run((int)mip_chunks.size(), [&](int i) {
+		world.update_mips(mip_chunks[i]);
+	});
+	// Level 0's GPU copy has it (and maybe later dabs too): only the rest.
+	clipmap.refresh(world, changed_lo, changed_hi, false);
+	mark_edited(changed_lo, changed_hi);
+	const int CHUNK_LAST = CH - 1;
+	for (const Vector3i &c : created) {
+		clipmap.refresh(world, c * CH, c * CH + Vector3i(CHUNK_LAST, CHUNK_LAST, CHUNK_LAST), false);
+	}
+}
+
 // --- Grab and snake hook ----------------------------------------------------------
 
 void SculptTerrain::record_chunk(const Vector3i &p_unwrapped_chunk, const VoxelWorld::ChunkData &p_data) {
@@ -2491,15 +2559,25 @@ void SculptTerrain::record_chunk(const Vector3i &p_unwrapped_chunk, const VoxelW
 }
 
 void SculptTerrain::begin_stroke() {
+	finish_gpu_edits(); // (the last stroke ends whole first)
 	end_stroke();
+	clip_gpu.begin_stroke();
 	stroke_exact.clear();
 	brush_options().stroke_serial++;
 }
 
 void SculptTerrain::end_stroke() {
 	if (stroke_held) {
+		stroke_ending = false;
 		return;
 	}
+	if (!gpu_batches.empty() || !gpu_queued.empty()) {
+		// Its last dabs are still on the GPU: it ends once they're in
+		// (take_gpu_results()), rather than waiting for them here.
+		stroke_ending = true;
+		return;
+	}
+	stroke_ending = false;
 	stroke_coverage.clear();
 	stroke_exact.clear();
 	if (recording.chunks.empty()) {
@@ -2580,6 +2658,7 @@ void SculptTerrain::swap_step(UndoStep &r_step, bool p_undo) {
 }
 
 bool SculptTerrain::undo() {
+	finish_gpu_edits();
 	end_stroke();
 	if (undo_stack.empty()) {
 		return false;
@@ -2592,6 +2671,7 @@ bool SculptTerrain::undo() {
 }
 
 bool SculptTerrain::redo() {
+	finish_gpu_edits();
 	end_stroke();
 	if (redo_stack.empty()) {
 		return false;
@@ -2653,6 +2733,7 @@ MaterialId SculptTerrain::snapshot_material(int x, int y, int z) const {
 }
 
 void SculptTerrain::warp(const PackedVector3Array &p_centers, const PackedVector3Array &p_deltas, double p_radius, bool p_grab) {
+	finish_gpu_edits();
 	ERR_FAIL_COND_MSG(!opened, "SculptTerrain: call open_world() first.");
 	const int count = (int)std::min(p_centers.size(), p_deltas.size());
 	if (count == 0 || p_radius <= 0.0) {
@@ -2874,6 +2955,7 @@ void SculptTerrain::warp(const PackedVector3Array &p_centers, const PackedVector
 }
 
 void SculptTerrain::twist(const PackedVector3Array &p_centers, const Array &p_bases, double p_radius) {
+	finish_gpu_edits();
 	ERR_FAIL_COND_MSG(!opened, "SculptTerrain: call open_world() first.");
 	const int count = (int)std::min<int64_t>(p_centers.size(), p_bases.size());
 	if (count == 0 || p_radius <= 0.0) {
@@ -3204,6 +3286,10 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_brush_clone_offset"), &SculptTerrain::get_brush_clone_offset);
 	ClassDB::bind_method(D_METHOD("set_brush_stroke_direction", "direction"), &SculptTerrain::set_brush_stroke_direction);
 	ClassDB::bind_method(D_METHOD("get_brush_stroke_direction"), &SculptTerrain::get_brush_stroke_direction);
+	ClassDB::bind_method(D_METHOD("set_gpu_generation", "on"), &SculptTerrain::set_gpu_generation);
+	ClassDB::bind_method(D_METHOD("get_gpu_generation"), &SculptTerrain::get_gpu_generation);
+	ClassDB::bind_method(D_METHOD("set_gpu_brushes", "on"), &SculptTerrain::set_gpu_brushes);
+	ClassDB::bind_method(D_METHOD("get_gpu_brushes"), &SculptTerrain::get_gpu_brushes);
 	ClassDB::bind_method(D_METHOD("set_blocky_size", "voxels"), &SculptTerrain::set_blocky_size);
 	ClassDB::bind_method(D_METHOD("get_blocky_size"), &SculptTerrain::get_blocky_size);
 	ClassDB::bind_method(D_METHOD("set_thread_count", "value"), &SculptTerrain::set_thread_count);
@@ -3240,11 +3326,8 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_flatten_plane", "point", "normal"), &SculptTerrain::set_flatten_plane);
 	ClassDB::bind_method(D_METHOD("clear_flatten_plane"), &SculptTerrain::clear_flatten_plane);
 	ClassDB::bind_method(D_METHOD("take_upload_bytes"), &SculptTerrain::take_upload_bytes);
-	ClassDB::bind_method(D_METHOD("verify_clip_pages"), &SculptTerrain::verify_clip_pages);
 	ClassDB::bind_method(D_METHOD("take_view_times"), &SculptTerrain::take_view_times);
 	ClassDB::bind_method(D_METHOD("get_clip_origin", "level"), &SculptTerrain::get_clip_origin);
-	ClassDB::bind_method(D_METHOD("get_clip_texel", "level", "texel"), &SculptTerrain::get_clip_texel);
-	ClassDB::bind_method(D_METHOD("get_clip_brick", "level", "texel"), &SculptTerrain::get_clip_brick);
 	ClassDB::bind_method(D_METHOD("get_lod_density", "point", "level"), &SculptTerrain::get_lod_density);
 	ClassDB::bind_method(D_METHOD("get_stats"), &SculptTerrain::get_stats);
 	ClassDB::bind_method(D_METHOD("shift_origin", "offset"), &SculptTerrain::shift_origin);
@@ -3317,6 +3400,8 @@ void SculptTerrain::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "brush_layer_height"), "set_brush_layer_height", "get_brush_layer_height");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "brush_clone_offset"), "set_brush_clone_offset", "get_brush_clone_offset");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "brush_stroke_direction"), "set_brush_stroke_direction", "get_brush_stroke_direction");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "gpu_generation"), "set_gpu_generation", "get_gpu_generation");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "gpu_brushes"), "set_gpu_brushes", "get_gpu_brushes");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "blocky_size", PROPERTY_HINT_RANGE, "0,8,1,suffix:voxels"), "set_blocky_size", "get_blocky_size");
 	ADD_GROUP("Simulation", "");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "simulation_radius", PROPERTY_HINT_RANGE, "32,1024,1,suffix:voxels"), "set_simulation_radius", "get_simulation_radius");

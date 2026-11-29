@@ -198,7 +198,7 @@ float grid_voxel(int i) {
 vec3 grid_normal(int i, vec3 p) {
 	float e = 0.5 * grid_voxel(i);
 	vec3 g = vec3(0.0);
-	for (int k = 0; k < 4 + keep_loops; k++) {
+	for (int k = 0; k < 4; k++) {
 		vec3 dir = tetra_direction(k);
 		g += dir * grid_density(i, p + dir * e);
 	}
@@ -279,9 +279,6 @@ bool grid_span(int i, vec3 ro, vec3 rd, out float r_t0, out float r_t1) {
 // The nearest grid body the ray hits before r_t: its index (or -1), and
 // r_t set to where.
 int trace_grids(vec3 ro, vec3 rd, inout float r_t) {
-	// (The loops over the bodies here and below take their count in the
-	// condition and use no continue / early break: Mali's compiler got
-	// those wrong, drawing no bodies and darkening everything.)
 	int hit = -1;
 	int count = min(grid_count, MAX_GRID_BODIES);
 	for (int i = 0; i < count; i++) {
@@ -297,7 +294,7 @@ int trace_grids(vec3 ro, vec3 rd, inout float r_t) {
 				if (d > 0.0) {
 					// Back to the surface between the last point outside and this one.
 					float a = t_prev, b = t;
-					for (int k = 0; k < 5 + keep_loops; k++) {
+					for (int k = 0; k < 5; k++) {
 						float m = 0.5 * (a + b);
 						if (grid_density_of(i, ro + rd * m, parts) > 0.0) {
 							b = m;
@@ -492,14 +489,13 @@ float sun_shadow(vec3 p, vec3 n, vec3 sun, float scale) {
 		return 0.0;
 	}
 	float t = 1.5 * scale;
-	vec2 page = vec2(-1.0); // (see level_density_paged())
 	for (int i = 0; i < SHADOW_STEPS; i++) {
 		if (t > SHADOW_DISTANCE) {
 			break;
 		}
 		float s;
 		float far;
-		float d = density_ray_paged(start + sun * t, sun, s, far, page);
+		float d = density(start + sun * t, s, far);
 		if (d > 0.0 && t >= 3.0 * scale) {
 			return 0.0; // inside an occluder
 		}

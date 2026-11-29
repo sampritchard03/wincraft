@@ -14,6 +14,9 @@ add_subdirectory(godot-cpp SYSTEM)
 add_library(wincraft_native SHARED
     src/register_types.cpp
     src/sculpt_terrain.cpp
+    src/clip_gpu.cpp
+    src/clip_brush.cpp
+    src/clip_generate.cpp
     src/clipmap.cpp
     src/voxel_world.cpp
     src/noise.cpp

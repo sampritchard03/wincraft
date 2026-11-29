@@ -174,6 +174,8 @@ struct FeatureDef {
 // are generated for those directly, with distances beyond what a stored
 // byte can hold.
 class VoxelWorld {
+	friend class ClipGpu; // (generates on the GPU: clip_generate.cpp)
+
 public:
 	static constexpr int CHUNK = 32;
 	static constexpr int REGION = 8; // chunks per region side
@@ -276,6 +278,17 @@ public:
 	// above (edited chunks only; the rest are generated); side = points per
 	// axis. False otherwise.
 	bool edited_data(const Vector3i &p_chunk, int p_level, const int8_t *&r_data, const MaterialId *&r_materials, int &r_side) const;
+	// A chunk in memory that is one value throughout (any chunk with its
+	// points in memory and not uniform: edited_data() at level 0).
+	bool loaded_uniform(const Vector3i &p_chunk, int8_t &r_density, MaterialId &r_material) const {
+		const Chunk *chunk = chunk_at(p_chunk);
+		if (chunk == nullptr || !chunk->loaded || !chunk->uniform()) {
+			return false;
+		}
+		r_density = chunk->uniform_density;
+		r_material = chunk->uniform_material;
+		return true;
+	}
 	// An edited chunk whose points aren't in memory (only in the save), with
 	// its mip 1 (16^3) to fall back on: level 0 reads it with read_saved()
 	// on its worker instead of loading it here.
@@ -396,6 +409,8 @@ private:
 	// put it in the instance's frame).
 	template <typename F>
 	void for_each_feature(const Vector3 &p_lo, const Vector3 &p_hi, F p_visit) const;
+	// The same, into a list (for ClipGpu).
+	void features_in(const Vector3 &p_lo, const Vector3 &p_hi, std::vector<std::pair<const FeatureInstance *, Vector3>> &r_out) const;
 	// An instance's density at p (in its frame), in world voxels, and its material there.
 	float feature_value(const FeatureInstance &p_instance, const Vector3 &p, MaterialId *r_material) const;
 	// p_density (the ground's at a point) with the features unioned in.

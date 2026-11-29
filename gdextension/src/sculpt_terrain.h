@@ -1,6 +1,7 @@
 #pragma once
 
 #include "brush_options.h"
+#include "clip_gpu.h"
 #include "clipmap.h"
 #include "density_shape.h"
 #include "voxel_world.h"
@@ -26,6 +27,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -130,6 +132,14 @@ public:
 	// most solid point's material, on a grid fixed to the world), for
 	// stepped, terraced shapes.
 	// 0 = off; 2..8.
+	// Unedited ground in the clipmap generated on the GPU (ClipGpu,
+	// clip_generate.cpp); off: here, on worker threads (rebuilds the view).
+	void set_gpu_generation(bool p_on);
+	bool get_gpu_generation() const { return gpu_generation; }
+	// Brush dabs on the GPU where they can be (see gpu_dab()); off: always
+	// here, on the CPU.
+	void set_gpu_brushes(bool p_on) { gpu_brushes = p_on; }
+	bool get_gpu_brushes() const { return gpu_brushes; }
 	void set_blocky_size(int p_value) { blocky_size = p_value < 2 ? 0 : std::min(p_value, 8); }
 	int get_blocky_size() const { return blocky_size; }
 	void set_thread_count(int p_value) { thread_count = p_value; }
@@ -302,10 +312,6 @@ public:
 	// call, and how many layers went up in all (for finding hitches).
 	Dictionary take_view_times();
 	Vector3i get_clip_origin(int p_level) const;
-	// What level p_level holds at texel p_texel (0..clip_size-1 from its
-	// origin): the density in voxels, and the brick distance.
-	double get_clip_texel(int p_level, const Vector3i &p_texel) const;
-	int get_clip_brick(int p_level, const Vector3i &p_texel) const;
 	// Density of a lattice point (a multiple of 2^p_level) as level p_level sees it.
 	double get_lod_density(const Vector3i &p_point, int p_level);
 	// Counts of edited / loaded / unsaved chunks, region files, and the last error.
@@ -457,12 +463,12 @@ private:
 			const std::vector<float> &before, std::vector<float> &after, std::vector<MaterialId> &materials_after) const;
 	int frames_since_unload = 0;
 	// See take_view_times(): per part, the slowest since the last take.
-	enum ViewPart { VIEW_FOLLOW, VIEW_FIX, VIEW_DISTANCES, VIEW_UPLOAD, VIEW_LOAD, VIEW_UNLOAD, VIEW_BODIES, VIEW_SELECTION, VIEW_SAVE, VIEW_PART_COUNT };
+	enum ViewPart { VIEW_FOLLOW, VIEW_UPLOAD, VIEW_LOAD, VIEW_UNLOAD, VIEW_BODIES, VIEW_SELECTION, VIEW_SAVE, VIEW_PART_COUNT };
 	double view_times[VIEW_PART_COUNT] = {};
 	int64_t layers_uploaded = 0;
 	// The upload's parts: this frame's (summed over levels), and the slowest
 	// frame's since take_view_times().
-	enum UploadPart { UPLOAD_BRICKS, UPLOAD_PACK, UPLOAD_GPU, UPLOAD_BIND, UPLOAD_OTHER, UPLOAD_PART_COUNT };
+	enum UploadPart { UPLOAD_PACK, UPLOAD_GPU, UPLOAD_BIND, UPLOAD_OTHER, UPLOAD_PART_COUNT };
 	double upload_ms[UPLOAD_PART_COUNT] = {};
 	double upload_ms_max[UPLOAD_PART_COUNT] = {};
 	// apply_brush()'s parts: summed over this frame's dabs, and the slowest
@@ -579,54 +585,22 @@ private:
 	VoxelWorld world;
 	bool opened = false;
 	Clipmap clipmap;
-	// The clipmap's pages on the GPU (see Clipmap): the pool, one texture
-	// array for every level, a page a layer: its PAGE z slices as tiles of
-	// (PAGE + 1)^2 texels (the extra row and column: the next page's first,
-	// for interpolation), PAGE_TILES across. Only pages with surface have a
-	// layer; the page table says, per level and page, which layer (stored + 2)
-	// or that it's all far air (0) or all far rock (1). One pool, not one a
-	// level: a phone's GPU may have only 16 texture units, and Godot binds
-	// its own textures to the top ones.
-	static constexpr int PAGE_TILES = 8;
-	static constexpr int POOL_WIDTH = PAGE_TILES * (Clipmap::PAGE + 1);
-	static constexpr int POOL_HEIGHT = Clipmap::PAGE / PAGE_TILES * (Clipmap::PAGE + 1);
-	// (A world's 5 levels kept ~950 pages, ~1,300 while they first load: a
-	// pool too small grows, every page going up again that frame.)
-	static constexpr int MIN_POOL_LAYERS = 1536; // ~210 MB
-	static constexpr int MAX_POOL_LAYERS = 2048; // the most a texture array may have
-	static constexpr int32_t PAGE_AIR = -1, PAGE_SOLID = -2; // page_layer's
-	Ref<Texture2DArray> clip_pool;
-	int pool_layers = 0;
-	std::vector<int> pool_free; // layers no page has
-	std::vector<std::vector<int32_t>> page_layer; // per level, per page (Clipmap::page_index()): its layer, or PAGE_AIR / PAGE_SOLID
-	Ref<Image> page_table_image;
-	Ref<ImageTexture> page_table;
-	bool page_table_dirty = false;
-	// A pool grown since its pages were uploaded (they're all blank): the
-	// next upload sends every one, whatever it takes.
-	bool pool_regrown = false;
-	// Makes the pool (MIN_POOL_LAYERS) or twice as deep, its pages to go up
-	// again; false if it's MAX_POOL_LAYERS already.
-	bool grow_pool();
-	// Level p_level's page p_page as it goes up (POOL_WIDTH x POOL_HEIGHT
-	// RGBA8 into r_out); returns 0, or PAGE_AIR / PAGE_SOLID if that's all
-	// it holds (it needs no layer).
-	int32_t pack_page(int p_level, int p_page, uint8_t *r_out) const;
-	// The same verdict without packing (reads only): 0 if it has surface.
-	int32_t page_kind(int p_level, int p_page) const;
-	// For tests: every page on the GPU that isn't waiting to go up, read back
-	// and compared with what it should hold. {"checked", "wrong_kind",
-	// "missing", "wrong_data", "first"}.
-	Dictionary verify_clip_pages();
-	// Page p_page of level p_level's entry in the table.
-	void set_page_entry(int p_level, int p_page, int32_t p_layer);
-	Ref<Texture2DArray> brick_texture; // all levels' brick distances (see Clipmap)
+	// The clipmap's levels on the GPU (ClipGpu: a 3D texture each, changed
+	// blocks written by a compute shader).
+	ClipGpu clip_gpu;
 	int64_t upload_bytes = 0;
-	// Time spent uploading pages a frame, roughly: at
+	// Time spent uploading blocks a frame, roughly: at
 	// least one batch goes up each frame, then more while under this.
 	static constexpr double UPLOAD_BUDGET_MS = 2.5;
-	// Pages packed side by side (on worker threads) before going up.
-	static constexpr int UPLOAD_BATCH = 16;
+	// Blocks packed side by side (on worker threads) before going up.
+	static constexpr int UPLOAD_BATCH = 64;
+	// Blocks the GPU generates a frame, at most (beyond the first batch):
+	// ~0.025 ms each on an Intel HD 4400, so a few ms of its frame.
+	static constexpr int GENERATE_BUDGET = 256;
+	int generated_this_frame = 0;
+	// Coarse levels' distance fixes a frame (ClipGpu::queue_fix()): about
+	// this many texels read in all (at least one fix); the rest wait.
+	static constexpr int64_t FIX_BUDGET_TEXELS = 1 << 21;
 	std::chrono::steady_clock::time_point last_save = std::chrono::steady_clock::now();
 	uint32_t brush_strokes = 0; // varies the rounding dither between strokes
 
@@ -694,6 +668,48 @@ private:
 	void capture_snapshot(const Vector3i &p_min, const Vector3i &p_max);
 	float snapshot_point(int x, int y, int z) const;
 	MaterialId snapshot_material(int x, int y, int z) const;
+
+	// Brush dabs done on the GPU (ClipGpu::queue_dab(): level 0's copy is
+	// changed there at once), and taken into the world a few frames later
+	// from what the GPU reads back: per frame's flush a batch, in order.
+	// Until then the world (physics, saving, other players) lags behind
+	// the picture by those frames. Anything else that edits the world
+	// first takes them all in (finish_gpu_edits()), waiting for the GPU,
+	// so nothing reads or overwrites the world under them.
+	struct GpuBatch {
+		int64_t id = 0;
+		RID buffer;
+		std::vector<std::pair<Vector3i, Vector3i>> boxes; // each dab's box, in order
+		PackedByteArray data;
+		bool arrived = false;
+	};
+	bool gpu_brushes = true;
+	bool gpu_generation = true;
+	int64_t gpu_dab_count = 0, cpu_dab_count = 0; // (get_stats())
+	bool stroke_ending = false; // end_stroke() called with dabs still on the GPU
+	std::deque<GpuBatch> gpu_batches;
+	std::vector<std::pair<Vector3i, Vector3i>> gpu_queued; // dabs queued since the last flush
+	int64_t next_gpu_batch = 1;
+	// apply_brush() on the GPU, if it can be done there (false: do it here).
+	bool gpu_dab(const ClipGpu::Dab &p_dab);
+	// ClipGpu::flush(), and a batch for its dabs.
+	void flush_gpu();
+	void gpu_results(const PackedByteArray &p_data, int64_t p_batch);
+	// Takes in the batches that have arrived, in order; p_wait: all of them.
+	void take_gpu_results(bool p_wait);
+	void finish_gpu_edits() { take_gpu_results(true); }
+	// Whether a dab not yet taken in may write a texel of level 0's
+	// storage blocks marked in p_blocks (per block, Clipmap::block_index()).
+	bool gpu_dabs_touch(const std::vector<uint8_t> &p_blocks) const;
+	// A dab's result into the world (see ClipGpu::read_results()).
+	void commit_gpu_dab(const Vector3i &p_lo, const Vector3i &p_hi, const uint32_t *p_data);
+	// Level 0's marked blocks in world texels [p_lo, p_hi] go up now (a
+	// dab there must read what the world has).
+	void upload_finest_now(const Vector3i &p_lo, const Vector3i &p_hi);
+	// Packs level p_level's blocks p_indices (Clipmap::block_index()) for
+	// ClipGpu, clearing their marks.
+	// Returns how many the GPU generates.
+	int queue_level_blocks(int p_level, const std::vector<int> &p_indices);
 };
 
 } // namespace godot

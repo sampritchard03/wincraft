@@ -16,6 +16,7 @@ public:
 	// p_octaves octaves, each at double the frequency and half the amplitude of
 	// the one before, normalised so the result stays about -1..1.
 	float fbm(float p_x, float p_y, float p_z, int p_octaves) const;
+	const uint8_t *get_perm() const { return perm; } // (512: for the GPU's copy)
 
 private:
 	uint8_t perm[512];
@@ -40,6 +41,7 @@ public:
 	float noise_periodic(float p_x, float p_y, int p_period) const;
 	float noise_periodic(float p_x, float p_y, float p_z, int p_period) const;
 	float fbm_periodic(float p_x, float p_y, int p_octaves, int p_period) const;
+	const uint8_t *get_perm() const { return perm; } // (512: for the GPU's copy)
 
 private:
 	uint8_t perm[512];

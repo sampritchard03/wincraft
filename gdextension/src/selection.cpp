@@ -164,6 +164,7 @@ AABB SculptTerrain::get_selection_bounds() const {
 }
 
 void SculptTerrain::select_sphere(const Vector3 &p_center, double p_radius, bool p_add) {
+	finish_gpu_edits();
 	ERR_FAIL_COND(!opened || p_radius <= 0.0);
 	const float r = (float)p_radius;
 	Vector3i lo, hi;
@@ -195,6 +196,7 @@ void SculptTerrain::select_sphere(const Vector3 &p_center, double p_radius, bool
 }
 
 int SculptTerrain::flood_select(const Vector3 &p_from, double p_radius, double p_threshold, bool p_by_color, bool p_add) {
+	finish_gpu_edits();
 	ERR_FAIL_COND_V(!opened, 0);
 	const int R = std::clamp((int)std::ceil(p_radius), 1, 256);
 	// Points are read a chunk at a time, as the fill reaches them.
@@ -335,6 +337,7 @@ void SculptTerrain::mask_to_selection(const Vector3i &lo, const Vector3i &hi, co
 }
 
 Ref<DensityShape> SculptTerrain::selection_to_shape(bool p_carve) {
+	finish_gpu_edits();
 	Vector3i lo, hi;
 	ERR_FAIL_COND_V_MSG(!opened || !selection_bounds(lo, hi), Ref<DensityShape>(), "SculptTerrain: nothing is selected.");
 	// Room for the surface round it, and coarser voxels if it's bigger than
@@ -479,6 +482,7 @@ float smallest_scale(const Transform3D &p_transform) {
 } // namespace
 
 void SculptTerrain::stamp_shape(const Ref<DensityShape> &p_model, const Transform3D &p_transform, int p_material, bool p_select) {
+	finish_gpu_edits();
 	ERR_FAIL_COND(!opened || p_model.is_null());
 	const Ref<DensityShape> p_shape = p_model->merged(); // (a model's parts at rest, one grid)
 	const float C = DENSITY_CLAMP;
@@ -530,6 +534,7 @@ void SculptTerrain::stamp_shape(const Ref<DensityShape> &p_model, const Transfor
 }
 
 int SculptTerrain::select_inside_shape(const Ref<DensityShape> &p_model, const Transform3D &p_transform, bool p_add) {
+	finish_gpu_edits();
 	ERR_FAIL_COND_V(!opened || p_model.is_null(), 0);
 	const Ref<DensityShape> p_shape = p_model->merged();
 	Vector3i lo, hi;
@@ -576,6 +581,7 @@ void SculptTerrain::end_extrude() {
 }
 
 void SculptTerrain::extrude(const Vector3 &p_direction, double p_distance, const Vector3 &p_center, double p_radius) {
+	finish_gpu_edits();
 	ERR_FAIL_COND_MSG(extrude_shape.is_null(), "SculptTerrain.extrude(): call begin_extrude() first.");
 	const Vector3 dir = p_direction.normalized();
 	const bool out = p_distance >= 0.0;
@@ -677,6 +683,7 @@ void SculptTerrain::extrude(const Vector3 &p_direction, double p_distance, const
 }
 
 void SculptTerrain::carve_shape(const Ref<DensityShape> &p_model, const Transform3D &p_transform) {
+	finish_gpu_edits();
 	ERR_FAIL_COND(!opened || p_model.is_null());
 	const Ref<DensityShape> p_shape = p_model->merged();
 	const float C = DENSITY_CLAMP;

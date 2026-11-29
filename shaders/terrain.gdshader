@@ -78,7 +78,7 @@ float nearby(float d) {
 vec3 normal_at(vec3 p, float scale) {
 	float e = 0.5 * scale;
 	vec3 g = vec3(0.0);
-	for (int k = 0; k < 4 + keep_loops; k++) {
+	for (int k = 0; k < 4; k++) {
 		vec3 dir = tetra_direction(k);
 		g += dir * density_only(p + dir * e);
 	}
@@ -137,11 +137,10 @@ vec3 block_albedo(vec3 p_position, vec3 n, int block, float p_footprint) {
 const int SKY_STEPS = 48;
 bool open_sky(vec3 p) {
 	float t = 0.5;
-	vec2 page = vec2(-1.0); // (see level_density_paged())
 	for (int i = 0; i < SKY_STEPS; i++) {
 		float s;
 		float far;
-		float d = density_ray_paged(p + vec3(0.0, t, 0.0), vec3(0.0, 1.0, 0.0), s, far, page);
+		float d = density(p + vec3(0.0, t, 0.0), s, far);
 		if (d > 0.0) {
 			return false;
 		}
@@ -235,6 +234,10 @@ void vertex() {
 	POSITION = vec4(VERTEX.xy, 0.0, 1.0);
 }
 
+vec3 srgb_to_linear(vec3 c) {
+	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
 void fragment() {
 	vec3 rd = view_ray(SCREEN_UV, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX);
 	vec3 ro = CAMERA_POSITION_WORLD;
@@ -264,7 +267,7 @@ void fragment() {
 	float t_seen = t; // how far that is, for the haze (-1: none)
 	if (t < 0.0) {
 		color = sky(rd, sun);
-		DEPTH = 0.0; // the far plane (the Compatibility renderer's depth is reversed)
+		DEPTH = 0.0; // the far plane (depth is reversed)
 	} else {
 		vec3 p = ro + rd * t;
 		float scale;
@@ -303,7 +306,7 @@ void fragment() {
 		} else {
 			// A painted color (in the same space as the textures' texels, so
 			// paint over a block matches its average).
-			albedo = material.yzw;
+			albedo = srgb_to_linear(material.yzw); // (block textures arrive linear: source_color)
 		}
 
 		if ((selection_on && grid < 0 && sphere < 0 && selected_at(p, n)) || (part >= 0 && grid_part[part].w > 0.5)) {
@@ -327,9 +330,8 @@ void fragment() {
 		vec3 sky_light = mix(horizon_color * 0.5, sky_color, 0.5 + 0.5 * n.y) * ambient_strength;
 		color = albedo * (sun_color * diffuse * shadow + sky_light * ao);
 
-		// Compatibility renderer: NDC depth is -1..1, the depth buffer 0..1.
 		vec4 clip = PROJECTION_MATRIX * VIEW_MATRIX * vec4(p, 1.0);
-		DEPTH = clip.z / clip.w * 0.5 + 0.5;
+		DEPTH = clip.z / clip.w;
 	}
 	if (has_sea) {
 		color = sea_view(ro, rd, t, color, sun, cone, t_seen);
