@@ -1086,10 +1086,16 @@ func _pour(_delta: float) -> void:
 		return
 	if get_viewport().gui_get_focus_owner() is LineEdit:
 		return
+	pour_at_crosshair()
+
+## A frame's pouring where the crosshair points (R held): how many points
+## of water it added (0: nothing aimed at within reach).
+func pour_at_crosshair() -> int:
 	var look := -camera.global_basis.z
 	var hit = terrain.raycast(camera.global_position, look, reach)
-	if hit != null:
-		terrain.pour_water(hit - look * 3.0 + Vector3.UP * 2.0, 1.6)
+	if hit == null:
+		return 0
+	return terrain.pour_water(hit - look * 3.0 + Vector3.UP * 2.0, 1.6)
 
 ## E while aiming at an object (nearer than the ground): the symmetry axis
 ## goes on it, see symmetry_body.

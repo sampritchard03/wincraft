@@ -327,6 +327,11 @@ func _pour_test(land: Vector3, sea: float) -> void:
 			var n: Vector3 = terrain.get_normal(Vector3(x, h, z), 3.0)
 			if n.y < 0.75 or n.y > 0.97:
 				continue  # a slope, not a cliff or a flat
+			# The dish goes 9 downhill: on dry land, a little lower.
+			var down := Vector3(n.x, 0.0, n.z).normalized()
+			var dh := _ground(x + down.x * 9.0, z + down.z * 9.0)
+			if is_nan(dh) or dh < sea + 6.0 or dh > h - 1.0:
+				continue
 			hill = Vector3(x, h, z)
 			break
 		if hill != Vector3.INF:
@@ -344,6 +349,16 @@ func _pour_test(land: Vector3, sea: float) -> void:
 	_look(hill - downhill * 6.0 + Vector3.UP * 20.0, dish)
 	await _seconds(0.5)
 	await _shot("6a_dish")
+	# Holding R for a second, aimed at the dish (as a player pours).
+	_look(hill - downhill * 6.0 + Vector3.UP * 20.0, dish)
+	var held := 0
+	for f in 60:
+		held += world.pour_at_crosshair()
+		await get_tree().process_frame
+	await _seconds(1.0)
+	var in_dish_r: float = terrain.get_water_level(dish + Vector3.DOWN * 2.5)
+	_log("R held for 60 frames at the dish: %d points poured; water level in the dish %s" % [held, "none" if is_inf(in_dish_r) else "%.2f" % in_dish_r])
+	await _shot("6c_poured_with_r")
 	# A blob in mid-air right in front of the camera first: it must show.
 	var eye: Vector3 = world.camera.global_position
 	var ahead: Vector3 = -world.camera.global_basis.z
