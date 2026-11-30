@@ -234,8 +234,8 @@ vec3 sea_view(vec3 ro, vec3 rd, float t_ground, vec3 ground_color, vec3 sun, flo
 // with an entry per 32^3 chunk of the whole world (wrapping in x and z like
 // the world): 0, untracked (the sea's open-sky rule above, as before); under
 // 256 one tag for all of the chunk; else 256 + a page of water_atlas, a
-// byte per point. Tags: 1 dry; 2 the sea; 3..63 a lake (its level in
-// water_levels); 64 and up flowing water, (tag - 64) / 190 of the point's
+// byte per point. Tags: 1 dry; 2 the sea; 3..127 a lake (its level in
+// water_levels); 128 and up flowing water, (tag - 128) / 126 of the point's
 // cube full from the bottom. A point is under water if it's air and below
 // its body's level.
 uniform bool water_on = false;
@@ -248,7 +248,7 @@ uniform sampler3D water_atlas : filter_nearest;
 uniform ivec3 water_chunks = ivec3(1, 1, 1); // the table's size (x and z powers of 2)
 uniform int water_chunk_y0 = 0; // the chunk y of its first layer
 uniform int water_atlas_pages = 8; // pages per side of the atlas
-uniform float water_levels[64];
+uniform float water_levels[128];
 // The lakes nearest the camera (Water::MAX_DRAWN_BODIES): their boxes (in
 // the camera's repeat of the world); lo.w the tag, hi.w the level.
 uniform int water_body_count = 0;
@@ -262,8 +262,8 @@ uniform vec4 water_flow_hi[8];
 const uint TAG_UNTRACKED = 0u;
 const uint TAG_DRY = 1u;
 const uint TAG_SEA = 2u;
-const uint FLOW_BASE = 64u;
-const float FLOW_SCALE = 190.0; // Water::FLOW_SCALE
+const uint FLOW_BASE = 128u; // Water::FLOW_BASE
+const float FLOW_SCALE = 126.0; // Water::FLOW_SCALE
 
 uint water_tag_at(ivec3 v) {
 	ivec3 c = v >> 5;
@@ -351,33 +351,104 @@ bool water_chunk_paged(ivec3 c) {
 	return texelFetch(water_table, c, 0).r > 255.5; // (entries of 256 and up)
 }
 
+// The top of flowing water at point v (tag t: its amount): that much water
+// over the ground in its cube (the ground runs between the points, not on
+// the cube's floor: else thin water would hide under the ground drawn), or
+// over the cube's floor with water or air below.
+float flow_top(ivec3 v, uint t) {
+	float a = float(t - FLOW_BASE) / FLOW_SCALE;
+	float floor_y = float(v.y) - 0.5;
+	float d_below = density_only(vec3(v) - vec3(0.0, 1.0, 0.0));
+	if (d_below > 0.0) {
+		float d_here = min(density_only(vec3(v)), -1e-3);
+		floor_y = max(floor_y, float(v.y) - 1.0 + d_below / (d_below - d_here));
+	}
+	return min(floor_y + a, float(v.y) + 0.5);
+}
+
+// The top of the water around flowing water at point v (whose top is
+// p_own): a neighbour's water top, its own height where it's solid (a wall
+// doesn't pull the surface), or the floor where it's dry (the water's edge).
+float flow_side_top(ivec3 n, float p_own) {
+	uint t = water_tag_at(n);
+	if (t >= FLOW_BASE) {
+		return flow_top(n, t);
+	}
+	float level = water_tag_level(t);
+	if (level > float(n.y) - 0.5) {
+		return min(level, float(n.y) + 0.5);
+	}
+	if (density_only(vec3(n)) > 0.0) {
+		return p_own;
+	}
+	return float(n.y) - 0.5;
+}
+
 // The nearest flowing water along the ray between t_a and t_b, point by
-// point (the cube round each): its distance (or -1) and the face's normal.
+// point: its distance (or -1) and the surface's normal. A point's water is
+// its cube up to a plane through its own height at the middle, sloped
+// towards its neighbours' (so streams and puddles look smooth, not stepped),
+// or the whole cube with water above it.
 const int FLOW_STEPS = 112; // (a chunk's worth of points, corner to corner)
 float flow_cells(vec3 ro, vec3 inv, ivec3 stp, float t_a, float t_b, out vec3 r_n) {
+	vec3 rd = 1.0 / inv;
 	vec3 delta = abs(inv);
 	ivec3 v = ivec3(floor(ro + (t_a + 1e-3) / inv + 0.5));
 	vec3 next = (vec3(v) + 0.5 * vec3(stp) - ro) * inv;
 	for (int i = 0; i < FLOW_STEPS; i++) {
 		uint t = water_tag_at(v);
 		if (t >= FLOW_BASE) {
-			float a = float(t - FLOW_BASE) / FLOW_SCALE;
+			float own = flow_top(v, t);
+			vec2 slope = vec2(0.0);
+			if (water_tag_at(v + ivec3(0, 1, 0)) >= FLOW_BASE) {
+				own = float(v.y) + 0.5; // (full: water above)
+			} else {
+				slope.x = flow_side_top(v + ivec3(1, 0, 0), own) - flow_side_top(v - ivec3(1, 0, 0), own);
+				slope.y = flow_side_top(v + ivec3(0, 0, 1), own) - flow_side_top(v - ivec3(0, 0, 1), own);
+				slope = clamp(slope * 0.5, vec2(-1.0), vec2(1.0));
+			}
 			vec3 ca = (vec3(v) - 0.5 - ro) * inv;
-			vec3 cb = (vec3(v) + vec3(0.5, a - 0.5, 0.5) - ro) * inv;
+			vec3 cb = (vec3(v) + 0.5 - ro) * inv;
 			vec3 cmin = min(ca, cb);
 			vec3 cmax = max(ca, cb);
 			float e0 = max(max(cmin.x, cmin.y), cmin.z);
 			float e1 = min(min(cmax.x, cmax.y), cmax.z);
+			// Below the plane y = own + slope . (xz - v.xz): dot(N, p) <= d.
+			vec3 pn = vec3(-slope.x, 1.0, -slope.y);
+			float d = own - slope.x * float(v.x) - slope.y * float(v.z);
+			float denom = dot(pn, rd);
+			float num = d - dot(pn, ro);
+			bool top_face = false;
+			if (abs(denom) < 1e-6) {
+				if (num < 0.0) {
+					e1 = -1.0;
+				}
+			} else if (denom < 0.0) {
+				float tp = num / denom;
+				if (tp >= e0) {
+					e0 = tp;
+					top_face = true;
+				}
+			} else {
+				e1 = min(e1, num / denom);
+			}
 			if (e0 <= e1 && e1 > 0.0) {
 				if (e0 > t_b) {
 					return -1.0;
 				}
-				if (cmin.x >= cmin.y && cmin.x >= cmin.z) {
+				if (top_face) {
+					r_n = normalize(pn);
+				} else if (cmin.x >= cmin.y && cmin.x >= cmin.z) {
 					r_n = vec3(-float(stp.x), 0.0, 0.0);
 				} else if (cmin.y >= cmin.z) {
 					r_n = vec3(0.0, -float(stp.y), 0.0);
 				} else {
 					r_n = vec3(0.0, 0.0, -float(stp.z));
+				}
+				if (!top_face && r_n.y == 0.0) {
+					// A cube's side: mostly the surface's way up, so a stream's
+					// steps don't glint like mirrors.
+					r_n = normalize(r_n * 0.4 + normalize(pn));
 				}
 				return max(e0, 0.0);
 			}

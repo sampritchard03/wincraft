@@ -330,7 +330,10 @@ public:
 	// is the surface height of the water at a point (-inf where it's dry);
 	// get_water_stats() what the simulation holds and how long it took
 	// (the slowest since the last call).
-	int pour_water(const Vector3 &p_center, double p_radius);
+	// drain_water() takes it away again (lakes' water; the sea's is
+	// endless). p_amount: how much of a point each gets (or loses) at most.
+	int pour_water(const Vector3 &p_center, double p_radius, double p_amount = 1.0);
+	int drain_water(const Vector3 &p_center, double p_radius, double p_amount = 1.0);
 	double get_water_level(const Vector3 &p_position);
 	Dictionary get_water_stats();
 

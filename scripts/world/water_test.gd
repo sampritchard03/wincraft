@@ -132,6 +132,18 @@ func _run() -> void:
 	# floor 40-90 voxels away and nothing high in between.
 	var start: Vector3 = world.camera.global_position
 	_sea_probes(start, 600.0)
+	if "--water-tool" in OS.get_cmdline_user_args():
+		await _tool_test(start, sea)
+		_finish()
+		return
+	if "--water-pool" in OS.get_cmdline_user_args():
+		await _pool_test(start, sea)
+		_finish()
+		return
+	if "--water-stress" in OS.get_cmdline_user_args():
+		await _stress_test(start, sea)
+		_finish()
+		return
 	if "--water-quick" in OS.get_cmdline_user_args():
 		await _pour_test(start, sea)
 		_finish()
@@ -408,6 +420,199 @@ func _pour_test(land: Vector3, sea: float) -> void:
 	var in_dish: float = terrain.get_water_level(dish + Vector3.DOWN * 2.5)
 	_log("water level in the dish: %s" % ("none" if is_inf(in_dish) else "%.2f" % in_dish))
 	await _shot("7_pooled")
+
+## A hillside above the sea near p_land (or INF).
+func _find_hill(p_land: Vector3, p_sea: float) -> Vector3:
+	for r in range(0, 1500, 16):
+		for k in maxi(1, r / 10):
+			var a := TAU * k / maxf(1.0, r / 10.0)
+			var x := p_land.x + cos(a) * r
+			var z := p_land.z + sin(a) * r
+			var h := _ground(x, z)
+			if is_nan(h) or h < p_sea + 20.0 or h > p_sea + 60.0:
+				continue
+			var n: Vector3 = terrain.get_normal(Vector3(x, h, z), 3.0)
+			if n.y < 0.75 or n.y > 0.97:
+				continue
+			return Vector3(x, h, z)
+	return Vector3.INF
+
+## Lots of water: a radius 4 brush held on a hillside for 15 s, then 20 s
+## to see it all move on and settle.
+func _stress_test(land: Vector3, p_sea: float) -> void:
+	var hill := _find_hill(land, p_sea)
+	if hill == Vector3.INF:
+		_log("FAIL: no hillside found")
+		return
+	var downhill: Vector3 = terrain.get_normal(hill, 3.0)
+	downhill = Vector3(downhill.x, 0.0, downhill.z).normalized()
+	_look(hill - downhill * 25.0 + Vector3.UP * 30.0, hill + downhill * 20.0)
+	var t0 := Time.get_ticks_msec()
+	var last := t0
+	var poured := 0
+	var worst := 0.0
+	var last_frame := Time.get_ticks_usec()
+	var mx := {"update": 0.0, "flow": 0.0, "upload": 0.0}
+	var steps := 0
+	var shot := 0
+	while Time.get_ticks_msec() - t0 < 35000:
+		var pouring := Time.get_ticks_msec() - t0 < 15000
+		if pouring:
+			poured += terrain.pour_water(hill + Vector3.UP * 5.0, 4.0)
+		await get_tree().process_frame
+		var now := Time.get_ticks_usec()
+		worst = maxf(worst, (now - last_frame) / 1000.0)
+		last_frame = now
+		var st: Dictionary = terrain.get_water_stats()
+		mx.update = maxf(mx.update, st.update_ms)
+		mx.flow = maxf(mx.flow, st.flow_ms)
+		mx.upload = maxf(mx.upload, st.upload_ms)
+		steps += st.flow_steps
+		if Time.get_ticks_msec() - last >= 1000:
+			last = Time.get_ticks_msec()
+			_log("stress t=%.0fs %s: poured %d | points %d awake %d (waiting %d) steps/s %d volume %.0f y %d..%d | bodies %d pages %d dirty %d | worst: frame %.1f update %.2f flow %.2f upload %.2f" % [
+				(last - t0) / 1000.0, "pouring" if pouring else "after", poured, st.flow_points, st.flow_awake, st.flow_waiting, steps, st.flow_volume, st.flow_min_y, st.flow_max_y,
+				st.bodies.size(), st.pages_used, st.dirty_chunks, worst, mx.update, mx.flow, mx.upload])
+			steps = 0
+			worst = 0.0
+			mx = {"update": 0.0, "flow": 0.0, "upload": 0.0}
+			if int((last - t0) / 1000.0) in [5, 15, 25, 34]:
+				shot += 1
+				await _shot("s%d" % shot)
+
+func _mouse(p_button: MouseButton, p_pressed: bool) -> void:
+	var event := InputEventMouseButton.new()
+	event.button_index = p_button
+	event.pressed = p_pressed
+	event.position = get_viewport().get_visible_rect().size * 0.5
+	Input.parse_input_event(event)
+
+## The water tool as a player uses it: picked, held down (LMB) on flat
+## land for 3 s, then RMB for 3 s.
+func _tool_test(land: Vector3, p_sea: float) -> void:
+	var flat := Vector3.INF
+	for r in range(0, 1500, 16):
+		for k in maxi(1, r / 10):
+			var a := TAU * k / maxf(1.0, r / 10.0)
+			var x := land.x + cos(a) * r
+			var z := land.z + sin(a) * r
+			var h := _ground(x, z)
+			if is_nan(h) or h < p_sea + 12.0 or h > p_sea + 50.0:
+				continue
+			if terrain.get_normal(Vector3(x, h, z), 4.0).y < 0.97:
+				continue
+			flat = Vector3(x, h, z)
+			break
+		if flat != Vector3.INF:
+			break
+	world.assume_captured = true
+	world._set_tool(world.Tool.WATER)
+	world.brush_radius = 5.0
+	_look(flat + Vector3(-14.0, 18.0, -14.0), flat)
+	await _seconds(0.5)
+	_log("tool %s, hint: %s" % [world.TOOL_NAMES[world.tool], world._tool_hint()])
+	_mouse(MOUSE_BUTTON_LEFT, true)
+	await _seconds(3.0)
+	_mouse(MOUSE_BUTTON_LEFT, false)
+	var st: Dictionary = terrain.get_water_stats()
+	_log("after 3 s of LMB: flow %d points (volume %.0f), bodies %s; level at the aim %s" % [st.flow_points, st.flow_volume, _bodies_line(st), str(terrain.get_water_level(flat + Vector3.UP * 0.5))])
+	await _shot("t1_poured")
+	await _seconds(2.0)
+	st = terrain.get_water_stats()
+	_log("2 s later: flow %d points (volume %.0f), bodies %s" % [st.flow_points, st.flow_volume, _bodies_line(st)])
+	await _shot("t2_settled")
+	_mouse(MOUSE_BUTTON_RIGHT, true)
+	await _seconds(3.0)
+	_mouse(MOUSE_BUTTON_RIGHT, false)
+	await _seconds(0.5)
+	st = terrain.get_water_stats()
+	_log("after 3 s of RMB: flow %d points (volume %.0f), bodies %s" % [st.flow_points, st.flow_volume, _bodies_line(st)])
+	await _shot("t3_drained")
+
+## The bodies' state, short.
+func _bodies_line(p_stats: Dictionary) -> String:
+	var parts: PackedStringArray = []
+	for b in p_stats.bodies:
+		parts.append("#%d level %.2f vol %.0f/%d%s%s" % [b.tag, b.level, b.volume, b.points, " spills" if b.spills else "", " full" if b.full else ""])
+	return "[" + ", ".join(parts) + "]"
+
+## The water brush into a pit dug in flat land: the water must become a
+## lake (a body), then spill over the pit's rim when it's full, and drain.
+func _pool_test(land: Vector3, p_sea: float) -> void:
+	var flat := Vector3.INF
+	for r in range(0, 1500, 16):
+		for k in maxi(1, r / 10):
+			var a := TAU * k / maxf(1.0, r / 10.0)
+			var x := land.x + cos(a) * r
+			var z := land.z + sin(a) * r
+			var h := _ground(x, z)
+			if is_nan(h) or h < p_sea + 12.0 or h > p_sea + 50.0:
+				continue
+			if terrain.get_normal(Vector3(x, h, z), 4.0).y < 0.97:
+				continue
+			flat = Vector3(x, h, z)
+			break
+		if flat != Vector3.INF:
+			break
+	if flat == Vector3.INF:
+		_log("FAIL: no flat land found")
+		return
+	_look(flat + Vector3(-22.0, 26.0, -22.0), flat + Vector3(0.0, -4.0, 0.0))
+	await _seconds(0.5)
+	# A pit about 20 across and 10 deep (dug from the top down).
+	var dabs: Array = []
+	var y := flat.y + 3.0
+	while y >= flat.y - 6.0:
+		for dx in range(-8, 9, 4):
+			for dz in range(-8, 9, 4):
+				if Vector2(dx, dz).length() <= 9.0:
+					dabs.append(Vector3(flat.x + dx, y, flat.z + dz))
+		y -= 3.0
+	var d_before: float = terrain.get_density(flat + Vector3.DOWN * 3.0)
+	await _dig(dabs, 6.0, 8)
+	await _seconds(0.5)
+	_log("density 3 under the pit's top: %.2f before, %.2f after (%d dabs, first %s)" % [d_before, terrain.get_density(flat + Vector3.DOWN * 3.0), dabs.size(), dabs[0]])
+	var bottom := _ground(flat.x, flat.z)
+	_log("pit dug at %s: ground %.1f, bottom %.1f" % [flat, flat.y, bottom])
+	_look(flat + Vector3(-22.0, 26.0, -22.0), flat + Vector3(0.0, -4.0, 0.0))
+	await _seconds(0.3)
+	await _shot("p1_pit")
+	var t0 := Time.get_ticks_msec()
+	var last := t0
+	var poured := 0
+	var drained := 0
+	var worst := 0.0
+	var last_frame := Time.get_ticks_usec()
+	var mx := {"update": 0.0, "flow": 0.0, "pool": 0.0}
+	var shots := {3: "p2_filling", 8: "p3_full", 16: "p4_spilling", 22: "p5_drained"}
+	while Time.get_ticks_msec() - t0 < 23000:
+		var t := (Time.get_ticks_msec() - t0) / 1000.0
+		var phase := "pouring" if t < 16.0 else "draining"
+		# As the water tool does at its default strength and radius 5 (a point
+		# a second... per brush_strength / 4).
+		var amount := clampf(8.0 * get_process_delta_time() * 0.25, 0.0, 1.0)
+		if t < 16.0:
+			poured += terrain.pour_water(Vector3(flat.x, bottom + 1.0, flat.z), 5.0, amount)
+		else:
+			drained += terrain.drain_water(Vector3(flat.x, bottom + 1.0, flat.z), 7.0, amount * 2.0)
+		await get_tree().process_frame
+		var now := Time.get_ticks_usec()
+		worst = maxf(worst, (now - last_frame) / 1000.0)
+		last_frame = now
+		var st: Dictionary = terrain.get_water_stats()
+		mx.update = maxf(mx.update, st.update_ms)
+		mx.flow = maxf(mx.flow, st.flow_ms)
+		mx.pool = maxf(mx.pool, st.pool_ms)
+		if Time.get_ticks_msec() - last >= 1000:
+			last = Time.get_ticks_msec()
+			var sec := int(round((last - t0) / 1000.0))
+			_log("pool t=%ds %s: poured %d drained %d | flow %d awake %d vol %.0f | pools %d cand %d drying %d | level at pit %s | bodies %s | worst: frame %.1f update %.2f flow %.2f pool %.2f" % [
+				sec, phase, poured, drained, st.flow_points, st.flow_awake, st.flow_volume, st.pools_pending, st.pool_candidates, st.drying,
+				str(snappedf(terrain.get_water_level(Vector3(flat.x, bottom + 1.0, flat.z)), 0.01)), _bodies_line(st), worst, mx.update, mx.flow, mx.pool])
+			worst = 0.0
+			mx = {"update": 0.0, "flow": 0.0, "pool": 0.0}
+			if shots.has(sec):
+				await _shot(shots[sec])
 
 func _finish() -> void:
 	var f := FileAccess.open("user://water_test_report.txt", FileAccess.WRITE)

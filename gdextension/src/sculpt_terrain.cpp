@@ -746,9 +746,14 @@ void SculptTerrain::bind_material() {
 	}
 }
 
-int SculptTerrain::pour_water(const Vector3 &p_center, double p_radius) {
+int SculptTerrain::pour_water(const Vector3 &p_center, double p_radius, double p_amount) {
 	ERR_FAIL_COND_V_MSG(!opened, 0, "SculptTerrain: call open_world() first.");
-	return water.pour(p_center, (float)p_radius);
+	return water.pour(p_center, (float)p_radius, (float)p_amount);
+}
+
+int SculptTerrain::drain_water(const Vector3 &p_center, double p_radius, double p_amount) {
+	ERR_FAIL_COND_V_MSG(!opened, 0, "SculptTerrain: call open_world() first.");
+	return water.drain(p_center, (float)p_radius, (float)p_amount);
 }
 
 double SculptTerrain::get_water_level(const Vector3 &p_position) {
@@ -3362,7 +3367,8 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_clip_origin", "level"), &SculptTerrain::get_clip_origin);
 	ClassDB::bind_method(D_METHOD("get_lod_density", "point", "level"), &SculptTerrain::get_lod_density);
 	ClassDB::bind_method(D_METHOD("get_stats"), &SculptTerrain::get_stats);
-	ClassDB::bind_method(D_METHOD("pour_water", "center", "radius"), &SculptTerrain::pour_water);
+	ClassDB::bind_method(D_METHOD("pour_water", "center", "radius", "amount"), &SculptTerrain::pour_water, DEFVAL(1.0));
+	ClassDB::bind_method(D_METHOD("drain_water", "center", "radius", "amount"), &SculptTerrain::drain_water, DEFVAL(1.0));
 	ClassDB::bind_method(D_METHOD("get_water_level", "position"), &SculptTerrain::get_water_level);
 	ClassDB::bind_method(D_METHOD("get_water_stats"), &SculptTerrain::get_water_stats);
 	ClassDB::bind_method(D_METHOD("shift_origin", "offset"), &SculptTerrain::shift_origin);

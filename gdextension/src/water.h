@@ -46,9 +46,18 @@ namespace godot {
 //
 // Flowing water. Water that isn't in a body (poured, or falling through a
 // portal) is simulated per point like falling-sand games' water: an amount
-// 0..1, which falls when it can and otherwise spreads to lower neighbours.
-// Only points that changed lately are visited (the rest sleep), and water
-// reaching a body's water joins it.
+// 0..1, which falls when it can, runs over any edge next to it, and
+// otherwise levels out with lower neighbours. Only points that changed
+// lately are visited (the rest sleep, a thin film left behind dries up),
+// and water reaching a body's water joins it.
+//
+// Pools. Flowing water that comes to rest in a hollow becomes a body of its
+// own (a "pool"), so it costs nothing more and is drawn like any lake: a
+// flood from its bottom up, lowest points first, takes the hollow layer by
+// layer until it holds the water. If the flood finds a way down first (the
+// hollow's rim), the pool stops there and what's above stays flowing. A
+// body given more water than its region holds grows the same way, from
+// its top; one that reaches its rim spills over it as flowing water.
 //
 // Drawing. The GPU gets every tracked chunk's tags (terrain.gdshader reads
 // them, see water_view()): a 3D table over the whole world, a 16-bit entry a
@@ -66,10 +75,11 @@ public:
 	static constexpr uint8_t TAG_DRY = 1;
 	static constexpr uint8_t TAG_SEA = 2;
 	static constexpr int FIRST_BODY = 3;
-	static constexpr int MAX_TAGS = 64; // bodies: FIRST_BODY .. MAX_TAGS - 1
+	static constexpr int MAX_TAGS = 128; // bodies: FIRST_BODY .. MAX_TAGS - 1
 	static constexpr uint8_t TAG_PENDING = 254; // being flood filled
-	static constexpr uint8_t FLOW_BASE = 64; // (GPU) flowing water: FLOW_BASE + amount * FLOW_SCALE (at most 254)
-	static constexpr int FLOW_SCALE = 190;
+	static constexpr uint8_t TAG_POOLING = 253; // being taken by a pool (see Pool)
+	static constexpr uint8_t FLOW_BASE = 128; // (GPU) flowing water: FLOW_BASE + amount * FLOW_SCALE (at most 254)
+	static constexpr int FLOW_SCALE = 126;
 	static constexpr int MAX_DRAWN_BODIES = 16; // terrain.gdshader
 	static constexpr int MAX_DRAWN_FLOWS = 8;
 	static constexpr int ATLAS_PAGES = 8; // pages per side of the atlas (512 pages, 16 MB)
@@ -85,8 +95,12 @@ public:
 	void before_edit_chunk(const Vector3i &p_chunk);
 	// After it: water flows into what it opened, out of what it filled.
 	void after_edit(const Vector3i &p_min, const Vector3i &p_max);
-	// Fills the air within p_radius of p_center with water; how many points.
-	int pour(const Vector3 &p_center, float p_radius);
+	// Adds up to p_amount (0..1) of water to each point of air within
+	// p_radius of p_center (a full point at most); how many points.
+	int pour(const Vector3 &p_center, float p_radius, float p_amount = 1.0f);
+	// Takes up to p_amount from each (lakes give up their water; the sea's
+	// is endless); how many points had some.
+	int drain(const Vector3 &p_center, float p_radius, float p_amount = 1.0f);
 	// The simulation, once a frame (a few milliseconds at most).
 	void update(double p_delta);
 	// Surface height of the water at a point, or -inf if it's dry there.
@@ -133,6 +147,12 @@ private:
 		std::vector<int32_t> rows;
 		int64_t cells = 0;
 		Vector3i lo, hi; // the region's box (a frame of the caller's, unwrapped)
+		// Water past what the region holds spills here (air just over its
+		// rim, outside it) as flowing water; else the region grows (Pool).
+		bool has_spill = false;
+		std::vector<Vector3i> spills;
+		bool full = false; // nowhere left to grow (roofed over): no more water fits
+		bool pool = false; // made from water come to rest (else from a flood fill)
 		void add(int p_y, int p_count);
 		float level_for(double p_volume) const;
 		double volume_below(float p_level) const;
@@ -164,15 +184,29 @@ private:
 		std::vector<Vector3i> queue; // also every point found
 		size_t head = 0;
 		std::unordered_map<int, std::vector<Vector3i>> contacts; // tag -> region points next to it
-		Vector3i origin; // the first seed (a fill keeps within MAX_FILL_REACH of it)
+		Vector3i origin; // the first seed (a fill keeps within reach of it)
+		int reach = 0;
 		Body region; // its points per height, and box, as found
 		int target = -1; // once found: the tag its points get (a slice a frame)
 		size_t tagged = 0;
 		bool overflow = false;
 	};
+	// A pool's flood (see the class comment): new (body -1: becomes one if it
+	// finds a hollow holding the water) or growing a body. Points it has
+	// (taken, or waiting in the heap) are tagged TAG_POOLING meanwhile.
+	struct Pool {
+		int body = -1;
+		Vector3i origin;
+		std::vector<Vector3i> heap; // min-heap by height
+		std::vector<Vector3i> taken;
+		Body region; // the taken points per height
+		int level = INT32_MIN; // the highest taken
+		int top_wet = INT32_MIN; // the highest taken with flowing water
+		double volume = 0.0; // the water to hold (a new pool: what it found)
+	};
 	struct FlowChunk {
 		std::vector<float> amount; // POINTS
-		std::vector<uint8_t> queued; // in next_active
+		std::vector<uint8_t> queued; // FLAG_* per point
 		int wet = 0;
 		Vector3i box_lo, box_hi; // the drawn points' box (local), as last packed
 	};
@@ -199,10 +233,18 @@ private:
 	void run_retags(std::chrono::steady_clock::time_point p_deadline);
 	std::unordered_map<Vector3i, FlowChunk, Vector3iHash> flow;
 	std::vector<Vector3i> active, next_active; // flowing points (wrapped), this tick's and the next's
+	std::vector<Vector3i> carry; // ones the last tick had no time for (they go first)
+	std::deque<Vector3i> drying; // thin films at rest, drying up
+	std::vector<Vector3i> pool_candidates; // water come to rest: maybe a pool
+	std::deque<Pool> pools;
+	double pool_clock = 0.0;
+	static constexpr uint8_t FLAG_QUEUED = 1, FLAG_DRYING = 2, FLAG_CANDIDATE = 4, FLAG_TRIED = 8;
 	double tick_time = 0.0;
 	int64_t flow_cells = 0; // points holding flowing water
 
 	// Timing (get_stats()): the slowest since the last take.
+	double pool_ms_max = 0.0;
+	int64_t flow_steps = 0;
 	double update_ms_max = 0.0, upload_ms_max = 0.0, fill_ms_max = 0.0, flow_ms_max = 0.0, finish_ms_max = 0.0, track_ms_max = 0.0;
 	double track_ms_frame = 0.0; // tracking chunks, this frame
 	int64_t filled_total = 0, pages_uploaded = 0;
@@ -273,15 +315,39 @@ private:
 	void wake(const Vector3i &p_wrapped);
 	void wake_around(const Vector3i &p_wrapped);
 	void flow_tick(std::chrono::steady_clock::time_point p_deadline);
+	void flow_step(const Vector3i &p, int p_turn);
+	void run_drying();
+	double drying_clock = 0.0;
+	// Pools: candidates become flood jobs, a frame's worth at a time.
+	void run_pools(std::chrono::steady_clock::time_point p_deadline);
+	void start_pool(const Vector3i &p_seed);
+	void start_growth(int p_body);
+	// Ends the front job: makes / grows its body from what it took (points
+	// below p_below only, if it found a way down at that height there).
+	void finish_pool(Pool &r_pool, bool p_spilled, int p_below, const Vector3i &p_spill);
+	void cancel_pool(Pool &r_pool);
+	// Bodies with more water than room: spill or grow; empty ones go.
+	void run_overflow();
+	void free_body(int p_body);
 	// Water into a body (or the sea, which takes any amount).
 	void absorb(int p_tag, float p_amount) {
 		p_tag = resolve(p_tag);
 		if (p_tag != TAG_SEA && is_body(p_tag)) {
 			Body &b = bodies[p_tag];
-			b.volume += p_amount;
+			b.volume = std::max(b.volume + p_amount, 0.0);
 			b.level = b.level_for(b.volume);
 		}
 	}
+	// Lookups, remembered for the next one (most are in the same chunk).
+	Vector3i cached_track_key = Vector3i(INT32_MIN, INT32_MIN, INT32_MIN);
+	WChunk *cached_track = nullptr;
+	Vector3i cached_flow_key = Vector3i(INT32_MIN, INT32_MIN, INT32_MIN);
+	FlowChunk *cached_flow = nullptr;
+	mutable Vector3i cached_density_key = Vector3i(INT32_MIN, INT32_MIN, INT32_MIN);
+	mutable const int8_t *cached_density = nullptr;
+	mutable int8_t cached_uniform = 0;
+	// (The world's chunks can change between calls from outside.)
+	void forget_densities() const { cached_density_key = Vector3i(INT32_MIN, INT32_MIN, INT32_MIN); }
 
 	// GPU.
 	RenderingDevice *rd = nullptr;

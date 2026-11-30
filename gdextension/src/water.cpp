@@ -43,6 +43,7 @@ constexpr double INSTANT_POINTS = 4096.0;
 // this many points (the rest stays dry): below sea level the terrain's caves
 // run on for thousands of chunks.
 constexpr int MAX_FILL_REACH = 160;
+constexpr int POOL_FILL_REACH = 24; // (from a pool: see finish_fill())
 constexpr size_t MAX_FILL_POINTS = 1500000;
 // Filling also goes at least this fast: a body fills from empty in at most
 // about this long, however big (a gameplay rule, not physics: the sea
@@ -54,8 +55,20 @@ constexpr double TICK = 1.0 / 30.0; // flowing water's steps
 constexpr int MAX_TICKS_PER_FRAME = 2;
 constexpr float FLOW_MIN = 0.004f; // less than this dries up
 constexpr float FLOW_SPREAD_MIN = 0.08f; // a film thinner than this stays put (unless it can run downhill)
-constexpr float FLOW_MOVE_MIN = 0.004f; // smaller exchanges aren't worth waking for
+constexpr float FLOW_MOVE_MIN = 0.01f; // smaller exchanges aren't worth waking for
 constexpr float FLOW_DRAWN = 0.02f; // less isn't drawn
+constexpr float DRY_STEP = 0.004f; // a film at rest dries this much a visit...
+constexpr double DRY_INTERVAL = 0.1; // ... this often (at most 4096 points a visit)
+// Pools: water at rest at least this deep (resting on something) is tried;
+// at least this much water in a hollow makes one; a pool's flood goes no
+// farther than this from where it began, nor past this many points.
+constexpr float POOL_REST = 0.25f;
+constexpr double MIN_POOL = 12.0;
+constexpr int MAX_POOL_REACH = 128;
+constexpr size_t MAX_POOL_POINTS = 400000;
+constexpr double POOL_BUDGET_MS = 1.0; // a frame's pool flooding, at most
+constexpr size_t MAX_SPILLS = 16; // places a full body spills over its rim from
+constexpr double MAX_EXCESS = 400.0; // water a full body keeps waiting to spill, at most
 constexpr int PAGE_UPLOAD_BUDGET = 16; // pages a frame (32 KB each)
 constexpr double PACK_BUDGET_MS = 1.5; // packing chunks for the GPU, a frame (at least one)
 constexpr int WATERFALL_POINTS = 24; // portal points a filling link pours from
@@ -96,23 +109,6 @@ void main() {
 	}
 }
 )";
-
-int popcount64(uint64_t v) {
-	int n = 0;
-	for (; v != 0; v &= v - 1) {
-		n++;
-	}
-	return n;
-}
-
-int lowest_bit(uint64_t v) {
-	int n = 0;
-	while (v != 0 && (v & 1) == 0) {
-		v >>= 1;
-		n++;
-	}
-	return n;
-}
 
 } // namespace
 
@@ -190,6 +186,13 @@ void Water::close() {
 	flow.clear();
 	active.clear();
 	next_active.clear();
+	carry.clear();
+	drying.clear();
+	pool_candidates.clear();
+	pools.clear();
+	cached_track = nullptr;
+	cached_flow = nullptr;
+	forget_densities();
 	flow_cells = 0;
 	tick_time = 0.0;
 	free_pages.clear();
@@ -201,8 +204,13 @@ void Water::close() {
 // --- Tracking ----------------------------------------------------------------
 
 Water::WChunk &Water::track(const Vector3i &p_key) {
+	if (cached_track != nullptr && p_key == cached_track_key) {
+		return *cached_track;
+	}
 	auto it = chunks.find(p_key);
 	if (it != chunks.end()) {
+		cached_track_key = p_key;
+		cached_track = &it->second;
 		return it->second;
 	}
 	const Clock::time_point track_start = Clock::now();
@@ -249,6 +257,8 @@ Water::WChunk &Water::track(const Vector3i &p_key) {
 	}
 	mark_dirty(p_key);
 	track_ms_frame += ms_since(track_start);
+	cached_track_key = p_key;
+	cached_track = &w;
 	return w;
 }
 
@@ -321,15 +331,19 @@ uint8_t Water::tag_at(const Vector3i &p) {
 }
 
 int8_t Water::density_at(const Vector3i &p) const {
-	int8_t u;
-	const int8_t *d = world->chunk_densities(key_of(p), u);
-	return d != nullptr ? d[local_of(p)] : u;
+	const Vector3i key = key_of(p);
+	if (key != cached_density_key) {
+		cached_density = world->chunk_densities(key, cached_uniform);
+		cached_density_key = key;
+	}
+	return cached_density != nullptr ? cached_density[local_of(p)] : cached_uniform;
 }
 
 void Water::before_edit(const Vector3i &p_min, const Vector3i &p_max) {
 	if (world == nullptr) {
 		return;
 	}
+	forget_densities();
 	const Vector3i lo = p_min - Vector3i(1, 1, 1), hi = p_max + Vector3i(1, 1, 1);
 	for (int cz = lo.z >> 5; cz <= hi.z >> 5; cz++) {
 		for (int cy = std::max(lo.y >> 5, chunk_y0); cy <= std::min(hi.y >> 5, chunk_y0 + table_size.y - 1); cy++) {
@@ -350,6 +364,7 @@ void Water::after_edit(const Vector3i &p_min, const Vector3i &p_max) {
 	if (world == nullptr) {
 		return;
 	}
+	forget_densities();
 	const Vector3i lo = p_min - Vector3i(1, 1, 1), hi = p_max + Vector3i(1, 1, 1);
 	std::vector<Vector3i> candidates; // dry air in the box
 	for (int cz = lo.z >> 5; cz <= hi.z >> 5; cz++) {
@@ -380,7 +395,7 @@ void Water::after_edit(const Vector3i &p_min, const Vector3i &p_max) {
 									body.add(y, -1);
 									body.level = body.level_for(body.volume);
 								}
-								if (t != TAG_PENDING) {
+								if (t != TAG_PENDING && t != TAG_POOLING) {
 									t = TAG_DRY;
 								}
 								if (f != nullptr && f->amount[i] > 0.0f) {
@@ -480,6 +495,9 @@ void Water::run_fills(Clock::time_point p_deadline) {
 			}
 			f.source = resolve(f.source);
 			f.cap = cap_of(f.source);
+			// From a pool, only a little way: farther, it's found a way out
+			// (see finish_fill()).
+			f.reach = f.source != TAG_SEA && bodies[f.source].pool ? POOL_FILL_REACH : MAX_FILL_REACH;
 			if (!f.seeds.empty()) {
 				f.origin = f.seeds[0];
 			}
@@ -518,7 +536,7 @@ void Water::run_fills(Clock::time_point p_deadline) {
 				uint8_t &t = cw->tag[i];
 				if (t == TAG_DRY) {
 					const Vector3i off = (m - f.origin).abs();
-					if (std::max(off.x, std::max(off.y, off.z)) > MAX_FILL_REACH) {
+					if (std::max(off.x, std::max(off.y, off.z)) > f.reach) {
 						f.overflow = true;
 						continue;
 					}
@@ -575,13 +593,30 @@ void Water::finish_fill(Fill &r_fill) {
 	if (r_fill.queue.empty()) {
 		return;
 	}
-	if (r_fill.overflow) {
-		print_verbose_overflow(r_fill.queue.size());
-	}
 	const int source = resolve(r_fill.source);
 	if (!is_water_tag(source)) {
 		r_fill.target = TAG_DRY;
 		return;
+	}
+	if (r_fill.overflow && source != TAG_SEA && bodies[source].pool) {
+		// An edit opened a pool up to somewhere open (it reached the
+		// fill's limit): it drains out through the gap, down to its
+		// lowest point, as flowing water (run_overflow()), rather than
+		// filling all the land below its level. The region stays dry.
+		Body &b = bodies[source];
+		std::vector<Vector3i> gap(r_fill.queue.begin(), r_fill.queue.begin() + (std::ptrdiff_t)std::min<size_t>(r_fill.queue.size(), 64));
+		std::sort(gap.begin(), gap.end(), [](const Vector3i &a, const Vector3i &c) { return a.y < c.y; });
+		b.spills.clear();
+		for (size_t i = 0; i < gap.size() && b.spills.size() < MAX_SPILLS; i++) {
+			b.spills.push_back(gap[i]);
+		}
+		b.has_spill = true;
+		b.full = false;
+		b.cap = std::min(b.cap, (float)gap[0].y - 0.5f);
+		return;
+	}
+	if (r_fill.overflow) {
+		print_verbose_overflow(r_fill.queue.size());
 	}
 	Body &region = r_fill.region;
 	// Water it would take to bring it up to the source's level now.
@@ -697,6 +732,8 @@ void Water::merge(int p_into, int p_from) {
 		}
 		into.volume += from.volume;
 		into.cap = std::max(into.cap, from.cap);
+		into.has_spill = false; // (worked out again: run_overflow())
+		into.full = false;
 		into.lo = into.lo.min(from.lo);
 		into.hi = into.hi.max(from.hi);
 		into.level = into.level_for(into.volume);
@@ -838,19 +875,25 @@ void Water::run_links(double p_delta) {
 
 Water::FlowChunk *Water::flow_chunk(const Vector3i &p_wrapped, bool p_create) {
 	const Vector3i key = key_of(p_wrapped);
+	if (cached_flow != nullptr && key == cached_flow_key) {
+		return cached_flow;
+	}
 	auto it = flow.find(key);
-	if (it != flow.end()) {
-		return &it->second;
+	if (it == flow.end()) {
+		if (!p_create) {
+			return nullptr;
+		}
+		FlowChunk &f = flow[key];
+		f.amount.assign(POINTS, 0.0f);
+		f.queued.assign(POINTS, 0);
+		f.box_lo = Vector3i(C, C, C); // (none drawn until packed)
+		f.box_hi = Vector3i(-1, -1, -1);
+		it = flow.find(key);
 	}
-	if (!p_create) {
-		return nullptr;
-	}
-	FlowChunk &f = flow[key];
-	f.amount.assign(POINTS, 0.0f);
-	f.queued.assign(POINTS, 0);
-	f.box_lo = Vector3i(C, C, C); // (none drawn until packed)
-	f.box_hi = Vector3i(-1, -1, -1);
-	return &f;
+	// (A map's elements stay put as it grows: the pointer stays good.)
+	cached_flow_key = key;
+	cached_flow = &it->second;
+	return cached_flow;
 }
 
 float Water::flow_get(const Vector3i &p_wrapped) {
@@ -863,7 +906,8 @@ void Water::flow_add(const Vector3i &p_wrapped, float p_amount) {
 		return;
 	}
 	FlowChunk *f = flow_chunk(p_wrapped, true);
-	float &a = f->amount[local_of(p_wrapped)];
+	const int i = local_of(p_wrapped);
+	float &a = f->amount[i];
 	const bool was = a > 0.0f;
 	a += p_amount;
 	if (a <= FLOW_MIN) {
@@ -876,9 +920,13 @@ void Water::flow_add(const Vector3i &p_wrapped, float p_amount) {
 		f->wet++;
 		flow_cells++;
 	}
+	f->queued[i] &= (uint8_t)~FLAG_TRIED; // (it changed: it may make a pool now)
 	const Vector3i key = key_of(p_wrapped);
-	track(key);
-	mark_dirty(key);
+	WChunk &w = track(key);
+	if (!w.dirty) {
+		w.dirty = true;
+		dirty_list.push_back(key);
+	}
 }
 
 void Water::wake(const Vector3i &p_wrapped) {
@@ -890,127 +938,222 @@ void Water::wake(const Vector3i &p_wrapped) {
 		return;
 	}
 	const int i = local_of(p_wrapped);
-	if (f->amount[i] <= 0.0f || f->queued[i]) {
+	if (f->amount[i] <= 0.0f || (f->queued[i] & FLAG_QUEUED)) {
 		return;
 	}
-	f->queued[i] = 1;
-	next_active.push_back(p_wrapped);
+	f->queued[i] |= FLAG_QUEUED;
+	next_active.push_back(wrap(p_wrapped));
 }
 
 void Water::wake_around(const Vector3i &p_wrapped) {
 	wake(p_wrapped);
 	for (const Vector3i &s : SIDES) {
-		wake(wrap(p_wrapped + s));
+		wake(p_wrapped + s);
 	}
 }
 
 void Water::flow_tick(Clock::time_point p_deadline) {
-	active.swap(next_active);
+	// What the last tick had no time for goes first, then what woke since:
+	// everything gets its turn, however much water is moving.
+	active.swap(carry);
+	carry.clear();
+	active.insert(active.end(), next_active.begin(), next_active.end());
 	next_active.clear();
 	for (const Vector3i &p : active) {
 		if (FlowChunk *f = flow_chunk(p, false)) {
-			f->queued[local_of(p)] = 0;
+			f->queued[local_of(p)] &= (uint8_t)~FLAG_QUEUED;
 		}
 	}
-	// Bottom up, so a column falls together.
-	std::sort(active.begin(), active.end(), [](const Vector3i &a, const Vector3i &b) {
-		return a.y != b.y ? a.y < b.y : (a.z != b.z ? a.z < b.z : a.x < b.x);
-	});
 	static int turn = 0;
 	turn = (turn + 1) & 3;
 	size_t k = 0;
 	for (; k < active.size(); k++) {
-		if ((k & 255) == 255 && Clock::now() >= p_deadline) {
+		if ((k & 127) == 127 && Clock::now() >= p_deadline) {
 			break;
 		}
-		const Vector3i p = active[k];
-		const FlowChunk *f = flow_chunk(p, false);
+		flow_step(active[k], turn);
+	}
+	flow_steps += (int64_t)k;
+	for (; k < active.size(); k++) {
+		const Vector3i &p = active[k];
+		FlowChunk *f = flow_chunk(p, false);
 		if (f == nullptr) {
 			continue;
 		}
-		float a = f->amount[local_of(p)];
-		if (a <= 0.0f) {
-			continue;
+		uint8_t &q = f->queued[local_of(p)];
+		if (f->amount[local_of(p)] > 0.0f && !(q & FLAG_QUEUED)) {
+			q |= FLAG_QUEUED;
+			carry.push_back(p);
 		}
-		const float start = a;
-		const int t = tag_at(p);
-		if (wet(t, p.y)) {
-			// It reached a body's water: joins it.
-			absorb(t, a);
-			flow_add(p, -a);
-			wake_around(p);
-			continue;
-		}
-		// Falls...
-		const Vector3i below(p.x, p.y - 1, p.z);
-		if (in_world_y(below.y) && density_at(below) <= 0) {
-			const int tb = tag_at(below);
-			if (wet(tb, below.y)) {
-				absorb(tb, a);
-				a = 0.0f;
-			} else {
-				const float m = std::min(a, 1.0f - flow_get(below));
-				if (m > FLOW_MOVE_MIN * 0.25f) {
-					flow_add(below, m);
-					a -= m;
-					wake(below);
-				}
-			}
-		}
-		// ... else spreads to lower neighbours (a quarter of the difference
-		// each, starting from a side that turns each tick: no drift). A
-		// neighbour the water could fall from counts as a whole point lower,
-		// so water runs downhill rather than out over the flat, and even a
-		// thin film drains down a slope.
-		for (int s = 0; s < 4 && a > FLOW_MIN * 2.0f; s++) {
-			const Vector3i n = wrap(p + ACROSS[(s + turn) & 3]);
-			if (density_at(n) > 0) {
-				continue;
-			}
-			const int tn = tag_at(n);
-			if (wet(tn, n.y)) {
-				const float m = a * 0.25f;
-				absorb(tn, m);
-				a -= m;
-				continue;
-			}
-			const Vector3i under(n.x, n.y - 1, n.z);
-			const bool drop = in_world_y(under.y) && density_at(under) <= 0 && (wet(tag_at(under), under.y) || flow_get(under) < 0.95f);
-			if (!drop && a <= FLOW_SPREAD_MIN) {
-				continue;
-			}
-			const float b = flow_get(n);
-			if (drop && a <= FLOW_SPREAD_MIN) {
-				// A thin film runs on downhill whole, as a drop, rather
-				// than smearing ever thinner over the slope.
-				flow_add(n, a);
-				a = 0.0f;
-				wake(n);
-				break;
-			}
-			const float gap = a - (drop ? b - 1.0f : b);
-			if (gap > FLOW_MOVE_MIN) {
-				const float m = std::min(gap * 0.25f, a * 0.5f);
-				flow_add(n, m);
-				a -= m;
-				wake(n);
-			}
-		}
-		if (a != start) {
-			flow_add(p, a - start);
-			wake_around(p);
-		}
-	}
-	// What the time didn't reach waits for the next tick.
-	for (; k < active.size(); k++) {
-		wake(active[k]);
 	}
 }
 
-int Water::pour(const Vector3 &p_center, float p_radius) {
-	if (world == nullptr) {
+void Water::flow_step(const Vector3i &p, int p_turn) {
+	FlowChunk *f = flow_chunk(p, false);
+	if (f == nullptr) {
+		return;
+	}
+	const int i = local_of(p);
+	float a = f->amount[i];
+	if (a <= 0.0f) {
+		return;
+	}
+	const float start = a;
+	const int t = tag_at(p);
+	if (wet(t, p.y)) {
+		// It reached a body's water: joins it.
+		absorb(t, a);
+		flow_add(p, -a);
+		wake_around(p);
+		return;
+	}
+	// Falls, as much as there's room for below.
+	bool resting = true; // (on ground, or on water that's full)
+	const Vector3i below(p.x, p.y - 1, p.z);
+	if (in_world_y(below.y) && density_at(below) <= 0) {
+		const int tb = tag_at(below);
+		if (wet(tb, below.y)) {
+			absorb(tb, a);
+			a = 0.0f;
+		} else {
+			const float b = flow_get(below);
+			const float m = std::min(a, 1.0f - b);
+			if (m > FLOW_MIN * 0.25f) {
+				flow_add(below, m);
+				a -= m;
+				wake(below);
+			}
+			resting = b + m >= 0.99f;
+		}
+	}
+	// The rest runs over any edge next to it (a neighbour it can fall
+	// from, or a body's water), all of it, shared between them: so water
+	// runs down slopes as streams. Else it levels out with lower
+	// neighbours, if there's more than a film of it (a turn that changes
+	// each tick picks who's first: no drift).
+	if (a > FLOW_MIN) {
+		Vector3i edge[4], lower[4];
+		float lower_b[4];
+		int edges = 0, lowers = 0;
+		for (int s = 0; s < 4; s++) {
+			const Vector3i n = p + ACROSS[(s + p_turn) & 3];
+			if (density_at(n) > 0) {
+				continue;
+			}
+			if (wet(tag_at(n), n.y)) {
+				edge[edges++] = n;
+				continue;
+			}
+			const Vector3i under(n.x, n.y - 1, n.z);
+			if (in_world_y(under.y) && density_at(under) <= 0 && (wet(tag_at(under), under.y) || flow_get(under) < 0.99f)) {
+				edge[edges++] = n;
+				continue;
+			}
+			const float b = flow_get(n);
+			if (b < a - FLOW_MOVE_MIN) {
+				lower[lowers] = n;
+				lower_b[lowers++] = b;
+			}
+		}
+		if (edges > 0) {
+			const float share = a / (float)edges;
+			for (int e = 0; e < edges; e++) {
+				const Vector3i &n = edge[e];
+				const int tn = tag_at(n);
+				if (wet(tn, n.y)) {
+					absorb(tn, share);
+					a -= share;
+					continue;
+				}
+				const float m = std::min(share, 1.0f - flow_get(n));
+				if (m > 0.0f) {
+					flow_add(n, m);
+					a -= m;
+					wake(n);
+				}
+			}
+		} else if (lowers > 0 && a > FLOW_SPREAD_MIN) {
+			// All of them to the same height (leaving out any already above it).
+			bool in[4] = { true, true, true, true };
+			float level = a;
+			for (int round = 0; round < 4; round++) {
+				float sum = a;
+				int n = 1;
+				for (int l = 0; l < lowers; l++) {
+					if (in[l]) {
+						sum += lower_b[l];
+						n++;
+					}
+				}
+				level = sum / (float)n;
+				bool changed = false;
+				for (int l = 0; l < lowers; l++) {
+					if (in[l] && lower_b[l] >= level) {
+						in[l] = false;
+						changed = true;
+					}
+				}
+				if (!changed) {
+					break;
+				}
+			}
+			for (int l = 0; l < lowers; l++) {
+				const float m = level - lower_b[l];
+				if (in[l] && m > 0.0f) {
+					flow_add(lower[l], m);
+					a -= m;
+					wake(lower[l]);
+				}
+			}
+		}
+	}
+	if (a != start) {
+		flow_add(p, a - start);
+		wake_around(p);
+		return;
+	}
+	// At rest: a film dries up; more, resting on something, may be a pool.
+	uint8_t &q = f->queued[i];
+	if (a < FLOW_SPREAD_MIN) {
+		if (!(q & FLAG_DRYING)) {
+			q |= FLAG_DRYING;
+			drying.push_back(wrap(p));
+		}
+	} else if (resting && a >= POOL_REST && !(q & (FLAG_CANDIDATE | FLAG_TRIED))) {
+		q |= FLAG_CANDIDATE;
+		pool_candidates.push_back(wrap(p));
+	}
+}
+
+void Water::run_drying() {
+	const size_t n = std::min<size_t>(drying.size(), 4096);
+	for (size_t k = 0; k < n; k++) {
+		const Vector3i p = drying.front();
+		drying.pop_front();
+		FlowChunk *f = flow_chunk(p, false);
+		if (f == nullptr) {
+			continue;
+		}
+		const int i = local_of(p);
+		f->queued[i] &= (uint8_t)~FLAG_DRYING;
+		const float a = f->amount[i];
+		if (a <= 0.0f || a >= FLOW_SPREAD_MIN || (f->queued[i] & FLAG_QUEUED)) {
+			continue; // (it moved on, or more came)
+		}
+		flow_add(p, -std::min(a, DRY_STEP));
+		if (f->amount[i] > 0.0f) {
+			f->queued[i] |= FLAG_DRYING;
+			drying.push_back(p);
+		}
+	}
+}
+
+int Water::pour(const Vector3 &p_center, float p_radius, float p_amount) {
+	if (world == nullptr || p_amount <= 0.0f) {
 		return 0;
 	}
+	forget_densities();
+	p_amount = std::min(p_amount, 1.0f);
 	int count = 0;
 	const float r2 = p_radius * p_radius;
 	const Vector3i lo((int)std::floor(p_center.x - p_radius), (int)std::floor(p_center.y - p_radius), (int)std::floor(p_center.z - p_radius));
@@ -1027,21 +1170,450 @@ int Water::pour(const Vector3 &p_center, float p_radius) {
 				}
 				const int t = tag_at(p);
 				if (wet(t, y)) {
-					absorb(t, 1.0f);
+					absorb(t, p_amount);
 					count++;
 					continue;
 				}
-				const Vector3i w = wrap(p);
-				const float add = 1.0f - flow_get(w);
-				if (add > 0.0f) {
-					flow_add(w, add);
-					wake(w);
+				const float add = std::min(p_amount, 1.0f - flow_get(p));
+				if (add > 0.001f) {
+					flow_add(p, add);
+					wake(p);
 					count++;
 				}
 			}
 		}
 	}
 	return count;
+}
+
+int Water::drain(const Vector3 &p_center, float p_radius, float p_amount) {
+	if (world == nullptr || p_amount <= 0.0f) {
+		return 0;
+	}
+	forget_densities();
+	int count = 0;
+	const float r2 = p_radius * p_radius;
+	const Vector3i lo((int)std::floor(p_center.x - p_radius), (int)std::floor(p_center.y - p_radius), (int)std::floor(p_center.z - p_radius));
+	const Vector3i hi((int)std::ceil(p_center.x + p_radius), (int)std::ceil(p_center.y + p_radius), (int)std::ceil(p_center.z + p_radius));
+	for (int z = lo.z; z <= hi.z; z++) {
+		for (int y = std::max(lo.y, y_min); y <= std::min(hi.y, y_max - 1); y++) {
+			for (int x = lo.x; x <= hi.x; x++) {
+				if ((Vector3((float)x, (float)y, (float)z) - p_center).length_squared() > r2) {
+					continue;
+				}
+				const Vector3i p(x, y, z);
+				if (density_at(p) > 0) {
+					continue;
+				}
+				const float a = flow_get(p);
+				if (a > 0.0f) {
+					flow_add(p, -std::min(a, p_amount));
+					wake_around(p);
+					count++;
+					continue;
+				}
+				const int t = tag_at(p);
+				if (wet(t, y) && resolve(t) != TAG_SEA) {
+					absorb(t, -p_amount);
+					count++;
+				}
+			}
+		}
+	}
+	return count;
+}
+
+// --- Pools ---------------------------------------------------------------------
+
+namespace {
+bool higher(const Vector3i &a, const Vector3i &b) {
+	return a.y > b.y; // (std::push_heap with this: the lowest on top)
+}
+} // namespace
+
+void Water::start_pool(const Vector3i &p_seed) {
+	// From the bottom of the water there.
+	Vector3i s = p_seed;
+	while (true) {
+		const Vector3i b(s.x, s.y - 1, s.z);
+		if (!in_world_y(b.y) || density_at(b) > 0) {
+			break;
+		}
+		if (flow_get(b) < 0.99f) {
+			return; // (still falling)
+		}
+		s = b;
+	}
+	WChunk &w = track(key_of(s));
+	uint8_t &t = w.tag[local_of(s)];
+	if (t != TAG_DRY) {
+		return; // (some body's region already, or being flood filled)
+	}
+	t = TAG_POOLING;
+	Pool pool;
+	pool.origin = s;
+	pool.heap.push_back(s);
+	pools.push_back(std::move(pool));
+}
+
+void Water::start_growth(int p_body) {
+	Body &b = bodies[p_body];
+	if (b.rows.empty()) {
+		b.full = true;
+		return;
+	}
+	const int top = b.y0 + (int)b.rows.size() - 1;
+	Pool pool;
+	pool.body = p_body;
+	pool.level = top;
+	// From dry air next to its top layer: above it, and beside it.
+	for (int z = b.lo.z; z <= b.hi.z; z++) {
+		for (int x = b.lo.x; x <= b.hi.x; x++) {
+			const Vector3i p(x, top, z);
+			if (resolve(tag_at(p)) != p_body) {
+				continue;
+			}
+			const Vector3i around[5] = { p + Vector3i(0, 1, 0), p + Vector3i(1, 0, 0), p + Vector3i(-1, 0, 0), p + Vector3i(0, 0, 1), p + Vector3i(0, 0, -1) };
+			for (const Vector3i &n : around) {
+				if (!in_world_y(n.y)) {
+					continue;
+				}
+				WChunk &w = track(key_of(n));
+				const int i = local_of(n);
+				if (w.tag[i] == TAG_DRY && !w.is_solid(i)) {
+					w.tag[i] = TAG_POOLING;
+					pool.heap.push_back(n);
+					std::push_heap(pool.heap.begin(), pool.heap.end(), higher);
+				}
+			}
+		}
+	}
+	if (pool.heap.empty()) {
+		b.full = true; // roofed over: nowhere to go
+		return;
+	}
+	pool.origin = pool.heap.front();
+	pools.push_back(std::move(pool));
+}
+
+void Water::cancel_pool(Pool &r_pool) {
+	auto restore = [&](const std::vector<Vector3i> &p_points) {
+		for (const Vector3i &p : p_points) {
+			WChunk &w = track(key_of(p));
+			uint8_t &t = w.tag[local_of(p)];
+			if (t == TAG_POOLING) {
+				t = TAG_DRY;
+				mark_dirty(key_of(p));
+			}
+		}
+	};
+	restore(r_pool.taken);
+	restore(r_pool.heap);
+	// Its water stays flowing; it's not tried again until it changes.
+	for (const Vector3i &p : r_pool.taken) {
+		if (FlowChunk *f = flow_chunk(p, false)) {
+			f->queued[local_of(p)] |= FLAG_TRIED;
+		}
+	}
+}
+
+void Water::finish_pool(Pool &r_pool, bool p_spilled, int p_below, const Vector3i &p_spill) {
+	// What it keeps: what it took below p_below (the rim's height, when it
+	// found a way down).
+	std::vector<Vector3i> kept;
+	double water = 0.0;
+	for (const Vector3i &p : r_pool.taken) {
+		if (p.y < p_below && track(key_of(p)).tag[local_of(p)] == TAG_POOLING) {
+			kept.push_back(p);
+			water += flow_get(p);
+		}
+	}
+	int target = r_pool.body;
+	if (target < 0 && water >= MIN_POOL && !kept.empty()) {
+		target = new_body();
+		if (target >= 0) {
+			bodies[target].volume = 0.0;
+			bodies[target].pool = true;
+		}
+	}
+	if (target < 0) {
+		cancel_pool(r_pool);
+		return;
+	}
+	Body &b = bodies[target];
+	for (const Vector3i &p : kept) {
+		const Vector3i key = key_of(p);
+		WChunk &w = track(key);
+		w.tag[local_of(p)] = (uint8_t)target;
+		mark_dirty(key);
+		b.grow_box(p);
+		b.add(p.y, 1);
+		const float a = flow_get(p);
+		if (a > 0.0f) {
+			flow_add(p, -a);
+		}
+		wake(p + Vector3i(0, 1, 0)); // (water above falls in now)
+	}
+	// The rest goes back to dry.
+	std::vector<Vector3i> rest;
+	for (const Vector3i &p : r_pool.taken) {
+		if (p.y >= p_below) {
+			rest.push_back(p);
+		}
+	}
+	r_pool.taken = std::move(rest);
+	cancel_pool(r_pool);
+	b.volume += water;
+	b.full = false;
+	if (p_spilled && p_below == INT32_MAX) {
+		// Nowhere farther to go (roofed over): full at the top of its region.
+		b.cap = (float)(b.y0 + (int)b.rows.size()) - 0.5f;
+		b.has_spill = false;
+		b.full = true;
+	} else if (p_spilled) {
+		b.cap = (float)p_below - 0.5f;
+		b.has_spill = p_spill.y != INT32_MIN;
+		b.spills.clear();
+		if (b.has_spill) {
+			// Where it goes over: the ways down it found (the heap's points
+			// below the rim), a few of them.
+			b.spills.push_back(p_spill);
+			for (const Vector3i &h : r_pool.heap) {
+				if (b.spills.size() >= MAX_SPILLS) {
+					break;
+				}
+				if (h.y < p_below && h != p_spill) {
+					b.spills.push_back(h);
+				}
+			}
+		}
+		b.full = !b.has_spill; // (at its limits: no farther)
+	} else {
+		b.cap = (float)(b.y0 + (int)b.rows.size()) - 0.5f;
+		b.has_spill = false;
+	}
+	b.level = std::min(b.level_for(b.volume), b.has_spill || b.full ? b.cap : 1e9f);
+}
+
+void Water::run_pools(Clock::time_point p_deadline) {
+	int steps = 0;
+	while (true) {
+		if (pools.empty()) {
+			// The next candidate that's still water at rest.
+			while (!pool_candidates.empty() && pools.empty()) {
+				const Vector3i p = pool_candidates.back();
+				pool_candidates.pop_back();
+				FlowChunk *f = flow_chunk(p, false);
+				if (f == nullptr) {
+					continue;
+				}
+				uint8_t &q = f->queued[local_of(p)];
+				q &= (uint8_t)~FLAG_CANDIDATE;
+				if (f->amount[local_of(p)] < POOL_REST || (q & (FLAG_QUEUED | FLAG_TRIED))) {
+					continue;
+				}
+				start_pool(p);
+				if (pools.empty()) {
+					q |= FLAG_TRIED;
+				}
+			}
+			if (pools.empty()) {
+				return;
+			}
+		}
+		Pool &pool = pools.front();
+		if (pool.body >= 0) {
+			pool.body = resolve(pool.body);
+			if (!is_body(pool.body) || pool.body == TAG_SEA) {
+				cancel_pool(pool);
+				pools.pop_front();
+				continue;
+			}
+		}
+		bool done = false;
+		while (!done) {
+			if ((++steps & 63) == 0 && Clock::now() >= p_deadline) {
+				return; // more next frame
+			}
+			if (pool.heap.empty()) {
+				// Nothing more it can reach: all it took holds the water.
+				finish_pool(pool, true, INT32_MAX, Vector3i(INT32_MIN, INT32_MIN, INT32_MIN));
+				break;
+			}
+			const Vector3i p = pool.heap.front();
+			if (pool.level != INT32_MIN && p.y < pool.level) {
+				// A way down from the height it got to: its rim.
+				finish_pool(pool, true, pool.level, p);
+				break;
+			}
+			const double room = (pool.body >= 0 ? (double)bodies[pool.body].cells : 0.0) + (double)pool.region.cells;
+			const double need = (pool.body >= 0 ? bodies[pool.body].volume : 0.0) + pool.volume;
+			if (pool.level != INT32_MIN && p.y > pool.level && pool.level > pool.top_wet && room >= need) {
+				finish_pool(pool, false, INT32_MAX, Vector3i());
+				break;
+			}
+			const Vector3i off = (p - pool.origin).abs();
+			if (pool.taken.size() >= MAX_POOL_POINTS || std::max(off.x, std::max(off.y, off.z)) > MAX_POOL_REACH) {
+				// At its limits: it keeps the layers it took whole, no more.
+				finish_pool(pool, true, pool.level == INT32_MIN ? p.y : pool.level, Vector3i(INT32_MIN, INT32_MIN, INT32_MIN));
+				break;
+			}
+			std::pop_heap(pool.heap.begin(), pool.heap.end(), higher);
+			pool.heap.pop_back();
+			{
+				WChunk &w = track(key_of(p));
+				const int i = local_of(p);
+				if (w.tag[i] != TAG_POOLING || w.is_solid(i)) {
+					continue; // (edited meanwhile)
+				}
+			}
+			pool.taken.push_back(p);
+			pool.region.add(p.y, 1);
+			pool.level = std::max(pool.level, p.y);
+			const float a = flow_get(p);
+			if (a > 0.0f) {
+				pool.volume += a;
+				pool.top_wet = std::max(pool.top_wet, p.y);
+			}
+			for (const Vector3i &s : SIDES) {
+				const Vector3i n = p + s;
+				if (!in_world_y(n.y)) {
+					continue;
+				}
+				WChunk &w = track(key_of(n));
+				const int j = local_of(n);
+				if (w.is_solid(j)) {
+					continue;
+				}
+				const uint8_t t = w.tag[j];
+				if (t == TAG_DRY) {
+					w.tag[j] = TAG_POOLING;
+					pool.heap.push_back(n);
+					std::push_heap(pool.heap.begin(), pool.heap.end(), higher);
+					continue;
+				}
+				if (t >= MAX_TAGS || !is_water_tag(t)) {
+					continue;
+				}
+				const int other = resolve(t);
+				if (other == pool.body) {
+					continue;
+				}
+				if (pool.body >= 0 && other != TAG_SEA) {
+					merge(pool.body, other); // (one water now)
+					continue;
+				}
+				// It reaches a lake or the sea: its water joins that.
+				if (pool.body >= 0) {
+					merge(TAG_SEA, pool.body);
+				} else {
+					for (const Vector3i &q : pool.taken) {
+						const float qa = flow_get(q);
+						if (qa > 0.0f) {
+							flow_add(q, -qa);
+						}
+					}
+					absorb(other, (float)pool.volume);
+				}
+				cancel_pool(pool);
+				done = true;
+				break;
+			}
+		}
+		pools.pop_front();
+	}
+}
+
+void Water::free_body(int p_body) {
+	Body &from = bodies[p_body];
+	Retag r;
+	r.from = p_body;
+	r.to = TAG_DRY;
+	for (int cz = from.lo.z >> 5; cz <= from.hi.z >> 5; cz++) {
+		for (int cy = std::max(from.lo.y >> 5, chunk_y0); cy <= std::min(from.hi.y >> 5, chunk_y0 + table_size.y - 1); cy++) {
+			for (int cx = from.lo.x >> 5; cx <= from.hi.x >> 5; cx++) {
+				const Vector3i key = key_of(Vector3i(cx * C, cy * C, cz * C));
+				if (chunks.find(key) != chunks.end()) {
+					r.chunks.push_back(key);
+				}
+			}
+		}
+	}
+	retags.push_back(std::move(r));
+	const Vector3i lo = from.lo, hi = from.hi;
+	from = Body();
+	from.alias = TAG_DRY; // (its points are dry meanwhile)
+	from.lo = lo;
+	from.hi = hi;
+}
+
+void Water::run_overflow() {
+	for (int t = FIRST_BODY; t < MAX_TAGS; t++) {
+		Body &b = bodies[t];
+		if (!b.used) {
+			continue;
+		}
+		bool busy = false; // (in a link, a fill or a pool's flood)
+		for (const Link &l : links) {
+			busy = busy || resolve(l.a) == t || resolve(l.b) == t;
+		}
+		for (const Fill &f : fills) {
+			busy = busy || resolve(f.source) == t;
+		}
+		for (const Pool &p : pools) {
+			busy = busy || (p.body >= 0 && resolve(p.body) == t);
+		}
+		if (b.volume < 0.5 && !busy) {
+			free_body(t); // all gone (drained, or dried up)
+			continue;
+		}
+		if (b.has_spill) {
+			// (Ways down the ground has since closed are dropped.)
+			std::vector<Vector3i> open;
+			for (const Vector3i &sp : b.spills) {
+				if (density_at(sp) <= 0 && resolve(tag_at(sp)) != t) {
+					open.push_back(sp);
+				}
+			}
+			b.spills = std::move(open);
+			if (b.spills.empty()) {
+				b.has_spill = false; // (the ground changed there: it grows again)
+				b.full = false;
+			} else {
+				// Over the rim, as flowing water.
+				double excess = b.volume - b.volume_below(b.cap);
+				for (const Vector3i &sp : b.spills) {
+					const Vector3i around[5] = { sp, sp + Vector3i(1, 0, 0), sp + Vector3i(-1, 0, 0), sp + Vector3i(0, 0, 1), sp + Vector3i(0, 0, -1) };
+					for (const Vector3i &n : around) {
+						if (excess <= 0.02) {
+							break;
+						}
+						if (density_at(n) > 0 || resolve(tag_at(n)) == t) {
+							continue;
+						}
+						const float m = (float)std::min(excess, (double)(1.0f - flow_get(n)));
+						if (m > 0.01f) {
+							flow_add(n, m);
+							wake(n);
+							excess -= m;
+							b.volume -= m;
+						}
+					}
+				}
+				// More than goes over in a moment is lost (a brush pouring
+				// into a full lake faster than it can spill).
+				b.volume = std::min(b.volume, b.volume_below(b.cap) + MAX_EXCESS);
+				b.level = std::min(b.level_for(b.volume), b.cap);
+				continue;
+			}
+		}
+		if (b.full) {
+			b.volume = std::min(b.volume, (double)b.cells); // (no room: the rest is lost)
+			b.level = b.level_for(b.volume);
+		} else if (b.volume > (double)b.cells + 0.5 && !busy) {
+			start_growth(t);
+		}
+	}
 }
 
 float Water::water_level_at(const Vector3 &p_position) {
@@ -1066,6 +1638,7 @@ void Water::update(double p_delta) {
 		return;
 	}
 	const Clock::time_point start = Clock::now();
+	forget_densities();
 	track_ms_frame = 0.0;
 	p_delta = std::min(p_delta, 0.1);
 	run_fills(start + std::chrono::microseconds((int64_t)(FILL_BUDGET_MS * 1000.0)));
@@ -1077,11 +1650,20 @@ void Water::update(double p_delta) {
 	const Clock::time_point flow_start = Clock::now();
 	while (tick_time >= TICK && ticks < MAX_TICKS_PER_FRAME) {
 		flow_tick(Clock::now() + std::chrono::microseconds((int64_t)(FLOW_BUDGET_MS * 1000.0)));
+		run_overflow();
 		tick_time -= TICK;
 		ticks++;
 	}
 	tick_time = std::min(tick_time, TICK);
+	drying_clock += p_delta;
+	if (drying_clock >= DRY_INTERVAL) {
+		drying_clock = 0.0;
+		run_drying();
+	}
 	flow_ms_max = std::max(flow_ms_max, ms_since(flow_start));
+	const Clock::time_point pool_start = Clock::now();
+	run_pools(pool_start + std::chrono::microseconds((int64_t)(POOL_BUDGET_MS * 1000.0)));
+	pool_ms_max = std::max(pool_ms_max, ms_since(pool_start));
 	update_ms_max = std::max(update_ms_max, ms_since(start));
 	track_ms_max = std::max(track_ms_max, track_ms_frame);
 }
@@ -1214,7 +1796,6 @@ int Water::pack(const Vector3i &p_key, WChunk &r_chunk, std::vector<uint8_t> &r_
 	// Where dry air counts: below sea level (higher, it can't be the sea's).
 	auto meaningful_dry = [&](int p_y) { return !has_sea || (float)(p_key.y * C + p_y) - 0.5f < sea_level; };
 	bool dry_air = false; // any that counts
-	uint64_t present = 0;
 	int counts[MAX_TAGS] = {};
 	bool any_flow = false;
 	for (int z = 0; z < C; z++) {
@@ -1259,7 +1840,6 @@ int Water::pack(const Vector3i &p_key, WChunk &r_chunk, std::vector<uint8_t> &r_
 				}
 				r_bytes[i] = v;
 				if (v < MAX_TAGS) {
-					present |= 1ull << v;
 					counts[v]++;
 				}
 			}
@@ -1271,20 +1851,26 @@ int Water::pack(const Vector3i &p_key, WChunk &r_chunk, std::vector<uint8_t> &r_
 			r_dominant = t;
 		}
 	}
-	const uint64_t water = present & ~((1ull << TAG_DRY) | 1ull);
+	int water_tags = 0, one_tag = -1;
+	for (int t = TAG_SEA; t < MAX_TAGS; t++) {
+		if (counts[t] > 0) {
+			water_tags++;
+			one_tag = t;
+		}
+	}
 	if (!any_flow) {
-		if (water == 0) {
+		if (water_tags == 0) {
 			// No water: dry if any air that could be is; else nothing
 			// here can hold water: the open-sky rule's (untracked).
 			return dry_air ? TAG_DRY : TAG_UNTRACKED;
 		}
-		if (popcount64(water) == 1) {
+		if (water_tags == 1) {
 			// One body: one tag will do if all dry air here is above
 			// anything it could rise to.
-			const int b = lowest_bit(water);
+			const int b = one_tag;
 			const float cap = cap_of(b);
 			bool one = true;
-			if (present & (1ull << TAG_DRY)) {
+			if (counts[TAG_DRY] > 0) {
 				for (int i = 0; i < POINTS && one; i++) {
 					if (r_bytes[i] == TAG_DRY && (float)(p_key.y * C + ((i >> 5) & (C - 1))) - 0.5f < cap) {
 						one = false;
@@ -1529,7 +2115,7 @@ void Water::bind(const Ref<ShaderMaterial> &p_material, const Vector3 &p_camera,
 	std::vector<Drawn> drawn;
 	for (int t = FIRST_BODY; t < MAX_TAGS; t++) {
 		const Body &b = bodies[t];
-		const bool aliased = !b.used && b.alias >= 0;
+		const bool aliased = !b.used && b.alias >= TAG_SEA;
 		if (!aliased && (!b.used || b.cells == 0 || b.volume < 0.5)) {
 			continue;
 		}
@@ -1572,7 +2158,7 @@ Dictionary Water::get_stats() {
 	d["pages_used"] = (int64_t)(ATLAS_PAGES * ATLAS_PAGES * ATLAS_PAGES) - (int64_t)free_pages.size();
 	d["dirty_chunks"] = (int64_t)dirty_list.size();
 	d["flow_points"] = flow_cells;
-	d["flow_awake"] = (int64_t)next_active.size();
+	d["flow_awake"] = (int64_t)(next_active.size() + carry.size());
 	d["flow_chunks"] = (int64_t)flow.size();
 	double flow_volume = 0.0;
 	int flow_min_y = 0, flow_max_y = 0;
@@ -1595,6 +2181,13 @@ Dictionary Water::get_stats() {
 	d["flow_min_y"] = flow_min_y;
 	d["flow_max_y"] = flow_max_y;
 	d["fills_pending"] = (int64_t)fills.size();
+	d["pools_pending"] = (int64_t)pools.size();
+	d["pool_candidates"] = (int64_t)pool_candidates.size();
+	d["drying"] = (int64_t)drying.size();
+	d["flow_waiting"] = (int64_t)carry.size();
+	d["flow_steps"] = flow_steps; // (since the last call)
+	flow_steps = 0;
+	d["pool_ms"] = pool_ms_max;
 	d["retags_pending"] = (int64_t)retags.size();
 	d["filled_total"] = filled_total;
 	d["links"] = (int64_t)links.size();
@@ -1620,6 +2213,8 @@ Dictionary Water::get_stats() {
 		e["floor"] = b.y0;
 		e["box_lo"] = b.lo;
 		e["box_hi"] = b.hi;
+		e["spills"] = b.has_spill;
+		e["full"] = b.full;
 		list.push_back(e);
 	}
 	d["bodies"] = list;
@@ -1640,6 +2235,6 @@ Dictionary Water::get_stats() {
 	d["upload_ms"] = upload_ms_max;
 	d["finish_ms"] = finish_ms_max;
 	d["track_ms"] = track_ms_max;
-	update_ms_max = fill_ms_max = flow_ms_max = upload_ms_max = finish_ms_max = track_ms_max = 0.0;
+	update_ms_max = fill_ms_max = flow_ms_max = upload_ms_max = finish_ms_max = track_ms_max = pool_ms_max = 0.0;
 	return d;
 }

@@ -88,7 +88,7 @@ var hud: Hud
 ## number of presses for a key with several).
 const WHEEL_TOOLS := [Tool.DRAW, Tool.INFLATE, Tool.CLAY_STRIPS, Tool.LAYER, Tool.SMOOTH, Tool.PINCH, Tool.FLATTEN, Tool.GRAB, Tool.ROTATE,
 		Tool.SCALE, Tool.SNAKE_HOOK, Tool.PAINT, Tool.CLONE, Tool.PAINT_FILL, Tool.SELECT_PAINT, Tool.SELECT_FILL, Tool.SELECT_GEOMETRY, Tool.SELECT_BOX,
-		Tool.EXTRUDE, Tool.TRANSFORM, Tool.PHYSICS_GUN, Tool.GEOMETRY, Tool.BOX]
+		Tool.EXTRUDE, Tool.TRANSFORM, Tool.PHYSICS_GUN, Tool.WATER, Tool.GEOMETRY, Tool.BOX]
 ## The number keys: each picks its first tool, then the next on each press.
 ## (The wheel's key hints are worked out from these, so they can't fall out
 ## of step with it.)
@@ -101,7 +101,7 @@ const KEY_TOOLS := {
 	KEY_6: [Tool.PAINT, Tool.CLONE, Tool.PAINT_FILL],
 	KEY_7: [Tool.SELECT_PAINT, Tool.SELECT_FILL, Tool.SELECT_GEOMETRY, Tool.SELECT_BOX],
 	KEY_8: [Tool.EXTRUDE, Tool.TRANSFORM],
-	KEY_9: [Tool.PHYSICS_GUN],
+	KEY_9: [Tool.PHYSICS_GUN, Tool.WATER],
 	KEY_0: [Tool.GEOMETRY, Tool.BOX],
 }
 
@@ -260,20 +260,20 @@ var box_preview_cut := false
 var box_shown := PackedVector3Array()  # the corners the preview was made from
 
 enum Tool { DRAW, SMOOTH, FLATTEN, GRAB, SNAKE_HOOK, PAINT, SELECT_PAINT, SELECT_FILL, PHYSICS_GUN, SELECT_GEOMETRY, EXTRUDE, TRANSFORM, GEOMETRY,
-		INFLATE, PINCH, BOX, ROTATE, SCALE, LAYER, CLAY_STRIPS, CLONE, SELECT_BOX, PAINT_FILL }
+		INFLATE, PINCH, BOX, ROTATE, SCALE, LAYER, CLAY_STRIPS, CLONE, SELECT_BOX, PAINT_FILL, WATER }
 const TOOL_NAMES := ["Draw", "Smooth", "Flatten", "Grab", "Snake hook", "Paint", "Select paint", "Select fill", "Physics gun",
 		"Select geometry", "Extrude", "Transform", "Geometry", "Inflate", "Pinch", "Box", "Rotate", "Scale", "Layer", "Clay strips",
-		"Clone", "Select box", "Paint fill"]
+		"Clone", "Select box", "Paint fill", "Water"]
 ## Tools that never sculpt with the mouse buttons.
 const NON_SCULPT_TOOLS := [Tool.SELECT_PAINT, Tool.SELECT_FILL, Tool.PHYSICS_GUN, Tool.SELECT_GEOMETRY, Tool.EXTRUDE, Tool.TRANSFORM, Tool.GEOMETRY,
-		Tool.BOX, Tool.SELECT_BOX, Tool.PAINT_FILL]
+		Tool.BOX, Tool.SELECT_BOX, Tool.PAINT_FILL, Tool.WATER]
 ## Brushes whose right button does the opposite (deflate, spread, lower,
 ## scrape) rather than carve. (Alt does the opposite with any brush.)
 const INVERTIBLE_TOOLS := [Tool.INFLATE, Tool.PINCH, Tool.LAYER, Tool.CLAY_STRIPS]
 ## The brush each tool applies while held (-1: grab and snake hook drag instead).
 const TOOL_MODES := [SculptTerrain.BRUSH_ADD, SculptTerrain.BRUSH_SMOOTH, SculptTerrain.BRUSH_FLATTEN, -1, -1, SculptTerrain.BRUSH_PAINT, -1, -1, -1, -1, -1, -1, -1,
 		SculptTerrain.BRUSH_INFLATE, SculptTerrain.BRUSH_PINCH, -1, -1, -1, SculptTerrain.BRUSH_LAYER, SculptTerrain.BRUSH_CLAY,
-		SculptTerrain.BRUSH_CLONE, -1, -1]
+		SculptTerrain.BRUSH_CLONE, -1, -1, -1]
 ## Flatten flattens to (brush settings, N): the face under the brush, one
 ## facing the view, or one square to an axis (floors, walls).
 enum FlattenPlane { FACE, VIEW, AXIS_X, AXIS_Y, AXIS_Z }
@@ -1088,6 +1088,19 @@ func _pour(_delta: float) -> void:
 		return
 	pour_at_crosshair()
 
+## The water tool: LMB pours water within the brush radius of where you aim,
+## RMB (or Alt) takes it away (a lake's water; the sea's is endless). The
+## strength is how fast: a point fills in about 4 / strength seconds.
+func _water_brush(p_hit, p_delta: float, p_sculpting: bool) -> void:
+	if tool != Tool.WATER or p_hit == null or not p_sculpting or dragging or twisting:
+		return
+	var amount := clampf(brush_strength * p_delta * 0.25, 0.0, 1.0)
+	var left := _button(MOUSE_BUTTON_LEFT)
+	if left and not _alt_held():
+		terrain.pour_water(p_hit, brush_radius, amount)
+	elif left or _button(MOUSE_BUTTON_RIGHT):
+		terrain.drain_water(p_hit, brush_radius, amount)
+
 ## A frame's pouring where the crosshair points (R held): how many points
 ## of water it added (0: nothing aimed at within reach).
 func pour_at_crosshair() -> int:
@@ -1600,7 +1613,7 @@ func _sculpt(delta: float) -> void:
 	var sculpting := _captured() and not capture_click and not hud.radial.visible and not hoisting and not (editor != null and editor.com_dragging)
 	var held := sculpting and _button(MOUSE_BUTTON_LEFT)
 	var pressing := held or (sculpting and _button(MOUSE_BUTTON_RIGHT))
-	if tool in [Tool.PHYSICS_GUN, Tool.TRANSFORM, Tool.GEOMETRY, Tool.SELECT_GEOMETRY, Tool.BOX]:
+	if tool in [Tool.PHYSICS_GUN, Tool.TRANSFORM, Tool.GEOMETRY, Tool.SELECT_GEOMETRY, Tool.BOX, Tool.WATER]:
 		pressing = false  # these don't sculpt
 	if pressing and not stroking:
 		terrain.begin_stroke()
@@ -1650,6 +1663,7 @@ func _sculpt(delta: float) -> void:
 	_select(hit, sculpting)
 	_paint_fill(hit, held)
 	_extrude(hit, held)
+	_water_brush(hit, delta, sculpting)
 	var mode := -1
 	var inverted := false
 	if tool in NON_SCULPT_TOOLS:
@@ -2649,6 +2663,8 @@ func _key_hint() -> String:
 			return "Smooth (Alt: sharpen; Shift + click: a straight stroke from the last)"
 		Tool.PAINT:
 			return "Paint (Shift + click: a straight stroke from the last; C: color, scatter)"
+		Tool.WATER:
+			return "Water: LMB pours within the brush radius (strength: how fast), RMB / Alt takes it away; it runs downhill, pools in hollows and spills over their rims"
 		Tool.PAINT_FILL:
 			return "Paint fill: click paints the surface colored like where you click (strength %.0f: how alike; C: color, scatter)" % brush_strength
 		Tool.GRAB:
