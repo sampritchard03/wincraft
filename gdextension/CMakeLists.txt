@@ -23,6 +23,7 @@ add_library(wincraft_native SHARED
     src/density_body.cpp
     src/density_shape.cpp
     src/selection.cpp
+    src/water.cpp
 )
 target_link_libraries(wincraft_native PRIVATE godot-cpp Threads::Threads)
 

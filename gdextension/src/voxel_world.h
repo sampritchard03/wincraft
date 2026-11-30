@@ -311,6 +311,25 @@ public:
 	// Refreshes an edited chunk's mips (and folds it back to one value if it
 	// became uniform).
 	void update_mips(const Vector3i &p_chunk);
+	// Called by edit_chunk() just before a chunk changes (its points still
+	// as they were), with the chunk as passed: the water tracks it (water.h).
+	void set_edit_hook(void (*p_hook)(void *, const Vector3i &), void *p_data) {
+		edit_hook = p_hook;
+		edit_hook_data = p_data;
+	}
+	// A chunk's densities as stored (loading or generating it if need be):
+	// CHUNK_POINTS of them, or nullptr when it is one value throughout
+	// (r_uniform; also beyond the y limits). Valid until the chunk is edited
+	// or unloaded.
+	const int8_t *chunk_densities(const Vector3i &p_chunk, int8_t &r_uniform) const;
+	// The highest anything solid can be generated in a chunk column (x and
+	// z wrapped chunk coordinates), edits aside: above it is open air.
+	float generated_column_top(int p_cx, int p_cz) const;
+	// Whether chunk_densities() would have to load or generate it first.
+	bool chunk_needs_loading(const Vector3i &p_chunk) const {
+		const Chunk *chunk = chunk_at(p_chunk);
+		return chunk != nullptr && !chunk->loaded;
+	}
 	// The chunk a (possibly unwrapped) chunk coordinate refers to.
 	Vector3i wrap_chunk(const Vector3i &p_chunk) const;
 	bool chunk_in_world(const Vector3i &p_chunk) const;
@@ -444,6 +463,8 @@ private:
 	mutable std::vector<Chunk> chunks; // every chunk of the world (chunk_index()); loaded on demand
 	bool track_changes = false;
 	bool suppress_changes = false;
+	void (*edit_hook)(void *, const Vector3i &) = nullptr;
+	void *edit_hook_data = nullptr;
 	std::unordered_map<Vector3i, ChangedChunk, Vector3iHash> changes; // see take_changes()
 	struct RegionIndex {
 		int version = 0;

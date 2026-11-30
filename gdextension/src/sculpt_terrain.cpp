@@ -375,6 +375,10 @@ bool SculptTerrain::open_world() {
 	// unedited ground generated there.
 	clip_gpu.init(clip_size, clip_levels);
 	clipmap.set_gpu_generation(gpu_generation && clip_gpu.set_generator(&world));
+	water.open(&world);
+	world.set_edit_hook(&SculptTerrain::water_edit_hook, this);
+	water.init_gpu();
+	water_clock = std::chrono::steady_clock::now();
 	UtilityFunctions::print(vformat("SculptTerrain: %d x %d x %d world opened in %d ms, %d edited chunks",
 			island_settings.world_size, island_settings.world_height, island_settings.world_size, opened_ms,
 			world.get_edited_chunk_count()));
@@ -518,6 +522,16 @@ void SculptTerrain::update_view(const Vector3 &p_camera_position, bool p_wait) {
 		m->set_shader_parameter("view_position", p_camera_position);
 	}
 	lap(VIEW_UPLOAD);
+	{
+		// Water: a step of its simulation, what changed up to the GPU.
+		const auto now = std::chrono::steady_clock::now();
+		const double delta = std::chrono::duration<double>(now - water_clock).count();
+		water_clock = now;
+		water.update(delta);
+		water.upload();
+		water.bind(material, p_camera_position, false);
+	}
+	lap(VIEW_WATER);
 	// Keep the area around the camera in memory (a few milliseconds' worth
 	// of loading a frame), and now and then let go of what's far away.
 	world.load_near(p_camera_position, (float)simulation_radius, LOAD_BUDGET_MS);
@@ -728,11 +742,25 @@ void SculptTerrain::bind_material() {
 		// Terrain worlds have a sea (islands don't).
 		material->set_shader_parameter("has_sea", world.get_settings().world_type == WORLD_TERRAIN);
 		material->set_shader_parameter("sea_level", world.get_settings().sea_level);
+		water.bind(material, view_point, true);
 	}
 }
 
+int SculptTerrain::pour_water(const Vector3 &p_center, double p_radius) {
+	ERR_FAIL_COND_V_MSG(!opened, 0, "SculptTerrain: call open_world() first.");
+	return water.pour(p_center, (float)p_radius);
+}
+
+double SculptTerrain::get_water_level(const Vector3 &p_position) {
+	return opened ? water.water_level_at(p_position) : -INFINITY;
+}
+
+Dictionary SculptTerrain::get_water_stats() {
+	return water.get_stats();
+}
+
 Dictionary SculptTerrain::take_view_times() {
-	static const char *const names[VIEW_PART_COUNT] = { "follow", "upload", "load", "unload", "bodies", "selection", "save" };
+	static const char *const names[VIEW_PART_COUNT] = { "follow", "upload", "water", "load", "unload", "bodies", "selection", "save" };
 	Dictionary times;
 	for (int i = 0; i < VIEW_PART_COUNT; i++) {
 		times[names[i]] = view_times[i];
@@ -1019,6 +1047,7 @@ bool SculptTerrain::apply_change(const Vector3i &p_chunk, const PackedByteArray 
 }
 
 void SculptTerrain::mark_edited(const Vector3i &p_min, const Vector3i &p_max) {
+	water.after_edit(p_min, p_max);
 	cache_generation++;
 	edit_serial++;
 	DensityBody3D::wake_near(Vector3(p_min), Vector3(p_max + Vector3i(1, 1, 1)), world.world_size());
@@ -1740,6 +1769,9 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 	// negative: scraping).
 	const float clay_depth = r * 0.2f * (s < 0.0f ? -1.0f : 1.0f);
 	const float layer = options.layer_height * (s < 0.0f ? -1.0f : 1.0f);
+	// The water tracks the chunks this may change before it does (see
+	// Water: a pit dug below sea level must know it was dry).
+	water.before_edit(lo, hi);
 	// On the GPU if it can be (the same steps, see gpu_dab()).
 	{
 		ClipGpu::Dab dab;
@@ -3330,6 +3362,9 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_clip_origin", "level"), &SculptTerrain::get_clip_origin);
 	ClassDB::bind_method(D_METHOD("get_lod_density", "point", "level"), &SculptTerrain::get_lod_density);
 	ClassDB::bind_method(D_METHOD("get_stats"), &SculptTerrain::get_stats);
+	ClassDB::bind_method(D_METHOD("pour_water", "center", "radius"), &SculptTerrain::pour_water);
+	ClassDB::bind_method(D_METHOD("get_water_level", "position"), &SculptTerrain::get_water_level);
+	ClassDB::bind_method(D_METHOD("get_water_stats"), &SculptTerrain::get_water_stats);
 	ClassDB::bind_method(D_METHOD("shift_origin", "offset"), &SculptTerrain::shift_origin);
 	ClassDB::bind_method(D_METHOD("set_gravity", "voxels_per_second_squared"), &SculptTerrain::set_gravity);
 	ClassDB::bind_method(D_METHOD("get_gravity"), &SculptTerrain::get_gravity);

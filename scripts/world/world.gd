@@ -424,6 +424,12 @@ func _ready() -> void:
 	add_child(network)
 	network.configure_from_args()
 	Features.register(terrain)  # (part of the world's generation: before it opens)
+	if "--water-test" in OS.get_cmdline_user_args():
+		# A scripted test of the water (scripts/world/water_test.gd), in a
+		# world of its own made afresh.
+		var test: Node = load("res://scripts/world/water_test.gd").new()
+		test.world = self
+		add_child(test)
 	if network.is_joining() and await _join():
 		pass  # the host's world is open, and we stand next to the host
 	else:
@@ -941,6 +947,8 @@ func _input(event: InputEvent) -> void:
 				_set_player_height(player_height - 1)
 			KEY_ALT, KEY_CTRL, KEY_META, KEY_SHIFT:
 				pass  # (modifiers: held with the mouse)
+			KEY_R:
+				pass  # (held: pours water, see _pour())
 			_:
 				if not _is_action(event):
 					print("Unbound key: physical %s, keycode %s, label %s, unicode %d" % [
@@ -1070,6 +1078,18 @@ func _material_under_crosshair() -> int:
 	if hit != null:
 		return terrain.get_block_material(hit)
 	return -1
+
+## R held: pours water where the crosshair points (a little above the
+## ground), a few dozen points a frame.
+func _pour(_delta: float) -> void:
+	if not Input.is_physical_key_pressed(KEY_R) or not _captured() or hud.radial.visible:
+		return
+	if get_viewport().gui_get_focus_owner() is LineEdit:
+		return
+	var look := -camera.global_basis.z
+	var hit = terrain.raycast(camera.global_position, look, reach)
+	if hit != null:
+		terrain.pour_water(hit - look * 3.0 + Vector3.UP * 2.0, 1.6)
 
 ## E while aiming at an object (nearer than the ground): the symmetry axis
 ## goes on it, see symmetry_body.
@@ -1340,6 +1360,7 @@ func _process(delta: float) -> void:
 
 	_ease_brush(delta)
 	_sculpt(delta)
+	_pour(delta)
 	_update_body_selection()
 	t = _time_step("sculpt", t)
 	_update_gizmo()

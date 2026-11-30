@@ -351,6 +351,7 @@ const HELP := [
 	["Ctrl+P / Ctrl+O", "Export the selection or selected object / import a shape (Ctrl+Shift+O: import to paste)"],
 	["World", ""],
 	["F / G / X", "Throw a ball / drop a frog or chiggin / remove the one aimed at (Ctrl+Z brings it back)"],
+	["R (held)", "Pour water where you aim: it flows downhill and pools, and joins lakes and the sea"],
 	["Shift+G", "Frog or chiggin for G"],
 	["M", "Edit the object aimed at"],
 	["B", "Blocky mode (its size: N)"],
