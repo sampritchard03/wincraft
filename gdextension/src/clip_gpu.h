@@ -135,6 +135,11 @@ private:
 		int saturated;
 	};
 	RenderingDevice *rd = nullptr;
+	// D3D12: the shaders read the levels through their storage images, not
+	// samplers (a texture can't be both in one pass there; on Vulkan the
+	// sampler is faster on some GPUs: Haswell reads RGBA8 images in software).
+	bool read_image = false;
+	String read_define() const { return read_image ? String("#define READ_IMAGE\n") : String(); }
 	int size = 0, levels = 0, brick_count = 0;
 	std::vector<RID> texture_rids;
 	std::vector<Ref<Texture3DRD>> textures;

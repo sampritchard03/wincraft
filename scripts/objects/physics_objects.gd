@@ -4,18 +4,21 @@ extends Node3D
 ## selection, Ctrl+O, pieces cut off). Frogs and chiggins are entities too,
 ## but creatures.gd keeps those.
 ##
-## Each is a DensityBody3D with a small density grid of its own: it collides
-## with the terrain through its density field (no collision meshes) and with
-## the other bodies, is drawn by the terrain's raymarching shader, lit and
-## shadowed like the ground, and can be sculpted with the terrain's brushes
-## (a sculpted one is saved with its new shape). SculptTerrain steps them
-## all; one at rest falls asleep and is woken when an edit changes the
-## ground near it. They're saved to objects.cfg in the world's save
-## directory. Only those near the player are loaded (see stream()).
+## Each is a DensityBody3D. A plain object has a small density grid of its
+## own: it collides with the terrain through its density field (no
+## collision meshes) and with the other bodies, is drawn by the terrain's
+## raymarching shader, lit and shadowed like the ground, and can be sculpted
+## with the terrain's brushes (a sculpted one is saved with its new shape).
+## A ball is an entity: a sphere mesh (ball.gd), sculpted by moving its
+## vertices. SculptTerrain steps them all; one at rest falls asleep and is
+## woken when an edit changes the ground near it. They're saved to
+## objects.cfg in the world's save directory. Only those near the player are
+## loaded (see stream()).
 
-const BodyAnimation := preload("res://scripts/editor/body_animation.gd")
 const PhysicsObject := preload("res://scripts/objects/physics_object.gd")
 const Ball := preload("res://scripts/objects/entities/ball.gd")
+const Entity := preload("res://scripts/objects/entities/entity.gd")
+const ModelExport := preload("res://scripts/objects/model_export.gd")
 
 @export var ball_radius := 3.0
 @export var throw_speed := 220.0
@@ -40,8 +43,8 @@ func _init(p_terrain: SculptTerrain) -> void:
 ## velocity). p_material: a block to make it of (its texture), or -1 for a
 ## random colour.
 func throw(p_from: Vector3, p_dir: Vector3, p_carry: Vector3, p_material := -1) -> void:
-	var color := Color.from_hsv(randf(), 0.75, 0.95)
-	var ball := _make(Ball, Ball.make_shape(ball_radius, color, p_material), color, p_material)
+	var color := Color.from_hsv(randf(), 0.75, 0.95) if p_material < 0 else terrain.get_material_color(p_material)
+	var ball := add_ball(ball_radius, color)
 	ball.position = p_from + p_dir * (ball_radius + 2.0)
 	ball.linear_velocity = p_dir * throw_speed + p_carry
 	ball.angular_velocity = Vector3(randf_range(-4, 4), randf_range(-4, 4), randf_range(-4, 4))
@@ -60,11 +63,23 @@ func add_shape_body(p_shape: DensityShape, p_position: Vector3) -> DensityBody3D
 	return body
 
 
-## A ball made of p_shape as it is (another player's, which may be sculpted).
-func add_ball_body(p_shape: DensityShape, p_position: Vector3) -> DensityBody3D:
-	var ball := _make(Ball, p_shape, Color.WHITE, -1)
-	ball.global_position = p_position
+## A new ball of p_radius in p_color (made here, or another player's).
+func add_ball(p_radius: float, p_color: Color) -> DensityBody3D:
+	var ball := _make(Ball, null, p_color, -1)
+	ball.make(p_radius, p_color)
 	return ball
+
+
+## An entity of a .glb's model at p_path (Ctrl+O; no behaviour of its own:
+## it lies where it falls). Null if the file can't be read.
+func add_model(p_path: String) -> DensityBody3D:
+	var root := ModelExport.load_glb(p_path)
+	if root == null:
+		return null
+	var body := _make(Entity, null, Color.WHITE, -1)
+	body.set_meta("glb", p_path)
+	body.load_model(root)
+	return body
 
 
 ## Removes a body: one of these (forgotten), or anything else (a frog).
@@ -130,25 +145,31 @@ func load_from(p_path: String) -> void:
 			unloaded.append(entry)
 
 
-## Whether a body is a ball (its kind, as saved and sent to other players).
+## A body's kind, as saved and sent to other players: a ball, a model (a
+## .glb loaded with Ctrl+O), or a plain object.
 func kind_of(p_body: DensityBody3D) -> String:
-	return "ball" if p_body.get_script() == Ball else "object"
+	if p_body.get_script() == Ball:
+		return "ball"
+	return "model" if p_body.has_meta("glb") else "object"
 
 
 func entry_of(p_body: DensityBody3D) -> Dictionary:
+	var ball: bool = kind_of(p_body) == "ball"
+	var model: bool = kind_of(p_body) == "model"
 	return {
 		"kind": kind_of(p_body),
 		"position": p_body.global_position,
 		"rotation": p_body.global_basis.get_rotation_quaternion(),
 		"velocity": p_body.linear_velocity,
 		"spin": p_body.angular_velocity,
-		"color": p_body.color,
-		"material": p_body.material,
-		"shape": p_body.shape.to_dict() if p_body.shape.is_edited() or kind_of(p_body) != "ball" else null,
+		"color": p_body.look if ball else p_body.color,
+		"radius": p_body.radius if ball else 0.0,
+		"model": p_body.get_model_edits() if ball or model else {},  # (sculpted, painted)
+		"glb": p_body.get_meta("glb", ""),
+		"shape": p_body.shape.to_dict() if p_body.shape != null else null,
 		"sleeping": p_body.sleeping,
 		"mass": p_body.mass,
 		"frozen": p_body.freeze,
-		"animation": BodyAnimation.to_dict(p_body),  # its animations, and the one it plays
 	}
 
 
@@ -160,7 +181,18 @@ func restore(p_entry: Dictionary, p_position: Vector3) -> DensityBody3D:
 	var body: DensityBody3D
 	var saved: DensityShape = DensityShape.from_dict(p_entry.shape) if p_entry.get("shape") is Dictionary else null
 	if kind == "ball":
-		body = _make(Ball, saved if saved != null else Ball.make_shape(ball_radius, color, material), color, material)
+		# (A ball saved before they were meshes: a new one its colour.)
+		if material >= 0 and color == Color.WHITE:
+			color = terrain.get_material_color(material)
+		body = add_ball(float(p_entry.get("radius", ball_radius)) if float(p_entry.get("radius", 0.0)) > 0.0 else ball_radius, color)
+		if p_entry.get("model") is Dictionary:
+			body.set_model_edits(p_entry.model)
+	elif kind == "model":
+		body = add_model(p_entry.get("glb", ""))
+		if body == null:
+			return null
+		if p_entry.get("model") is Dictionary:
+			body.set_model_edits(p_entry.model)
 	elif saved != null:
 		body = _make(PhysicsObject, PhysicsObject.conform_shape(saved), color, material)
 	else:
@@ -171,7 +203,6 @@ func restore(p_entry: Dictionary, p_position: Vector3) -> DensityBody3D:
 	body.sleeping = p_entry.get("sleeping", false)
 	body.mass = p_entry.get("mass", 1.0)
 	body.freeze = p_entry.get("frozen", false)
-	BodyAnimation.apply(body, p_entry.get("animation", {}))
 	return body
 
 
@@ -192,7 +223,8 @@ func _make(p_script: GDScript, p_shape: DensityShape, p_color: Color, p_material
 		else:
 			_break(bodies[0])
 	var body: DensityBody3D = p_script.new()
-	body.shape = p_shape
+	if p_shape != null:
+		body.shape = p_shape
 	body.mass = 1.0
 	body.bounce = bounce
 	body.friction = 0.6

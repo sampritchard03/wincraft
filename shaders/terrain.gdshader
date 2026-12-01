@@ -19,6 +19,11 @@ render_mode unshaded, cull_disabled, depth_draw_always, shadows_disabled;
 uniform sampler2D prepass_texture : filter_nearest;
 // The body pass's (terrain_bodies.gdshader, decode_body_hit()).
 uniform sampler2D body_texture : filter_nearest;
+#ifdef VR_STEREO
+// In VR the passes are per eye: the right eye's (the left's are the above).
+uniform sampler2D prepass_texture_right : filter_nearest;
+uniform sampler2D body_texture_right : filter_nearest;
+#endif
 
 uniform vec3 sun_direction = vec3(0.45, 0.75, 0.35);
 uniform vec3 sun_color : source_color = vec3(1.0, 0.94, 0.82);
@@ -239,19 +244,37 @@ vec3 srgb_to_linear(vec3 c) {
 }
 
 void fragment() {
-	vec3 rd = view_ray(SCREEN_UV, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX);
-	vec3 ro = CAMERA_POSITION_WORLD;
+	// In VR (multiview) VIEW_INDEX is the eye: its rays (see camera_ray()).
+	int eye = vr_eye(int(VIEW_INDEX));
+	vec3 ro;
+	vec3 rd;
+	camera_ray(SCREEN_UV, eye, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX, CAMERA_POSITION_WORLD, ro, rd);
 	vec3 sun = normalize(sun_direction);
 
 	// Projection [1][1] = 1 / tan(fov / 2): a pixel spans 2 / ([1][1] * height).
-	// abs(): the projection can be flipped vertically when rendering into a texture.
-	float cone = 2.0 / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y);
+	float cone = pixel_cone(eye, PROJECTION_MATRIX, VIEWPORT_SIZE.y);
 	// Where the ray hits the terrain (-1: it doesn't): the march pass's answer.
-	float t = decode_hit(texelFetch(prepass_texture, ivec2(FRAGCOORD.xy), 0).rgb);
 	// The physics bodies (DensityBody3D, drawn): the nearest the body pass
 	// found (terrain_bodies.gdshader), if nearer than the ground.
+#ifdef VR_STEREO
+	vec3 hit;
+	vec3 body_hit;
+	if (eye == 0) {
+		ivec2 at = pass_pixel(FRAGCOORD.xy, SCREEN_UV, textureSize(prepass_texture, 0));
+		hit = texelFetch(prepass_texture, at, 0).rgb;
+		body_hit = texelFetch(body_texture, at, 0).rgb;
+	} else {
+		ivec2 at = pass_pixel(FRAGCOORD.xy, SCREEN_UV, textureSize(prepass_texture_right, 0));
+		hit = texelFetch(prepass_texture_right, at, 0).rgb;
+		body_hit = texelFetch(body_texture_right, at, 0).rgb;
+	}
+#else
+	vec3 hit = texelFetch(prepass_texture, ivec2(FRAGCOORD.xy), 0).rgb;
+	vec3 body_hit = texelFetch(body_texture, ivec2(FRAGCOORD.xy), 0).rgb;
+#endif
+	float t = decode_hit(hit);
 	float body_id;
-	float t_body = decode_body_hit(texelFetch(body_texture, ivec2(FRAGCOORD.xy), 0).rgb, body_id);
+	float t_body = decode_body_hit(body_hit, body_id);
 	int sphere = -1;
 	int grid = -1;
 	if (t_body >= 0.0 && (t < 0.0 || t_body < t)) {
@@ -330,6 +353,8 @@ void fragment() {
 		vec3 sky_light = mix(horizon_color * 0.5, sky_color, 0.5 + 0.5 * n.y) * ambient_strength;
 		color = albedo * (sun_color * diffuse * shadow + sky_light * ao);
 
+		// (Multiview: VIEW_MATRIX is the centre camera's, and each eye's
+		// PROJECTION_MATRIX takes it from there.)
 		vec4 clip = PROJECTION_MATRIX * VIEW_MATRIX * vec4(p, 1.0);
 		DEPTH = clip.z / clip.w;
 	}

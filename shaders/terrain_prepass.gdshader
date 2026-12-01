@@ -20,11 +20,13 @@ void vertex() {
 }
 
 void fragment() {
-	vec3 rd = view_ray(SCREEN_UV, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX);
-	vec3 ro = CAMERA_POSITION_WORLD;
-	// As terrain.gdshader's: a pixel spans 2 / ([1][1] * height). (abs(): the
-	// projection is flipped vertically when rendering into a texture.)
-	float cone = 2.0 / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y);
+	// (In VR: this pass's eye, see camera_ray().)
+	int eye = vr_eye(int(VIEW_INDEX));
+	vec3 ro;
+	vec3 rd;
+	camera_ray(SCREEN_UV, eye, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX, CAMERA_POSITION_WORLD, ro, rd);
+	// As terrain.gdshader's.
+	float cone = pixel_cone(eye, PROJECTION_MATRIX, VIEWPORT_SIZE.y);
 	float t = march(ro, rd, 0.0, cone);
 	ALBEDO = encode_hit(t);
 }

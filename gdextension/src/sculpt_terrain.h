@@ -63,6 +63,8 @@ public:
 	enum WorldType {
 		WORLD_ISLANDS = godot::WORLD_ISLANDS,
 		WORLD_TERRAIN = godot::WORLD_TERRAIN,
+		WORLD_CLOUDS = godot::WORLD_CLOUDS,
+		WORLD_CAVES = godot::WORLD_CAVES,
 	};
 	static constexpr int MAX_CLIP_LEVELS = 8; // MATERIAL_LEVEL / LEVEL_SAMPLER uses in terrain_common.gdshaderinc
 
@@ -265,6 +267,15 @@ public:
 	Variant raycast(const Vector3 &p_from, const Vector3 &p_dir, double p_max_distance);
 	// Interpolated density at a position (> 0 = solid), in voxels.
 	double get_density(const Vector3 &p_pos);
+	// The same, but the actual distance to the surface (> 0 inside) when
+	// that's within p_within: found along the density's slope rather than
+	// read off it. (The densities are only a safe bound on the distance:
+	// the generator scales them down by how fast its noise can change, up to
+	// ~3x, and far from the surface they say no more than "at least this";
+	// fine for stepping rays, but a sphere resting where the density is its
+	// radius would float off the ground.) Beyond p_within, about
+	// get_density().
+	double get_surface_density(const Vector3 &p_pos, double p_within);
 	// How far p_pos is from the nearest ground at least, read from level
 	// p_level's coarse data (points 2^p_level apart, which hold distances up
 	// to ~8 * 2^p_level voxels, where the full detail stops at ~8): for

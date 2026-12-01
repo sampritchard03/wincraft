@@ -27,7 +27,6 @@ constexpr uint32_t REGION_MAGIC = 0x34524357; // "WCR4": densities, then 16-bit 
 constexpr int SETTINGS_FORMAT = 4; // wrapping worlds; 2 and 3 were endless
 constexpr FileAccess::CompressionMode COMPRESSION = FileAccess::COMPRESSION_ZSTD;
 // Terrain version 2: how deep the sea basins sink, in terrain heights.
-constexpr float SEA_BASIN = 0.5f;
 
 void put_u32(PackedByteArray &r_out, uint32_t p_value) {
 	for (int i = 0; i < 4; i++) {
@@ -161,13 +160,38 @@ void VoxelWorld::configure(const IslandSettings &p_settings) {
 	const float room = s.cell_size * 0.5f - margin - s.detail - 1.0f;
 	s.max_radius = std::clamp(s.max_radius, 1.0f, std::max(room, 1.0f));
 	s.min_radius = std::clamp(s.min_radius, 1.0f, s.max_radius);
-	s.world_type = std::clamp(s.world_type, (int)WORLD_ISLANDS, (int)WORLD_TERRAIN);
-	// Terrain must fit between the limits: its top is ~2.9 heights above 6,
-	// its deepest tunnels ~1.4 heights + 94 below.
+	s.world_type = std::clamp(s.world_type, (int)WORLD_ISLANDS, (int)WORLD_CAVES);
 	const float half = s.world_height * 0.5f;
+	s.overhang = std::clamp(s.overhang, 0.0f, 40.0f);
+	s.overhang_size = std::clamp(s.overhang_size, 4.0f, 256.0f);
+	s.cave_width = std::clamp(s.cave_width, 0.005f, 0.6f);
+	s.cave_size = std::clamp(s.cave_size, 8.0f, 400.0f);
+	s.cave_entrances = std::clamp(s.cave_entrances, 0.0f, 1.0f);
+	s.cave_depth = std::clamp(s.cave_depth, 10.0f, std::max(half - 60.0f, 10.0f));
+	s.terrace_height = std::clamp(s.terrace_height, 0.0f, 200.0f);
+	s.terrace_sharpness = std::clamp(s.terrace_sharpness, 0.0f, 0.8f);
+	s.warp_amount = std::clamp(s.warp_amount, 0.0f, 400.0f);
+	s.warp_size = std::clamp(s.warp_size, 16.0f, 4096.0f);
+	// No more than its size: stronger, the ground folds over within a voxel or
+	// two, finer than its slope (and so its distance) can follow.
+	s.warp_amount = std::min(s.warp_amount, s.warp_size);
+	s.cloud_layers = std::clamp(s.cloud_layers, s.world_type == WORLD_CLOUDS ? 1 : 0, 4);
+	s.cloud_thickness = std::clamp(s.cloud_thickness, 2.0f, 200.0f);
+	s.cloud_size = std::clamp(s.cloud_size, 32.0f, 4096.0f);
+	s.cloud_coverage = std::clamp(s.cloud_coverage, 0.0f, 1.0f);
+	s.cloud_flatness = std::clamp(s.cloud_flatness, 0.0f, 1.0f);
+	s.cloud_puffiness = std::clamp(s.cloud_puffiness, 0.0f, 40.0f);
+	s.cloud_puff_size = std::clamp(s.cloud_puff_size, 4.0f, 200.0f);
+	s.cloud_layer_gap = std::clamp(s.cloud_layer_gap, 16.0f, 1000.0f);
+	s.cloud_altitude = std::clamp(s.cloud_altitude, -half + 32.0f, half - 32.0f);
+	s.cavern_size = std::clamp(s.cavern_size, 16.0f, 1000.0f);
+	s.cavern_openness = std::clamp(s.cavern_openness, 0.0f, 1.0f);
+	s.cavern_stretch = std::clamp(s.cavern_stretch, 0.2f, 4.0f);
+	// Terrain must fit between the limits: its top is ~2.9 heights above 6,
+	// its deepest tunnels ~1.4 heights + cave_depth + 4 below.
 	s.terrain_version = std::clamp(s.terrain_version, 1, 2);
-	const float depth_factor = s.terrain_version >= 2 ? 1.4f + SEA_BASIN : 1.4f; // see terrain_bottom()
-	s.terrain_height = std::clamp(s.terrain_height, 1.0f, std::max(std::min((half - 16.0f) / 2.9f, (half - 100.0f) / depth_factor), 1.0f));
+	const float depth_factor = s.terrain_version >= 2 ? s.shape_dip() + s.sea_depth : s.shape_dip(); // see terrain_bottom()
+	s.terrain_height = std::clamp(s.terrain_height, 1.0f, std::max(std::min((half - 16.0f) / 2.9f, (half - s.cave_depth - 10.0f) / depth_factor), 1.0f));
 	s.terrain_scale = std::clamp(s.terrain_scale, 16.0f, 8192.0f);
 	noise.set_seed((uint64_t)s.seed);
 	perlin.set_seed((uint64_t)s.seed);
@@ -234,10 +258,16 @@ float VoxelWorld::generate_ground(int x, int y, int z, int p_octaves, float p_ac
 		const float beyond = (float)(y_min() - y);
 		return edge > 0.0f ? edge + beyond : edge - beyond;
 	}
-	if (settings.world_type == WORLD_TERRAIN) {
-		return generate_terrain(x, y, z, p_accuracy, p_spacing, r_material);
+	switch (settings.world_type) {
+		case WORLD_TERRAIN:
+			return add_clouds(x, y, z, generate_terrain(x, y, z, p_accuracy, p_spacing, r_material), p_accuracy, p_spacing, r_material);
+		case WORLD_CLOUDS:
+			return generate_clouds(x, y, z, p_accuracy, p_spacing, r_material);
+		case WORLD_CAVES:
+			return generate_caves(x, y, z, p_accuracy, p_spacing, r_material);
+		default:
+			return generate_islands(x, y, z, p_octaves, p_accuracy, p_spacing, r_material);
 	}
-	return generate_islands(x, y, z, p_octaves, p_accuracy, p_spacing, r_material);
 }
 
 float VoxelWorld::generate_islands(int x, int y, int z, int p_octaves, float p_accuracy, int p_spacing, MaterialId *r_material) const {
@@ -346,13 +376,14 @@ float VoxelWorld::generate_islands(int x, int y, int z, int p_octaves, float p_a
 			// the cone. Air takes the material of the surface it faces.
 			const float spacing = (float)p_spacing;
 			const bool top = q.y > -(settings.detail + 3.0f + spacing);
-			const float skin = std::max(1.5f, 0.9f * spacing), soil = std::max(4.5f, 1.8f * spacing);
-			*r_material = !top ? MAT_STONE : (best < skin ? MAT_GRASS : (best < soil ? MAT_DIRT : MAT_STONE));
+			const float skin = std::max(1.5f, 0.9f * spacing), soil = std::max(settings.soil_depth * 1.125f, 1.8f * spacing);
+			const MaterialId rock = (MaterialId)settings.rock_at((float)y);
+			*r_material = !top ? rock : (best < skin ? (MaterialId)settings.surface_material : (best < soil ? (MaterialId)settings.soil_material : rock));
 		}
 		return best;
 	}
 	if (r_material != nullptr) {
-		*r_material = MAT_STONE;
+		*r_material = (MaterialId)settings.rock_at((float)y);
 	}
 	return best;
 }
@@ -371,15 +402,10 @@ float VoxelWorld::generate_islands(int x, int y, int z, int p_octaves, float p_a
 
 namespace {
 
-constexpr float OVERHANG = 4.0f; // voxels the 3D noise moves the surface, at most
-constexpr float OVERHANG_FREQUENCY = 1.0f / 24.0f;
-// The 3D noise changes up to ~2.2 per lattice unit; dividing by this keeps
-// the density from changing faster than distance.
-constexpr float OVERHANG_LIPSCHITZ = 1.0f + OVERHANG * OVERHANG_FREQUENCY * 2.2f;
-constexpr float CAVE_FREQUENCY = 1.0f / 40.0f;
-constexpr float CAVE_WIDTH = 0.085f; // tunnels where both cave fields are within this of 0
-constexpr float CAVE_DEPTH = 90.0f; // tunnels run no deeper than this below the ground
-constexpr float SAND_BELOW = 2.0f; // ground lower than this above sea level is sand (beaches, sea floor)
+// (The overhang and tunnels are tuned per world: IslandSettings overhang,
+// overhang_size, cave_size, cave_width, cave_depth. The 3D noise changes up
+// to ~2.2 per lattice unit; dividing by overhang_lipschitz() keeps the
+// density from changing faster than distance.)
 
 float smooth01(float a, float b, float x) {
 	const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
@@ -407,56 +433,139 @@ float VoxelWorld::tiled_noise(const PerlinNoise &p_noise, float p_x, float p_y, 
 }
 
 float VoxelWorld::terrain_top() const {
-	return 6.0f + settings.terrain_height * 2.9f + OVERHANG;
+	return 6.0f + settings.terrain_height * settings.shape_peak() + settings.overhang + settings.terrace_height;
 }
 
 float VoxelWorld::terrain_bottom() const {
-	return 6.0f - settings.terrain_height * (settings.terrain_version >= 2 ? 1.4f + SEA_BASIN : 1.4f) - OVERHANG;
+	return 6.0f - settings.terrain_height * (settings.terrain_version >= 2 ? settings.shape_dip() + settings.sea_depth : settings.shape_dip()) - settings.overhang - settings.terrace_height;
+}
+
+float VoxelWorld::terrace(float p_height) const {
+	const float T = settings.terrace_height;
+	if (T <= 0.0f) {
+		return p_height;
+	}
+	// Flat for terrace_sharpness of each step, then a smooth rise to the next.
+	const float u = p_height / T;
+	const float i = std::floor(u);
+	const float sharp = settings.terrace_sharpness;
+	float r = std::clamp((u - i - sharp) / (1.0f - sharp), 0.0f, 1.0f);
+	r = r * r * (3.0f - 2.0f * r);
+	return (i + r) * T;
 }
 
 float VoxelWorld::terrain_base_height(float fx, float fz) const {
+	return terrace(terrain_raw_height(fx, fz));
+}
+
+float VoxelWorld::terrace_steepest(const TerrainColumn &p_column, float p_down, float p_up) const {
+	const float T = settings.terrace_height;
+	const float sharp = settings.terrace_sharpness;
+	// terrace()'s slope for its input: 0 on the flats, up to 1.5 / (1 - sharp)
+	// mid-riser; times the raw height's own slope. The most over raw heights
+	// from p_down below the column's to p_up above it.
+	const float u0 = (p_column.raw - p_down) / T, u1 = (p_column.raw + p_up) / T;
+	const float peak = 1.5f / (1.0f - sharp);
+	const float p = std::floor(u0) + sharp + 0.5f * (1.0f - sharp); // a riser's middle
+	float most;
+	if (u1 - u0 >= 1.0f || (p >= u0 && p <= u1) || (p + 1.0f >= u0 && p + 1.0f <= u1)) {
+		most = peak;
+	} else {
+		// No riser's middle in reach: the most is at an end.
+		const float t0 = std::clamp((u0 - std::floor(u0) - sharp) / (1.0f - sharp), 0.0f, 1.0f);
+		const float t1 = std::clamp((u1 - std::floor(u1) - sharp) / (1.0f - sharp), 0.0f, 1.0f);
+		most = std::max(6.0f * t0 * (1.0f - t0), 6.0f * t1 * (1.0f - t1)) / (1.0f - sharp);
+	}
+	return std::max(p_column.slope, p_column.raw_slope * most);
+}
+
+float VoxelWorld::terrace_safety(const TerrainColumn &p_column, float p_base, float p_reach) const {
+	// p_base: the column's distance estimate (its height difference over
+	// sqrt(1 + slope^2)), < 0 in the air. Only ground higher than the
+	// column's can be nearer than that to a point in the air (lower ground,
+	// to one inside it), and on the terraces that's up (down) the next riser.
+	const float e = std::abs(p_base);
+	if (e <= 0.0f) {
+		return 1.0f;
+	}
+	const bool air = p_base < 0.0f;
+	const float T = settings.terrace_height, sharp = settings.terrace_sharpness;
+	// At least: the column's height difference over the steepest the ground
+	// gets that way within reach (the raw height moves ~raw_slope a voxel).
+	const float w = p_reach * p_column.raw_slope + 1.0f;
+	const float S = terrace_steepest(p_column, air ? 0.0f : w, air ? w : 0.0f);
+	float bound = e * std::sqrt(1.0f + p_column.slope * p_column.slope) / std::sqrt(1.0f + S * S);
+	const float u = p_column.raw / T, i = std::floor(u), f = u - i;
+	if (f < sharp) {
+		// On a flat: the next riser that way is at least this far sideways.
+		const float gap = (air ? i + sharp - u : f) * T; // in raw height
+		bound = std::max(bound, gap / (p_column.raw_slope * 1.25f + 0.05f));
+	}
+	return std::min(1.0f, bound / e);
+}
+
+float VoxelWorld::terrain_raw_height(float fx, float fz) const {
 	const float S = settings.terrain_scale, H = settings.terrain_height;
-	const float continent = tiled_fbm(fx, fz, S * 4.0f, 3, 0.0f);
-	const float hills = tiled_fbm(fx, fz, S, 5, 101.0f);
-	const float mountains = smooth01(-0.1f, 0.35f, tiled_fbm(fx, fz, S * 2.0f, 2, -63.0f));
-	const float ridge = 1.0f - std::abs(tiled_fbm(fx, fz, S * 0.75f, 4, 5.0f));
-	float h = 6.0f + H * (0.6f * continent + 0.45f * hills + mountains * (1.8f * ridge * ridge - 0.3f));
+	const IslandSettings &s = settings;
+	if (s.warp_amount > 0.0f) {
+		// Swirled sideways: the ground of a nearby spot.
+		const float wx = tiled_fbm(fx, fz, s.warp_size, 3, 211.0f) * s.warp_amount;
+		const float wz = tiled_fbm(fx, fz, s.warp_size, 3, -157.0f) * s.warp_amount;
+		fx += wx;
+		fz += wz;
+	}
+	const float continent = tiled_fbm(fx, fz, S * s.continent_size, 3, 0.0f);
+	const float hills = tiled_fbm(fx, fz, S * s.hills_size, 5, 101.0f);
+	const float mountains = smooth01(-0.1f, 0.35f, tiled_fbm(fx, fz, S * s.mountain_size, 2, -63.0f));
+	const float ridge = 1.0f - std::abs(tiled_fbm(fx, fz, S * s.ridge_size, 4, 5.0f));
+	float h = 6.0f + H * (s.continent_amount * continent + s.hills_amount * hills + mountains * (s.mountain_amount * ridge * ridge - s.mountain_dip()));
 	if (settings.terrain_version >= 2) {
 		// Where the continents dip, the ground sinks into deep basins: the
 		// seas (filled to sea_level by the renderer).
-		h -= H * SEA_BASIN * smooth01(-0.05f, -0.35f, continent);
+		h -= H * s.sea_depth * smooth01(-0.05f, -0.35f, continent);
 	}
 	return h;
 }
 
-void VoxelWorld::terrain_height(int x, int z, float &r_height, float &r_slope) const {
+void VoxelWorld::terrain_column(int x, int z, TerrainColumn &r_column) const {
 	// Columns repeat for every y: cache them (per thread), direct-mapped.
 	struct Entry {
 		const VoxelWorld *world = nullptr;
 		uint32_t version = 0;
 		int x = 0, z = 0;
-		float height = 0.0f, slope = 0.0f;
+		TerrainColumn column;
 	};
 	constexpr int SLOTS = 4096;
 	thread_local Entry cache[SLOTS];
 	Entry &e = cache[((uint32_t)x * 73856093u ^ (uint32_t)z * 83492791u) & (SLOTS - 1)];
 	if (e.world == this && e.version == settings_version && e.x == x && e.z == z) {
-		r_height = e.height;
-		r_slope = e.slope;
+		r_column = e.column;
 		return;
 	}
-	auto height = [&](float fx, float fz) { return terrain_base_height(fx, fz); };
 	const float fx = (float)x, fz = (float)z;
-	e.height = height(fx, fz);
-	const float gx = (height(fx + 1.0f, fz) - height(fx - 1.0f, fz)) * 0.5f;
-	const float gz = (height(fx, fz + 1.0f) - height(fx, fz - 1.0f)) * 0.5f;
-	e.slope = std::sqrt(gx * gx + gz * gz);
+	const float r0 = terrain_raw_height(fx, fz);
+	const float rx1 = terrain_raw_height(fx + 1.0f, fz), rx0 = terrain_raw_height(fx - 1.0f, fz);
+	const float rz1 = terrain_raw_height(fx, fz + 1.0f), rz0 = terrain_raw_height(fx, fz - 1.0f);
+	TerrainColumn &c = e.column;
+	c.height = terrace(r0);
+	const float gx = (terrace(rx1) - terrace(rx0)) * 0.5f;
+	const float gz = (terrace(rz1) - terrace(rz0)) * 0.5f;
+	c.slope = std::sqrt(gx * gx + gz * gz);
+	c.raw = r0;
+	const float rgx = (rx1 - rx0) * 0.5f, rgz = (rz1 - rz0) * 0.5f;
+	c.raw_slope = std::sqrt(rgx * rgx + rgz * rgz);
 	e.world = this;
 	e.version = settings_version;
 	e.x = x;
 	e.z = z;
-	r_height = e.height;
-	r_slope = e.slope;
+	r_column = c;
+}
+
+void VoxelWorld::terrain_height(int x, int z, float &r_height, float &r_slope) const {
+	TerrainColumn c;
+	terrain_column(x, z, c);
+	r_height = c.height;
+	r_slope = c.slope;
 }
 
 float VoxelWorld::generate_terrain(int x, int y, int z, float p_accuracy, int p_spacing, MaterialId *r_material) const {
@@ -465,49 +574,88 @@ float VoxelWorld::generate_terrain(int x, int y, int z, float p_accuracy, int p_
 	const float top = terrain_top();
 	if (fy > top + p_accuracy) {
 		if (r_material != nullptr) {
-			*r_material = MAT_GRASS;
+			*r_material = (MaterialId)settings.surface_material;
 		}
 		return -(fy - top);
 	}
 	// Far below the deepest tunnel: rock.
-	const float floor_y = terrain_bottom() - CAVE_DEPTH;
+	const float floor_y = terrain_bottom() - settings.cave_depth;
 	if (fy < floor_y - p_accuracy) {
 		if (r_material != nullptr) {
-			*r_material = MAT_STONE;
+			*r_material = (MaterialId)settings.rock_at(fy);
 		}
 		return floor_y - fy;
 	}
-	float h, slope;
-	terrain_height(x, z, h, slope);
-	return generate_terrain_at(x, y, z, h, slope, p_accuracy, p_spacing, r_material);
+	TerrainColumn column;
+	terrain_column(x, z, column);
+	return generate_terrain_at(x, y, z, column, p_accuracy, p_spacing, r_material);
 }
 
-float VoxelWorld::generate_terrain_at(int x, int y, int z, float h, float slope, float p_accuracy, int p_spacing, MaterialId *r_material) const {
+float VoxelWorld::generate_terrain_at(int x, int y, int z, const TerrainColumn &p_column, float p_accuracy, int p_spacing, MaterialId *r_material) const {
+	const float h = p_column.height, slope = p_column.slope;
 	const float fy = (float)y;
 	const float vertical = h - fy; // > 0 below the ground
 	float ground = vertical / std::sqrt(1.0f + slope * slope);
-	if (std::abs(ground) < p_accuracy + OVERHANG) {
-		ground += OVERHANG * tiled_noise(perlin, (float)x, (float)y, (float)z, 1.0f / OVERHANG_FREQUENCY, 1.0f);
-	} else {
-		ground += ground > 0.0f ? -OVERHANG : OVERHANG; // the nearest it could bring the surface
+	// (Faded out where too fine for the spacing: see detail_kept().)
+	const float overhang_amount = settings.overhang * detail_kept(settings.overhang_size, p_spacing);
+	float overhang = overhang_amount;
+	if (settings.terrace_height > 0.0f) {
+		// Bumps as big (up and down) as on the ground before its terraces:
+		// over the terraced slope they'd jump in size where a flat meets a
+		// riser (4x and more within a voxel or two), leaving thin shelves and
+		// fins sticking out of every step. So the risers stay clean walls.
+		overhang *= std::sqrt(1.0f + p_column.raw_slope * p_column.raw_slope) / std::sqrt(1.0f + slope * slope);
 	}
-	ground /= OVERHANG_LIPSCHITZ;
-	// Tunnels: only under the ground, and only where they can show (a
-	// spacing much wider than a tunnel would just make noise of them).
+	const float divisor = settings.overhang_divisor(overhang_amount);
+	// The same surface, but no farther than a riser within reach allows.
+	// (Risers only as far off as the point is from the ground: nearer it, the
+	// distance is its own, so the surface isn't drawn as if out at the
+	// nearest riser's distance.)
+	const float safety = settings.terrace_height > 0.0f ? terrace_safety(p_column, vertical / std::sqrt(1.0f + slope * slope), std::min(p_accuracy, std::abs(vertical) + 1.0f)) : 1.0f;
+	// The noise only where it can matter: past where even the nearest it
+	// could bring the surface is stored as just "far" (p_accuracy, after the
+	// divisor and the terraces' safety), that is taken instead. (Not merely
+	// past p_accuracy before them: then that bound, well within what's
+	// stored, jumped to the noise's value at the edge, and the jump drew as
+	// streaks and slivers in mid-air that came and went with the level.)
+	if ((std::abs(ground) - overhang) * safety < p_accuracy * divisor) {
+		ground += overhang * tiled_noise(perlin, (float)x, (float)y, (float)z, 1.0f / settings.overhang_frequency(), 1.0f);
+	} else {
+		ground += ground > 0.0f ? -overhang : overhang; // the nearest it could bring the surface
+	}
+	ground /= divisor;
+	const float surface = ground; // (for the materials)
+	ground *= safety;
+	// Tunnels: only under the ground, and only where they can show
+	// (caves_at()).
 	bool in_cave_rock = false;
-	if (settings.caves && p_spacing <= 4 && vertical > 3.0f && vertical < CAVE_DEPTH && ground > -p_accuracy) {
-		const float f = CAVE_FREQUENCY;
-		// Distance-like: the fields change up to ~2.2 * 1.5 * f per voxel.
-		const float per_unit = 1.0f / (2.2f * 1.5f * f);
-		// Narrowing to nothing near the surface and the bottom of their band.
-		const float narrowing = std::max(0.0f, 8.0f - (vertical - 3.0f)) + std::max(0.0f, 8.0f - (CAVE_DEPTH - vertical));
-		const float a = tiled_noise(perlin, (float)x, (float)y, (float)z, 1.0f / f, 1.5f);
-		// The tunnel is at least this far (whatever the second field), so
-		// when that alone keeps it from mattering (farther than the ground's
-		// surface, or than anything stored), skip the second field.
-		if ((std::abs(a) - CAVE_WIDTH) * per_unit + narrowing < std::min(ground, p_accuracy)) {
+	const float f = settings.cave_frequency();
+	// Distance-like: the fields change up to ~2.2 * 1.5 * f per voxel.
+	const float per_unit = 1.0f / (2.2f * 1.5f * f);
+	const bool coarse_caves = p_spacing > 4 && (float)p_spacing <= settings.cave_width * per_unit && settings.cave_entrances > 0.0f;
+	if (settings.caves && (p_spacing <= 4 || coarse_caves) && ground > -p_accuracy) {
+		// Narrowing to nothing within CAVE_SHELL of the surface (measured by
+		// the ground's own density, so the overhangs' bumps and the terraces
+		// count) and towards the bottom of their band. Smoothly: a cut-off
+		// (tunnels only so far below the column's height, as before) left a
+		// jump in the density there, which drew as shredded lids, holes that
+		// came and went with the detail level, and slivers in mid-air, and
+		// made the ground jitter underfoot. Except where they open out
+		// (cave_entrances).
+		float open = 0.0f;
+		if (settings.cave_entrances > 0.0f && (coarse_caves || ground < settings.cave_open_reach(per_unit, p_spacing))) {
+			const float size = settings.cave_entrance_size();
+			open = settings.cave_open(tiled_noise(perlin_caves, (float)x, 0.37f * size, (float)z, size, 1.0f));
+		}
+		const float narrowing = settings.cave_narrowing(ground, vertical, per_unit, open, p_spacing);
+		// The tunnel is at least this far (whatever the fields), so when that
+		// keeps it from mattering (farther than the ground's surface, or than
+		// anything stored), skip them.
+		const float least = std::min(ground, p_accuracy);
+		const float a = settings.caves_at(p_spacing, per_unit, open) && -settings.cave_width * per_unit + narrowing < least ? tiled_noise(perlin, (float)x, (float)y, (float)z, 1.0f / f, 1.5f) : 1.0f;
+		if ((std::abs(a) - settings.cave_width) * per_unit + narrowing < least) {
 			const float b = tiled_noise(perlin_caves, (float)x, (float)y, (float)z, 1.0f / f, 1.5f);
-			const float cave = (std::sqrt(a * a + b * b) - CAVE_WIDTH) * per_unit + narrowing;
+			const float cave = (std::sqrt(a * a + b * b) - settings.cave_width) * per_unit + narrowing;
 			if (cave < ground) {
 				ground = cave;
 				in_cave_rock = true;
@@ -517,22 +665,207 @@ float VoxelWorld::generate_terrain_at(int x, int y, int z, float h, float slope,
 	const float density = ground;
 	if (r_material != nullptr) {
 		const float spacing = (float)p_spacing;
-		const bool low = h < settings.sea_level + SAND_BELOW;
+		const bool low = h < settings.sea_level + settings.shore_height;
+		const float cliff = settings.cliff_slope();
+		const bool steep = cliff >= 0.0f && slope > cliff;
+		const MaterialId shore = (MaterialId)settings.shore_material;
+		const MaterialId top_material = steep ? (MaterialId)settings.cliff_material : (MaterialId)settings.surface_material;
+		const MaterialId soil_material = steep ? (MaterialId)settings.cliff_material : (MaterialId)settings.soil_material;
 		MaterialId m;
 		if (in_cave_rock) {
-			m = MAT_STONE; // tunnel walls
-		} else if (ground < std::max(1.2f, spacing)) {
+			m = (MaterialId)settings.rock_at(fy); // tunnel walls
+		} else if (surface < std::max(1.2f, spacing)) {
 			// The top (and the air above it). Measured from the surface
 			// itself, which the overhang noise moves away from `h`.
-			m = low ? MAT_SAND : MAT_GRASS;
-		} else if (ground < std::max(4.0f, 2.0f * spacing)) {
-			m = low ? MAT_SAND : MAT_DIRT;
+			m = low ? shore : top_material;
+		} else if (surface < std::max(settings.soil_depth, 2.0f * spacing)) {
+			m = low ? shore : soil_material;
 		} else {
-			m = MAT_STONE;
+			m = (MaterialId)settings.rock_at(fy);
 		}
 		*r_material = m;
 	}
 	return density;
+}
+
+// --- Cloud lands -----------------------------------------------------------------
+//
+// Each layer: a 2D cover field; where it passes the threshold a cloud rises
+// above the layer's base (cloud_amplitude() per unit of cover past it) and,
+// less, hangs below it (cloud_flatness: flat undersides). 3D noise near the
+// surface billows it (less underneath, as flatness has it). Distance-like
+// as the terrain is: the vertical distance to the top (underside) over
+// sqrt(1 + slope^2) of the top's (underside's) slope, the puffs allowed for
+// by cloud_lipschitz(), and nothing past clouds_top() / clouds_bottom().
+// Grass over soil on the tops, rock underneath; the layers are unioned.
+
+float VoxelWorld::cloud_cover(float p_x, float p_z, int p_layer) const {
+	return tiled_fbm(p_x, p_z, settings.cloud_size, 4, 37.0f + 53.0f * (float)p_layer);
+}
+
+void VoxelWorld::cloud_column(int x, int z, CloudColumn &r_column) const {
+	struct Entry {
+		const VoxelWorld *world = nullptr;
+		uint32_t version = 0;
+		int x = 0, z = 0;
+		CloudColumn column;
+	};
+	constexpr int SLOTS = 1024;
+	thread_local Entry cache[SLOTS];
+	Entry &e = cache[((uint32_t)x * 73856093u ^ (uint32_t)z * 83492791u) & (SLOTS - 1)];
+	if (e.world == this && e.version == settings_version && e.x == x && e.z == z) {
+		r_column = e.column;
+		return;
+	}
+	const float fx = (float)x, fz = (float)z;
+	const IslandSettings &st = settings;
+	for (int l = 0; l < st.cloud_layers; l++) {
+		e.column.height[l] = st.cloud_height(cloud_cover(fx, fz, l));
+		const float gx = (st.cloud_height(cloud_cover(fx + 1.0f, fz, l)) - st.cloud_height(cloud_cover(fx - 1.0f, fz, l))) * 0.5f;
+		const float gz = (st.cloud_height(cloud_cover(fx, fz + 1.0f, l)) - st.cloud_height(cloud_cover(fx, fz - 1.0f, l))) * 0.5f;
+		e.column.slope[l] = std::sqrt(gx * gx + gz * gz);
+	}
+	e.world = this;
+	e.version = settings_version;
+	e.x = x;
+	e.z = z;
+	r_column = e.column;
+}
+
+float VoxelWorld::generate_clouds(int x, int y, int z, float p_accuracy, int p_spacing, MaterialId *r_material) const {
+	const IslandSettings &s = settings;
+	const float fy = (float)y;
+	const float top = s.clouds_top(), bottom = s.clouds_bottom();
+	if (fy > top + p_accuracy || fy < bottom - p_accuracy) {
+		if (r_material != nullptr) {
+			*r_material = (MaterialId)s.surface_material;
+		}
+		return fy > top ? -(fy - top) : -(bottom - fy);
+	}
+	CloudColumn column;
+	cloud_column(x, z, column);
+	// (The puffs faded out where too fine for the spacing: see detail_kept().)
+	const float puff = s.cloud_puffiness * detail_kept(s.cloud_puff_size, p_spacing);
+	const float flat = s.cloud_flatness, lipschitz = s.cloud_divisor(puff);
+	float best = -1e30f;
+	bool best_under = false; // nearer its underside than its top
+	for (int l = 0; l < s.cloud_layers; l++) {
+		const float base = s.cloud_altitude + (float)l * s.cloud_layer_gap;
+		const float h = column.height[l];
+		// The top and the underside, each over its own slope (the underside's
+		// is the top's times 1 - flatness: over the top's, noise on a flat
+		// underside would hang down in long spikes wherever the top is steep).
+		const float slope = column.slope[l], under_slope = slope * (1.0f - flat);
+		const float d_top = (base + h - fy) / std::sqrt(1.0f + slope * slope);
+		const float d_under = (fy - (base - h * (1.0f - flat))) / std::sqrt(1.0f + under_slope * under_slope);
+		float d = std::min(d_top, d_under);
+		if (puff > 0.0f) {
+			// (The noise wherever it can matter after the divisor: as the
+			// overhangs in generate_terrain_at(), so there's no jump.)
+			if (std::abs(d) - puff < p_accuracy * lipschitz) {
+				const float under = std::clamp((fy - base) * 0.125f + 0.5f, 0.0f, 1.0f);
+				const float weight = 1.0f + (under - 1.0f) * flat;
+				d += puff * weight * tiled_noise(perlin_caves, (float)x, (float)y, (float)z, s.cloud_puff_size, 1.0f);
+			} else {
+				d += d > 0.0f ? -puff : puff;
+			}
+		}
+		d /= lipschitz;
+		if (d > best) {
+			best = d;
+			best_under = d_under < d_top;
+		}
+	}
+	// Nothing past the layers' bounds (as the shortcut above has it, and the
+	// chunks it leaves out), so nothing's cut off where they start.
+	best = std::min(best, std::min(top - fy, fy - bottom));
+	if (r_material != nullptr) {
+		const float spacing = (float)p_spacing;
+		MaterialId m;
+		if (best_under) {
+			m = (MaterialId)s.rock_at(fy); // the underside
+		} else if (best < std::max(1.2f, spacing)) {
+			m = (MaterialId)s.surface_material;
+		} else if (best < std::max(s.soil_depth, 2.0f * spacing)) {
+			m = (MaterialId)s.soil_material;
+		} else {
+			m = (MaterialId)s.rock_at(fy);
+		}
+		*r_material = m;
+	}
+	return best;
+}
+
+float VoxelWorld::add_clouds(int x, int y, int z, float p_density, float p_accuracy, int p_spacing, MaterialId *r_material) const {
+	if (!settings.clouds_on() || p_density >= p_accuracy) {
+		return p_density;
+	}
+	MaterialId m;
+	const float c = generate_clouds(x, y, z, p_accuracy, p_spacing, r_material != nullptr ? &m : nullptr);
+	if (c > p_density) {
+		if (r_material != nullptr) {
+			*r_material = m;
+		}
+		return c;
+	}
+	return p_density;
+}
+
+// --- Caves world --------------------------------------------------------------------
+//
+// Rock everywhere but where a 3D field (two octaves, squashed by
+// cavern_stretch) passes cavern_threshold(): caverns, joined by the terrain's
+// tunnels. Floors (open above, rock below) get the surface and soil.
+
+float VoxelWorld::cavern_field(int x, int y, int z) const {
+	const IslandSettings &s = settings;
+	const float stretch = 1.0f / s.cavern_stretch;
+	return (tiled_noise(perlin, (float)x, (float)y, (float)z, s.cavern_size, stretch) +
+				   0.5f * tiled_noise(perlin_caves, (float)x, (float)y, (float)z, s.cavern_size * 0.5f, stretch)) *
+			(1.0f / 1.5f);
+}
+
+float VoxelWorld::tunnels(int x, int y, int z, float p_far) const {
+	const float f = settings.cave_frequency();
+	const float per_unit = 1.0f / (2.2f * 1.5f * f);
+	const float a = tiled_noise(perlin, (float)x, (float)y, (float)z, 1.0f / f, 1.5f);
+	if ((std::abs(a) - settings.cave_width) * per_unit >= p_far) {
+		return p_far;
+	}
+	const float b = tiled_noise(perlin_caves, (float)x, (float)y, (float)z, 1.0f / f, 1.5f);
+	return std::min((std::sqrt(a * a + b * b) - settings.cave_width) * per_unit, p_far);
+}
+
+float VoxelWorld::generate_caves(int x, int y, int z, float p_accuracy, int p_spacing, MaterialId *r_material) const {
+	const IslandSettings &s = settings;
+	// The field changes up to ~2.2 per lattice unit an octave (the second's
+	// lattice twice as fine, half as strong), faster vertically when squashed.
+	const float per_voxel = (2.2f + 2.2f) / 1.5f * std::max(1.0f, 1.0f / s.cavern_stretch) / s.cavern_size;
+	const float threshold = s.cavern_threshold();
+	auto cavern = [&](int py) { return (threshold - cavern_field(x, py, z)) / per_voxel; };
+	float d = cavern(y);
+	bool tunnel = false;
+	if (s.caves && p_spacing <= 4 && d > -p_accuracy) {
+		const float t = tunnels(x, y, z, std::min(d, p_accuracy));
+		if (t < d) {
+			d = t;
+			tunnel = true;
+		}
+	}
+	if (r_material != nullptr) {
+		const float spacing = (float)p_spacing;
+		const float soil = std::max(s.soil_depth, 2.0f * spacing);
+		MaterialId m = (MaterialId)s.rock_at((float)y);
+		if (!tunnel && d < soil && d > -soil) {
+			// A floor: open a little above, rock a little below.
+			const int up = (int)std::ceil(soil) + 1;
+			if (cavern(y + up) < 0.0f && cavern(y - 2) > 0.0f) {
+				m = d < std::max(1.2f, spacing) ? (MaterialId)s.surface_material : (MaterialId)s.soil_material;
+			}
+		}
+		*r_material = m;
+	}
+	return d;
 }
 
 int VoxelWorld::octaves_for_scale(int p_scale) const {
@@ -546,6 +879,87 @@ int VoxelWorld::octaves_for_scale(int p_scale) const {
 }
 
 bool VoxelWorld::find_island(const Vector3 &p_near, Vector3 &r_top) const {
+	if (settings.world_type == WORLD_CLOUDS) {
+		// The nearest good thick cloud of the lowest layer, by columns
+		// spiralling out (its top, at the middle of the column).
+		const int x0 = (int)std::floor(p_near.x), z0 = (int)std::floor(p_near.z);
+		const float want = settings.cloud_thickness * 0.6f;
+		for (int ring = 0; ring <= 64; ring++) {
+			for (int k = -ring; k <= ring; k++) {
+				for (int side = 0; side < 4; side++) {
+					const int dx = side == 0 ? k : side == 1 ? ring : side == 2 ? -k : -ring;
+					const int dz = side == 0 ? -ring : side == 1 ? k : side == 2 ? ring : -k;
+					if (ring > 0 && std::abs(k) == ring && side > 1) {
+						continue; // (corners once)
+					}
+					const int x = x0 + dx * 16, z = z0 + dz * 16;
+					CloudColumn column;
+					cloud_column(wrap_xz(x), wrap_xz(z), column);
+					if (column.height[0] > want) {
+						r_top = Vector3((float)x, settings.cloud_altitude + column.height[0], (float)z);
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+	if (settings.world_type == WORLD_CAVES) {
+		// Open air over a floor, nearest the point first.
+		constexpr int CAVE_HEADROOM = 56; // (the game's player is 40 tall)
+		const int x0 = (int)std::floor(p_near.x), y0 = (int)std::floor(p_near.y), z0 = (int)std::floor(p_near.z);
+		// Failing that (caves too tight, or too open to have floors): the
+		// floor with the most air over it.
+		int roomiest = 0;
+		Vector3 fallback;
+		for (int ring = 0; ring <= 24; ring++) {
+			if (roomiest > 0 && ring > 6) {
+				break;
+			}
+			for (int dz = -ring; dz <= ring; dz++) {
+				for (int dx = -ring; dx <= ring; dx++) {
+					if (std::max(std::abs(dx), std::abs(dz)) != ring) {
+						continue;
+					}
+					const int x = wrap_xz(x0 + dx * 12), z = wrap_xz(z0 + dz * 12);
+					// Down the column once (400 voxels each way): every floor
+					// (open air over rock) with CAVE_HEADROOM open over it,
+					// keeping the nearest.
+					const int top = std::min(y0 + 400, y_max() - 9), bottom = std::max(y0 - 400, y_min() + 2);
+					int open = 0; // air voxels in a row above y
+					int found = (1 << 30);
+					for (int y = top; y >= bottom; y--) {
+						if (generate_ground(x, y, z, settings.octaves, DENSITY_CLAMP, 1) <= 0.0f) {
+							open++;
+							continue;
+						}
+						const int f = y + 1; // the floor: the lowest air
+						bool room = open > CAVE_HEADROOM;
+						for (int h = 8; room && h <= CAVE_HEADROOM - 8; h += 4) {
+							room = generate_ground(x, f + h, z, settings.octaves, DENSITY_CLAMP, 1) < -6.0f; // (not just a crack)
+						}
+						if (room && std::abs(f - y0) < std::abs(found - y0)) {
+							found = f;
+						}
+						if (open > roomiest) {
+							roomiest = open;
+							fallback = Vector3((float)(x0 + dx * 12), (float)f, (float)(z0 + dz * 12));
+						}
+						open = 0;
+					}
+					if (found != (1 << 30)) {
+						r_top = Vector3((float)(x0 + dx * 12), (float)found, (float)(z0 + dz * 12));
+						return true;
+					}
+				}
+			}
+		}
+		if (roomiest > 0) {
+			r_top = fallback;
+			return true;
+		}
+		return false;
+	}
 	if (settings.world_type == WORLD_TERRAIN) {
 		const int x = (int)std::floor(p_near.x), z = (int)std::floor(p_near.z);
 		float h, slope;
@@ -600,8 +1014,19 @@ VoxelWorld::Chunk *VoxelWorld::chunk_at(const Vector3i &p_chunk) {
 }
 
 bool VoxelWorld::uniform_chunk(const Vector3i &p_chunk, int8_t &r_density, MaterialId &r_material) const {
-	if (settings.world_type == WORLD_TERRAIN) {
+	if (settings.world_type == WORLD_TERRAIN || settings.world_type == WORLD_CAVES) {
 		return false; // see generate_terrain_column()
+	}
+	if (settings.world_type == WORLD_CLOUDS) {
+		// Above or below every cloud: sky.
+		const float y0 = (float)(p_chunk.y * CHUNK), y1 = y0 + CHUNK - 1;
+		const float pad = DENSITY_CLAMP + 1.0f;
+		if ((y0 > settings.clouds_top() + pad || y1 < settings.clouds_bottom() - pad) && !features_touch_chunk(p_chunk, DENSITY_CLAMP + 1.0f)) {
+			r_density = -DENSITY_LIMIT;
+			r_material = MAT_STONE;
+			return true;
+		}
+		return false;
 	}
 	// Islands: the generator's distance is a lower bound on the true one
 	// (nearly: the rocky noise can reach a little past `detail`), so if the
@@ -665,33 +1090,39 @@ void VoxelWorld::column_info(int p_cx, int p_cz, ColumnInfo &r_info) const {
 	// generate().
 	constexpr int N = CHUNK + 2;
 	const int bx = p_cx * CHUNK, bz = p_cz * CHUNK; // wrapped: 0 .. world_size - 1
-	float grid[N * N];
+	float raws[N * N], grid[N * N];
 	for (int j = 0; j < N; j++) {
 		for (int i = 0; i < N; i++) {
 			// Corners aren't needed.
-			grid[j * N + i] = (i == 0 || i == N - 1) && (j == 0 || j == N - 1) ? 0.0f : terrain_base_height((float)(bx + i - 1), (float)(bz + j - 1));
+			raws[j * N + i] = (i == 0 || i == N - 1) && (j == 0 || j == N - 1) ? 0.0f : terrain_raw_height((float)(bx + i - 1), (float)(bz + j - 1));
+			grid[j * N + i] = terrace(raws[j * N + i]);
 		}
 	}
-	r_info.heights.resize((size_t)CHUNK * CHUNK);
-	r_info.slopes.resize((size_t)CHUNK * CHUNK);
+	r_info.columns.resize((size_t)CHUNK * CHUNK);
 	r_info.low = 1e30f;
 	r_info.high = -1e30f;
 	r_info.steepest = 0.0f;
 	for (int j = 0; j < CHUNK; j++) {
 		for (int i = 0; i < CHUNK; i++) {
 			auto g = [&](int di, int dj) { return grid[(j + 1 + dj) * N + (i + 1 + di)]; };
+			auto r = [&](int di, int dj) { return raws[(j + 1 + dj) * N + (i + 1 + di)]; };
 			const float gx = (g(1, 0) - g(-1, 0)) * 0.5f;
 			const float gz = (g(0, 1) - g(0, -1)) * 0.5f;
 			const float h = g(0, 0), slope = std::sqrt(gx * gx + gz * gz);
-			r_info.heights[(size_t)j * CHUNK + i] = h;
-			r_info.slopes[(size_t)j * CHUNK + i] = slope;
+			TerrainColumn &c = r_info.columns[(size_t)j * CHUNK + i];
+			c.height = h;
+			c.slope = slope;
+			c.raw = r(0, 0);
+			const float rgx = (r(1, 0) - r(-1, 0)) * 0.5f, rgz = (r(0, 1) - r(0, -1)) * 0.5f;
+			c.raw_slope = std::sqrt(rgx * rgx + rgz * rgz);
 			// The column's range takes in the neighbours too (edge points
 			// look one voxel beyond).
 			for (float v : { h, g(1, 0), g(-1, 0), g(0, 1), g(0, -1) }) {
 				r_info.low = std::min(r_info.low, v);
 				r_info.high = std::max(r_info.high, v);
 			}
-			r_info.steepest = std::max(r_info.steepest, slope);
+			// (Distances shrunk by terrace_safety(): as if this steep.)
+			r_info.steepest = std::max(r_info.steepest, settings.terrace_height > 0.0f ? terrace_steepest(c, DENSITY_CLAMP * c.raw_slope + 1.0f, DENSITY_CLAMP * c.raw_slope + 1.0f) : slope);
 		}
 	}
 }
@@ -710,35 +1141,35 @@ const VoxelWorld::ColumnInfo &VoxelWorld::cached_column_info(int p_cx, int p_cz)
 	return info;
 }
 
-int8_t VoxelWorld::terrain_point(int x, int y, int z, float h, float slope, MaterialId *r_material) const {
-	return quantize_density(terrain_value(x, y, z, h, slope, r_material));
+int8_t VoxelWorld::terrain_point(int x, int y, int z, const TerrainColumn &p_column, MaterialId *r_material) const {
+	return quantize_density(terrain_value(x, y, z, p_column, r_material));
 }
 
-float VoxelWorld::terrain_value(int x, int y, int z, float h, float slope, MaterialId *r_material) const {
+float VoxelWorld::terrain_value(int x, int y, int z, const TerrainColumn &p_column, MaterialId *r_material) const {
 	// As generate_ground() for a point of the world (x and z wrapped, y
 	// within the limits) whose column's height is known.
 	const float fy = (float)y;
-	const float top = terrain_top(), floor_y = terrain_bottom() - CAVE_DEPTH;
+	const float top = terrain_top(), floor_y = terrain_bottom() - settings.cave_depth;
 	float d;
 	if (fy > top + DENSITY_CLAMP) {
-		*r_material = MAT_GRASS;
+		*r_material = (MaterialId)settings.surface_material;
 		d = -(fy - top);
 	} else if (fy < floor_y - DENSITY_CLAMP) {
-		*r_material = MAT_STONE;
+		*r_material = (MaterialId)settings.rock_at(fy);
 		d = floor_y - fy;
 	} else {
-		d = generate_terrain_at(x, y, z, h, slope, DENSITY_CLAMP, 1, r_material);
+		d = generate_terrain_at(x, y, z, p_column, DENSITY_CLAMP, 1, r_material);
 	}
-	return d;
+	return add_clouds(x, y, z, d, DENSITY_CLAMP, 1, r_material);
 }
 
 void VoxelWorld::generate_terrain_chunk(const Vector3i &p_chunk, const ColumnInfo &p_info, Chunk &r_chunk) const {
 	r_chunk = Chunk();
-	// generate_terrain_at(): ((h - y) / sqrt(1 + slope^2) +- OVERHANG) /
-	// OVERHANG_LIPSCHITZ, stored clamped to DENSITY_CLAMP: every point of a
+	// generate_terrain_at(): ((h - y) / sqrt(1 + slope^2) +- overhang) /
+	// overhang_lipschitz(), stored clamped to DENSITY_CLAMP: every point of a
 	// chunk this far above (below) the ground is clamped sky (rock).
-	const float clamped = (DENSITY_CLAMP * OVERHANG_LIPSCHITZ + OVERHANG) * std::sqrt(1.0f + p_info.steepest * p_info.steepest) + 1.0f;
-	const float deep = std::max(clamped + 4.0f, settings.caves ? CAVE_DEPTH + 1.0f : 0.0f);
+	const float clamped = (DENSITY_CLAMP * settings.overhang_lipschitz() + settings.overhang) * std::sqrt(1.0f + p_info.steepest * p_info.steepest) + 1.0f;
+	const float deep = std::max(clamped + 4.0f, settings.caves ? settings.cave_depth + 1.0f : 0.0f);
 	const float y0 = (float)(p_chunk.y * CHUNK), y1 = y0 + CHUNK - 1;
 	// Features reaching into it: unioned in at each point (as generate()).
 	thread_local std::vector<std::pair<const FeatureInstance *, Vector3>> near;
@@ -749,7 +1180,9 @@ void VoxelWorld::generate_terrain_chunk(const Vector3i &p_chunk, const ColumnInf
 			near.emplace_back(&p_instance, p_shift);
 		});
 	}
-	if (y0 > p_info.high + clamped && near.empty()) {
+	// (Clouds over the ground: the chunk may reach them.)
+	const bool clouds = settings.clouds_on() && y1 >= settings.clouds_bottom() - DENSITY_CLAMP - 1.0f && y0 <= settings.clouds_top() + DENSITY_CLAMP + 1.0f;
+	if (y0 > p_info.high + clamped && near.empty() && !clouds) {
 		r_chunk.uniform_density = -DENSITY_LIMIT; // sky
 		r_chunk.uniform_material = MAT_STONE; // (as store_chunk() makes far air)
 		return;
@@ -769,7 +1202,7 @@ void VoxelWorld::generate_terrain_chunk(const Vector3i &p_chunk, const ColumnInf
 		for (int y = 0; y < CHUNK; y++) {
 			for (int x = 0; x < CHUNK; x++, n++) {
 				const size_t c = (size_t)z * CHUNK + x;
-				float d = terrain_value(o.x + x, o.y + y, o.z + z, p_info.heights[c], p_info.slopes[c], &materials[n]);
+				float d = terrain_value(o.x + x, o.y + y, o.z + z, p_info.columns[c], &materials[n]);
 				if (!near.empty() && d < DENSITY_CLAMP) {
 					const Vector3 p((float)(o.x + x), (float)(o.y + y), (float)(o.z + z));
 					for (const auto &[instance, shift] : near) {
@@ -871,7 +1304,11 @@ const VoxelWorld::FeatureRegion &VoxelWorld::feature_region(const Vector3i &p_ke
 }
 
 void VoxelWorld::plan_features(const Vector3i &p_key, FeatureRegion &r_region) const {
-	const bool terrain = settings.world_type == WORLD_TERRAIN;
+	if (settings.world_type == WORLD_CAVES) {
+		return; // (no tops to grow on)
+	}
+	// Ground and clouds worlds: square regions over the whole world.
+	const bool terrain = settings.world_type != WORLD_ISLANDS;
 	Island island;
 	if (!terrain && !island_in_cell(p_key, island)) {
 		return;
@@ -895,8 +1332,8 @@ void VoxelWorld::plan_features(const Vector3i &p_key, FeatureRegion &r_region) c
 			if (terrain) {
 				x = (p_key.x + u) * G;
 				z = (p_key.z + v) * G;
-				top = terrain_top();
-				bottom = terrain_bottom();
+				top = settings.world_type == WORLD_CLOUDS ? settings.clouds_top() : terrain_top();
+				bottom = settings.world_type == WORLD_CLOUDS ? settings.clouds_bottom() : terrain_bottom();
 			} else {
 				const float r = island.radius * 0.95f * std::sqrt(u), a = v * (float)Math_TAU;
 				x = island.centre.x + r * std::cos(a);
@@ -912,7 +1349,7 @@ void VoxelWorld::plan_features(const Vector3i &p_key, FeatureRegion &r_region) c
 			if (!def.grows_on.empty() && std::find(def.grows_on.begin(), def.grows_on.end(), material) == def.grows_on.end()) {
 				continue;
 			}
-			if (terrain && ground.y < settings.sea_level + 1.0f) {
+			if (terrain && settings.has_water() && ground.y < settings.sea_level + 1.0f) {
 				continue; // (under the sea)
 			}
 			bool crowded = false;
@@ -957,7 +1394,7 @@ bool VoxelWorld::find_ground(float p_x, float p_z, float p_top, float p_bottom, 
 		// The surface is within the overhang noise's reach of the column's height.
 		float h, slope;
 		terrain_height(x, z, h, slope);
-		const float reach = OVERHANG * std::sqrt(1.0f + slope * slope) + 3.0f;
+		const float reach = settings.overhang * std::sqrt(1.0f + slope * slope) + 3.0f;
 		p_top = std::min(p_top, h + reach);
 		p_bottom = std::max(p_bottom, h - reach);
 	}
@@ -1008,7 +1445,7 @@ void VoxelWorld::for_each_feature(const Vector3 &p_lo, const Vector3 &p_hi, F p_
 	if (feature_defs.empty()) {
 		return;
 	}
-	const bool terrain = settings.world_type == WORLD_TERRAIN;
+	const bool terrain = settings.world_type != WORLD_ISLANDS;
 	const int G = terrain ? FEATURE_REGION : settings.cell_size;
 	const int n = std::max(settings.world_size / G, 1);
 	const float r = terrain ? feature_reach_xz : feature_reach;
@@ -1708,11 +2145,98 @@ String VoxelWorld::region_path(const Vector3i &p_region) const {
 	return dir.path_join(vformat("r.%d.%d.%d.bin", p_region.x, p_region.y, p_region.z));
 }
 
+// The tuning (IslandSettings after terrain_version) in its own section, keys
+// as get_world_settings()'s; a key that isn't there keeps the default.
+namespace {
+template <typename F>
+void for_each_tuning(F p_visit) {
+	p_visit("surface_material", &IslandSettings::surface_material);
+	p_visit("soil_material", &IslandSettings::soil_material);
+	p_visit("rock_material", &IslandSettings::rock_material);
+	p_visit("shore_material", &IslandSettings::shore_material);
+	p_visit("cliff_material", &IslandSettings::cliff_material);
+	p_visit("band_material", &IslandSettings::band_material);
+	p_visit("water", &IslandSettings::water);
+	p_visit("cloud_layers", &IslandSettings::cloud_layers);
+}
+template <typename F>
+void for_each_tuning_float(F p_visit) {
+	p_visit("soil_depth", &IslandSettings::soil_depth);
+	p_visit("shore_height", &IslandSettings::shore_height);
+	p_visit("cliff_angle", &IslandSettings::cliff_angle);
+	p_visit("band_height", &IslandSettings::band_height);
+	p_visit("continent_amount", &IslandSettings::continent_amount);
+	p_visit("hills_amount", &IslandSettings::hills_amount);
+	p_visit("mountain_amount", &IslandSettings::mountain_amount);
+	p_visit("continent_size", &IslandSettings::continent_size);
+	p_visit("hills_size", &IslandSettings::hills_size);
+	p_visit("mountain_size", &IslandSettings::mountain_size);
+	p_visit("ridge_size", &IslandSettings::ridge_size);
+	p_visit("sea_depth", &IslandSettings::sea_depth);
+	p_visit("cave_width", &IslandSettings::cave_width);
+	p_visit("cave_depth", &IslandSettings::cave_depth);
+	p_visit("cave_size", &IslandSettings::cave_size);
+	p_visit("cave_entrances", &IslandSettings::cave_entrances);
+	p_visit("overhang", &IslandSettings::overhang);
+	p_visit("overhang_size", &IslandSettings::overhang_size);
+	p_visit("terrace_height", &IslandSettings::terrace_height);
+	p_visit("terrace_sharpness", &IslandSettings::terrace_sharpness);
+	p_visit("warp_amount", &IslandSettings::warp_amount);
+	p_visit("warp_size", &IslandSettings::warp_size);
+	p_visit("cloud_altitude", &IslandSettings::cloud_altitude);
+	p_visit("cloud_layer_gap", &IslandSettings::cloud_layer_gap);
+	p_visit("cloud_thickness", &IslandSettings::cloud_thickness);
+	p_visit("cloud_size", &IslandSettings::cloud_size);
+	p_visit("cloud_coverage", &IslandSettings::cloud_coverage);
+	p_visit("cloud_flatness", &IslandSettings::cloud_flatness);
+	p_visit("cloud_puffiness", &IslandSettings::cloud_puffiness);
+	p_visit("cloud_puff_size", &IslandSettings::cloud_puff_size);
+	p_visit("cavern_size", &IslandSettings::cavern_size);
+	p_visit("cavern_openness", &IslandSettings::cavern_openness);
+	p_visit("cavern_stretch", &IslandSettings::cavern_stretch);
+}
+} // namespace
+
+void VoxelWorld::write_tuning(const Ref<ConfigFile> &p_config) const {
+	for_each_tuning([&](const char *p_key, int IslandSettings::*p_field) {
+		p_config->set_value("generation", p_key, settings.*p_field);
+	});
+	for_each_tuning_float([&](const char *p_key, float IslandSettings::*p_field) {
+		p_config->set_value("generation", p_key, settings.*p_field);
+	});
+}
+
+void VoxelWorld::read_tuning(const Ref<ConfigFile> &p_config, IslandSettings &r_settings) {
+	for_each_tuning([&](const char *p_key, int IslandSettings::*p_field) {
+		r_settings.*p_field = (int)p_config->get_value("generation", p_key, r_settings.*p_field);
+	});
+	for_each_tuning_float([&](const char *p_key, float IslandSettings::*p_field) {
+		r_settings.*p_field = (float)(double)p_config->get_value("generation", p_key, r_settings.*p_field);
+	});
+}
+
+Dictionary VoxelWorld::tuning_dict(const IslandSettings &p_settings) {
+	Dictionary d;
+	for_each_tuning([&](const char *p_key, int IslandSettings::*p_field) { d[p_key] = p_settings.*p_field; });
+	for_each_tuning_float([&](const char *p_key, float IslandSettings::*p_field) { d[p_key] = p_settings.*p_field; });
+	return d;
+}
+
+void VoxelWorld::tuning_from_dict(const Dictionary &p_dict, IslandSettings &r_settings) {
+	for_each_tuning([&](const char *p_key, int IslandSettings::*p_field) {
+		r_settings.*p_field = (int)p_dict.get(p_key, r_settings.*p_field);
+	});
+	for_each_tuning_float([&](const char *p_key, float IslandSettings::*p_field) {
+		r_settings.*p_field = (float)(double)p_dict.get(p_key, r_settings.*p_field);
+	});
+}
+
 bool VoxelWorld::write_settings() {
 	Ref<ConfigFile> config;
 	config.instantiate();
 	config->set_value("world", "format", SETTINGS_FORMAT);
-	config->set_value("world", "type", settings.world_type == WORLD_TERRAIN ? "terrain" : "islands");
+	static const char *TYPE_NAMES[] = { "islands", "terrain", "clouds", "caves" };
+	config->set_value("world", "type", TYPE_NAMES[std::clamp(settings.world_type, 0, 3)]);
 	config->set_value("world", "seed", settings.seed);
 	config->set_value("world", "size", settings.world_size);
 	config->set_value("world", "height", settings.world_height);
@@ -1728,6 +2252,7 @@ bool VoxelWorld::write_settings() {
 	config->set_value("islands", "detail", settings.detail);
 	config->set_value("islands", "detail_frequency", settings.detail_frequency);
 	config->set_value("islands", "octaves", settings.octaves);
+	write_tuning(config);
 	const String path = dir.path_join("world.cfg");
 	if (config->save(path + String(".tmp")) != OK || DirAccess::rename_absolute(path + String(".tmp"), path) != OK) {
 		last_error = "Could not write " + path;
@@ -1748,7 +2273,8 @@ bool VoxelWorld::read_settings() {
 		return false;
 	}
 	IslandSettings s;
-	s.world_type = String(config->get_value("world", "type", "islands")) == "terrain" ? WORLD_TERRAIN : WORLD_ISLANDS;
+	const String type = config->get_value("world", "type", "islands");
+	s.world_type = type == "terrain" ? WORLD_TERRAIN : type == "clouds" ? WORLD_CLOUDS : type == "caves" ? WORLD_CAVES : WORLD_ISLANDS;
 	s.seed = config->get_value("world", "seed", s.seed);
 	s.world_size = config->get_value("world", "size", s.world_size);
 	s.world_height = config->get_value("world", "height", s.world_height);
@@ -1764,6 +2290,7 @@ bool VoxelWorld::read_settings() {
 	s.detail = (float)(double)config->get_value("islands", "detail", s.detail);
 	s.detail_frequency = (float)(double)config->get_value("islands", "detail_frequency", s.detail_frequency);
 	s.octaves = config->get_value("islands", "octaves", s.octaves);
+	read_tuning(config, s);
 	configure(s);
 	return true;
 }

@@ -1,6 +1,6 @@
 extends "res://scripts/features/feature.gd"
 ## A feature sculpted by hand in the game: build it out in the world,
-## select it, Ctrl+P (or the object editor's "Export model") and save the
+## select it, Ctrl+P (a density shape) and save the
 ## .res in res://assets/features/. A subclass names the file(s) in
 ## shape_paths; each placement picks one.
 ##

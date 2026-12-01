@@ -50,7 +50,14 @@ enum Param {
 // mode). They share bindings, so one uniform set a level does for all. One thread an item (texel, brick), 128 a workgroup.
 const char *CLIP_SHADER = R"(
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifdef READ_IMAGE
+// (D3D12: one texture can't be a storage image and a sampled one in the same pass.)
+layout(set = 0, binding = 0, rgba8) uniform restrict image3D level_image;
+#define LEVEL_FETCH(c) imageLoad(level_image, c)
+#else
 layout(set = 0, binding = 0, rgba8) uniform restrict writeonly image3D level_image;
+#define LEVEL_FETCH(c) texelFetch(level_texture, c, 0)
+#endif
 layout(set = 0, binding = 1, std430) restrict readonly buffer Origins { ivec4 origins[]; };
 layout(set = 0, binding = 2, std430) restrict readonly buffer Texels { uint texels[]; };
 layout(set = 0, binding = 3, std430) restrict buffer Dist0 { float dist0[]; };
@@ -62,7 +69,9 @@ layout(set = 0, binding = 8, std430) restrict buffer Cheb1 { uint cheb1[]; };
 layout(set = 0, binding = 9, r8) uniform restrict writeonly image2DArray brick_image;
 // The level again, for reading: through the sampler (reading an RGBA8
 // storage image is done in software on some GPUs: Haswell, ~10x slower).
+#ifndef READ_IMAGE
 layout(set = 0, binding = 10) uniform sampler3D level_texture;
+#endif
 layout(push_constant, std430) uniform Params {
 	int mode, first, threads, unused;
 	ivec4 a, n, wa, wn, fb;
@@ -85,7 +94,7 @@ int flatten(ivec3 v, ivec3 n) {
 }
 // A world texel's density + its flag (edited chunk), from storage.
 int density_at(ivec3 w, out bool edited) {
-	vec4 t = texelFetch(level_texture, wrap3(w, p.size), 0);
+	vec4 t = LEVEL_FETCH(wrap3(w, p.size));
 	edited = t.a > 0.5 / 255.0;
 	return int(round(t.r * 255.0)) - 128;
 }
@@ -113,7 +122,7 @@ void main() {
 			brick = touched[p.first + b / 8].xyz * 2 + ivec3(sub & 1, (sub >> 1) & 1, sub >> 2);
 			bool any_surface = false;
 			for (int x = 0; x < 8; x++) {
-				int q = int(round(texelFetch(level_texture, brick * 8 + ivec3(x, t & 7, t >> 3), 0).r * 255.0)) - 128;
+				int q = int(round(LEVEL_FETCH(brick * 8 + ivec3(x, t & 7, t >> 3)).r * 255.0)) - 128;
 				any_surface = any_surface || (q > -LIMIT && q < LIMIT);
 			}
 			if (any_surface) {
@@ -191,7 +200,7 @@ void main() {
 		// (near it both are about the same, and the raw one is finer).
 		ivec3 w = p.wa.xyz + unflatten(i, p.wn.xyz);
 		ivec3 s = wrap3(w, p.size);
-		vec4 t = texelFetch(level_texture, s, 0);
+		vec4 t = LEVEL_FETCH(s);
 		int q = int(round(t.r * 255.0)) - 128;
 		float here = float(q) / 16.0;
 		float e = min(sqrt(dist1[flatten(w - p.a.xyz, p.n.xyz)]), CLAMP_TEXELS);
@@ -253,6 +262,7 @@ constexpr int MAX_FIX_WRITTEN = 64;
 bool ClipGpu::init(int p_size, int p_levels) {
 	release();
 	rd = RenderingServer::get_singleton()->get_rendering_device();
+	read_image = RenderingServer::get_singleton()->get_current_rendering_driver_name() == "d3d12";
 	ERR_FAIL_NULL_V_MSG(rd, false, "ClipGpu: no RenderingDevice (the terrain needs the Mobile or Forward+ renderer).");
 	size = p_size;
 	levels = p_levels;
@@ -260,7 +270,7 @@ bool ClipGpu::init(int p_size, int p_levels) {
 	for (int mode = 0; mode < MODE_COUNT; mode++) {
 		Ref<RDShaderSource> source;
 		source.instantiate();
-		source->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, vformat("#version 450\n#define MODE %d\n", mode) + CLIP_SHADER);
+		source->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, vformat("#version 450\n#define MODE %d\n", mode) + read_define() + CLIP_SHADER);
 		const Ref<RDShaderSPIRV> spirv = rd->shader_compile_spirv_from_source(source);
 		const String error = spirv.is_valid() ? spirv->get_stage_compile_error(RenderingDevice::SHADER_STAGE_COMPUTE) : String("no SPIR-V");
 		if (!error.is_empty()) {
@@ -417,13 +427,15 @@ void ClipGpu::make_sets() {
 			add(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, b + 1, buffers[b]);
 		}
 		add(RenderingDevice::UNIFORM_TYPE_IMAGE, 9, brick_rid);
-		Ref<RDUniform> sampled;
-		sampled.instantiate();
-		sampled->set_uniform_type(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE);
-		sampled->set_binding(10);
-		sampled->add_id(sampler);
-		sampled->add_id(texture);
-		uniforms.push_back(sampled);
+		if (!read_image) {
+			Ref<RDUniform> sampled;
+			sampled.instantiate();
+			sampled->set_uniform_type(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE);
+			sampled->set_binding(10);
+			sampled->add_id(sampler);
+			sampled->add_id(texture);
+			uniforms.push_back(sampled);
+		}
 		uniform_sets.push_back(rd->uniform_set_create(uniforms, shaders[0], 0));
 	}
 	sets_stale = false;

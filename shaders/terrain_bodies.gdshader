@@ -16,16 +16,29 @@ render_mode unshaded, cull_disabled, depth_draw_never, depth_test_disabled, shad
 #include "res://shaders/terrain_shadow.gdshaderinc"
 
 // The march pass's terrain hits (terrain_prepass.gdshader, decode_hit()).
+// In VR, a march pass per eye: the right eye's in prepass_texture_right.
 uniform sampler2D prepass_texture : filter_nearest;
+#ifdef VR_STEREO
+uniform sampler2D prepass_texture_right : filter_nearest;
+#endif
 
 void vertex() {
 	POSITION = vec4(VERTEX.xy, 0.0, 1.0);
 }
 
 void fragment() {
-	vec3 rd = view_ray(SCREEN_UV, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX);
-	vec3 ro = CAMERA_POSITION_WORLD;
-	float t_ground = decode_hit(texelFetch(prepass_texture, ivec2(FRAGCOORD.xy), 0).rgb);
+	int eye = vr_eye(int(VIEW_INDEX));
+	vec3 ro;
+	vec3 rd;
+	camera_ray(SCREEN_UV, eye, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX, CAMERA_POSITION_WORLD, ro, rd);
+#ifdef VR_STEREO
+	vec3 hit = eye == 0
+			? texelFetch(prepass_texture, pass_pixel(FRAGCOORD.xy, SCREEN_UV, textureSize(prepass_texture, 0)), 0).rgb
+			: texelFetch(prepass_texture_right, pass_pixel(FRAGCOORD.xy, SCREEN_UV, textureSize(prepass_texture_right, 0)), 0).rgb;
+#else
+	vec3 hit = texelFetch(prepass_texture, ivec2(FRAGCOORD.xy), 0).rgb;
+#endif
+	float t_ground = decode_hit(hit);
 	float limit = t_ground < 0.0 ? view_distance() : t_ground;
 	float t_sphere;
 	int sphere = trace_spheres(ro, rd, t_sphere);

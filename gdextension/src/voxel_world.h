@@ -2,11 +2,14 @@
 
 #include "noise.h"
 
+#include <godot_cpp/classes/config_file.hpp>
 #include <godot_cpp/variant/basis.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 #include <godot_cpp/variant/vector3i.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <atomic>
 #include <condition_variable>
@@ -96,7 +99,27 @@ struct Vector3iHash {
 enum WorldType {
 	WORLD_ISLANDS, // floating islands in every direction
 	WORLD_TERRAIN, // Minecraft-like ground: hills, mountains, caves
+	WORLD_CLOUDS, // puffy cloud-shaped lands floating in layers (see cloud_layers)
+	WORLD_CAVES, // solid rock through and through, hollowed by caverns and tunnels
 };
+
+
+// How much of a noise of p_wavelength (voxels) a clip level whose points are
+// p_spacing voxels apart keeps: all of it while a wavelength spans 5 or more
+// points, fading to none at 2 (smoothly between). Sampled any coarser, its
+// points interpolated make bumps, specks and holes of their own, up to the
+// noise's whole amplitude off, which change as the level boundary moves with
+// the camera (land "morphing" from afar). Faded, a far level holds the shape
+// without that detail, which grows in as finer levels take over (and at that
+// distance it is only a few pixels across). Level 0, which collisions use,
+// always keeps it all. (clip_generate.cpp's copy.)
+inline float detail_kept(float p_wavelength, int p_spacing) {
+	if (p_spacing <= 1) {
+		return 1.0f;
+	}
+	const float t = std::clamp(((float)p_spacing / p_wavelength - 0.2f) / 0.3f, 0.0f, 1.0f);
+	return 1.0f - t * t * (3.0f - 2.0f * t);
+}
 
 // Settings of the generated (unedited) world. Saved with the world: edited
 // chunks are stored whole, so the generator must give the same values next
@@ -121,6 +144,161 @@ struct IslandSettings {
 	// Terrain generator revision, saved with the world so an older world
 	// keeps generating exactly as it did. 1: original; 2: deep sea basins.
 	int terrain_version = 2;
+	// Tuning (the world menu's): the defaults are how worlds always generated.
+	// The blocks (MaterialId: a block, or a color with MATERIAL_COLOR_BIT).
+	int surface_material = 0; // MAT_GRASS: the top
+	int soil_material = 1; // MAT_DIRT: under the top
+	int rock_material = 2; // MAT_STONE: deeper, cave walls, island undersides
+	int shore_material = 3; // MAT_SAND: ground near and under the sea (terrain)
+	int cliff_material = 2; // steep ground's top and soil (cliff_angle)
+	int band_material = 5; // MAT_COBBLESTONE: every other band of rock (band_height)
+	float soil_depth = 4.0f; // voxels of soil under the surface (islands: 1.125 times)
+	float shore_height = 2.0f; // ground lower than this above sea level is shore
+	float cliff_angle = 90.0f; // degrees: ground steeper is cliff_material (90: never)
+	float band_height = 0.0f; // voxels: rock in bands of rock and band_material (0: none)
+	// Terrain shape: how much each noise moves the ground (times terrain_height)
+	// and how wide it is (times terrain_scale).
+	float continent_amount = 0.6f;
+	float hills_amount = 0.45f;
+	float mountain_amount = 1.8f;
+	float continent_size = 4.0f;
+	float hills_size = 1.0f;
+	float mountain_size = 2.0f;
+	float ridge_size = 0.75f;
+	float sea_depth = 0.5f; // how deep the sea basins sink (terrain version 2), in terrain heights
+	float cave_width = 0.085f; // tunnels where both cave fields are within this of 0
+	float cave_depth = 90.0f; // terrain: tunnels run no deeper than this below the ground
+	float cave_size = 40.0f; // voxels across the tunnels' winding (bigger: longer, wider bends)
+	float cave_entrances = 0.3f; // terrain: how much of the land tunnels may come out in (0: none, sealed under)
+	float overhang = 4.0f; // terrain: how far 3D noise pushes the surface in and out
+	float overhang_size = 24.0f; // and how big its bumps are
+	float terrace_height = 0.0f; // terrain: steps this tall (0: none)
+	float terrace_sharpness = 0.5f; // how much of each step is flat (0..0.8)
+	float warp_amount = 0.0f; // terrain: voxels the ground is swirled sideways (0: none)
+	float warp_size = 400.0f; // and how wide the swirls are
+	int water = -1; // a sea at sea_level: 1 on, 0 off, -1 as always (ground worlds only)
+	// Cloud lands (WORLD_CLOUDS, or over a ground world): puffy masses,
+	// flat-bottomed, in layers. cloud_layers 0: none (a clouds world has 1+).
+	int cloud_layers = 0;
+	float cloud_altitude = 150.0f; // the lowest layer's base
+	float cloud_layer_gap = 160.0f; // between layers' bases
+	float cloud_thickness = 60.0f; // how tall a typical cloud rises above its base
+	float cloud_size = 160.0f; // how wide the clouds are
+	float cloud_coverage = 0.3f; // how much of the sky they fill (0..1)
+	float cloud_flatness = 0.6f; // how flat their undersides are (0: as round as the tops)
+	float cloud_puffiness = 14.0f; // voxels of billowing on their surface
+	float cloud_puff_size = 22.0f; // and how big the billows are
+	// WORLD_CAVES: caverns where a 3D field is high, joined by the tunnels
+	// (caves, cave_width, cave_size).
+	float cavern_size = 220.0f; // how big the caverns are
+	float cavern_openness = 0.45f; // how much of the rock is hollow (0..1)
+	float cavern_stretch = 0.6f; // their height for their width (< 1: low and wide)
+
+	// Peak and dip of the ground about 6, in terrain heights (the default
+	// shape's exactly as before).
+	bool default_shape() const {
+		return continent_amount == 0.6f && hills_amount == 0.45f && mountain_amount == 1.8f;
+	}
+	float mountain_dip() const { return mountain_amount == 1.8f ? 0.3f : mountain_amount / 6.0f; }
+	float shape_peak() const {
+		return default_shape() ? 2.9f : (std::abs(continent_amount) + std::abs(hills_amount) + std::abs(mountain_amount) - mountain_dip()) * (2.9f / 2.55f);
+	}
+	float shape_dip() const {
+		return default_shape() ? 1.4f : (std::abs(continent_amount) + std::abs(hills_amount) + mountain_dip()) * (1.4f / 1.35f);
+	}
+	// tan(cliff_angle), or < 0: no cliffs.
+	float cliff_slope() const { return cliff_angle >= 89.9f ? -1.0f : std::tan(cliff_angle * 0.017453292f); }
+	// The sea's there.
+	bool has_water() const { return world_type != WORLD_CAVES && (water < 0 ? world_type == WORLD_TERRAIN : water != 0); }
+	// Overhang noise: how fast it changes (per voxel), and how much the
+	// terrain's distance is scaled down for it (as the constants were).
+	float overhang_frequency() const { return 1.0f / overhang_size; }
+	float overhang_lipschitz() const { return 1.0f + overhang * overhang_frequency() * 2.2f; }
+	// What the terrain's density is divided by for it: the worst case over
+	// 1.5, the most the raymarcher's steps (0.6 of the density) allow for.
+	// Divided by all of it, the density near the surface would be well under
+	// the distance there, and rays passing near it would count as hits:
+	// ground drawn voxels out from where it is (from afar, in mid-air).
+	float overhang_divisor() const { return overhang_divisor(overhang); }
+	// The same for overhang noise of p_amount voxels (faded: detail_kept()).
+	float overhang_divisor(float p_amount) const { return std::max(1.0f, (1.0f + p_amount * 2.2f / overhang_size) / 1.5f); }
+	float cave_frequency() const { return 1.0f / cave_size; }
+	// Terrain tunnels: how much their distance (in voxels, p_per_unit per unit
+	// of their fields) is pushed out so that they close up smoothly, at least
+	// CAVE_SHELL in under the ground's surface (p_ground: the ground's
+	// density, > 0 inside) and by cave_depth below its height (p_vertical).
+	// Where they open (p_open 0..1: cave_open()), it's pulled in near the
+	// surface instead, so a tunnel there breaks out into the open, and no
+	// roof over one is left thinner than about CAVE_SHELL (a thin roof shows
+	// as holes coming and going from afar, where it's thinner than a texel).
+	// (clip_generate.cpp's terrain_at() does the same on the GPU.)
+	// The sealed roof is thicker at coarse spacings (at least 1.5 texels), so
+	// a level can't show a sealed tunnel through it.
+	static constexpr float CAVE_SHELL = 6.0f;
+	static float cave_shell(int p_spacing) { return std::max(CAVE_SHELL, 1.5f * (float)p_spacing); }
+	float cave_narrowing(float p_ground, float p_vertical, float p_per_unit, float p_open, int p_spacing) const {
+		const float radius = cave_width * p_per_unit;
+		const float seal = std::max(0.0f, radius + cave_shell(p_spacing) - p_ground);
+		const float widen = 0.5f * std::max(0.0f, 2.0f * CAVE_SHELL - std::max(p_ground, 0.0f));
+		return seal + (-widen - seal) * p_open + std::max(0.0f, p_vertical - (cave_depth - radius));
+	}
+	// Nothing near the surface depends on p_open past this ground density.
+	float cave_open_reach(float p_per_unit, int p_spacing) const { return cave_width * p_per_unit + std::max(2.0f * CAVE_SHELL, cave_shell(p_spacing)); }
+	// Whether a level of p_spacing has the tunnels there: the near levels
+	// everywhere; coarser ones only where they open (sealed, they don't show)
+	// and where they're at least two texels across (narrower would just make
+	// noise), so an entrance seen from afar isn't drawn filled in.
+	bool caves_at(int p_spacing, float p_per_unit, float p_open) const {
+		return p_spacing <= 4 || (p_open > 0.0f && (float)p_spacing <= cave_width * p_per_unit);
+	}
+	// Cave entrances: where tunnels may come out, from the noise
+	// (cave_entrance_noise()), 0 (sealed) .. 1 (open), changing smoothly.
+	float cave_open(float p_noise) const {
+		if (cave_entrances <= 0.0f) {
+			return 0.0f;
+		}
+		const float t = std::clamp((p_noise - (0.55f - 1.1f * cave_entrances)) / 0.25f, 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
+	}
+	// Its noise's wavelength (in x and z; a flat slice of it at y = 0.37 of that).
+	float cave_entrance_size() const { return 2.0f * cave_size; }
+	bool clouds_on() const { return cloud_layers > 0 && (world_type == WORLD_CLOUDS || world_type == WORLD_TERRAIN); }
+	// Cloud cover above this makes cloud (cover's fbm is about -1..1).
+	float cloud_threshold() const { return 0.45f - 0.9f * cloud_coverage; }
+	// A cloud's height above its base for its cover: domed (rising fast
+	// from its edge, then rounding off), below 0 past its edge. The dome
+	// meets the edge at the slope it carries on with past it (cloud_amplitude(),
+	// per unit of cover), with no kink: the distance estimate (vertical over
+	// sqrt(1 + slope^2) of the column's own slope) only holds where the
+	// slope changes gently.
+	float cloud_dome() const { return cloud_thickness * 1.4f; } // ~cloud_thickness at cover 0.3 past the threshold
+	float cloud_amplitude() const { return cloud_dome() / 0.3f; } // the dome's slope at the edge: d/dc of sqrt(c / 0.3 + 0.25) at 0, times cloud_dome()
+	float cloud_height(float p_cover) const {
+		const float c = p_cover - cloud_threshold();
+		return c > 0.0f ? cloud_dome() * (std::sqrt(c / 0.3f + 0.25f) - 0.5f) : cloud_amplitude() * c;
+	}
+	// How fast a cloud's density changes, at most (for the puffs: the shape's
+	// slope is allowed for per column).
+	float cloud_lipschitz() const { return 1.0f + cloud_puffiness * (2.2f / cloud_puff_size + cloud_flatness * 0.125f); }
+	// What a cloud's density is divided by for it: the worst case over 1.5,
+	// as overhang_divisor() (all of it squashed the density 4-6x: rays
+	// crawled over clouds in tiny steps and ran out of them, leaving holes).
+	float cloud_divisor() const { return cloud_divisor(cloud_puffiness); }
+	float cloud_divisor(float p_puff) const { return std::max(1.0f, (1.0f + p_puff * (2.2f / cloud_puff_size + cloud_flatness * 0.125f)) / 1.5f); }
+	// How far a level p_spacing apart can be from the full detail (voxels):
+	// the noise it fades out (detail_kept()), at most.
+	float detail_removed(int p_spacing) const {
+		return overhang * (1.0f - detail_kept(overhang_size, p_spacing)) +
+				cloud_puffiness * (1.0f - detail_kept(cloud_puff_size, p_spacing));
+	}
+	float clouds_top() const { return cloud_altitude + (float)(cloud_layers - 1) * cloud_layer_gap + cloud_height(1.0f) + cloud_puffiness + 1.0f; }
+	float clouds_bottom() const { return cloud_altitude - cloud_height(1.0f) * (1.0f - cloud_flatness) - cloud_puffiness - 1.0f; }
+	// Caverns: open where the field passes this.
+	float cavern_threshold() const { return 0.5f - cavern_openness; }
+	// The rock at height y: rock_material, or in bands with band_material.
+	int rock_at(float p_y) const {
+		return band_height > 0.0f && ((int)std::floor(p_y / band_height) & 1) != 0 ? band_material : rock_material;
+	}
 };
 
 // World features (trees, mushrooms...): small shapes the generator puts on
@@ -423,11 +601,40 @@ private:
 
 	float generate_islands(int x, int y, int z, int p_octaves, float p_accuracy, int p_spacing, MaterialId *r_material) const;
 	float generate_terrain(int x, int y, int z, float p_accuracy, int p_spacing, MaterialId *r_material) const;
-	// Terrain: ground height at a column, and how steep it is there.
+	// Cloud lands (see IslandSettings::cloud_layers): a column's layers,
+	// each a height (above its base: < 0 none) and its slope.
+	struct CloudColumn {
+		float height[4], slope[4];
+	};
+	void cloud_column(int x, int z, CloudColumn &r_column) const; // (cached)
+	float cloud_cover(float p_x, float p_z, int p_layer) const;
+	float generate_clouds(int x, int y, int z, float p_accuracy, int p_spacing, MaterialId *r_material) const;
+	// p_density with the clouds unioned in (when on).
+	float add_clouds(int x, int y, int z, float p_density, float p_accuracy, int p_spacing, MaterialId *r_material) const;
+	// WORLD_CAVES.
+	float cavern_field(int x, int y, int z) const;
+	float generate_caves(int x, int y, int z, float p_accuracy, int p_spacing, MaterialId *r_material) const;
+	// Tunnels: a distance to the nearest (> 0 rock), or p_far if farther.
+	float tunnels(int x, int y, int z, float p_far) const;
+	// Terraced ground height (terrace_height).
+	float terrace(float p_height) const;
+	// Terrain: a column's ground height and how steep it is there; raw and
+	// raw_slope: the same before the terraces (see terrace_safety()).
+	struct TerrainColumn {
+		float height = 0.0f, slope = 0.0f, raw = 0.0f, raw_slope = 0.0f;
+	};
+	void terrain_column(int x, int z, TerrainColumn &r_column) const;
 	void terrain_height(int x, int z, float &r_height, float &r_slope) const;
+	float terrain_raw_height(float p_x, float p_z) const; // (no caching; before the terraces)
 	float terrain_base_height(float p_x, float p_z) const; // (no caching)
+	// The steepest the terraces make the ground within p_reach voxels of a
+	// column (sideways), and what the column's distance is scaled by for it:
+	// its slope is its own, but a riser a few voxels off is nearer than the
+	// height difference over that says (1 with no terraces).
+	float terrace_steepest(const TerrainColumn &p_column, float p_down, float p_up) const;
+	float terrace_safety(const TerrainColumn &p_column, float p_base, float p_reach) const;
 	// generate_terrain() for a column whose height and slope are known.
-	float generate_terrain_at(int x, int y, int z, float p_height, float p_slope, float p_accuracy, int p_spacing, MaterialId *r_material) const;
+	float generate_terrain_at(int x, int y, int z, const TerrainColumn &p_column, float p_accuracy, int p_spacing, MaterialId *r_material) const;
 
 	// Highest / lowest the ground can be.
 	float terrain_top() const;
@@ -457,15 +664,15 @@ private:
 	const RegionIndex *cached_region_index(const Vector3i &p_region) const;
 	// Terrain: a chunk column's ground heights (see column_info()).
 	struct ColumnInfo {
-		std::vector<float> heights, slopes; // 32 x 32, z then x
-		float low = 0.0f, high = 0.0f, steepest = 0.0f; // including one voxel beyond
+		std::vector<TerrainColumn> columns; // 32 x 32, z then x
+		float low = 0.0f, high = 0.0f, steepest = 0.0f; // including one voxel beyond (steepest: with terrace_steepest())
 	};
 	mutable std::unordered_map<int, ColumnInfo> column_cache;
 	void column_info(int p_cx, int p_cz, ColumnInfo &r_info) const;
 	const ColumnInfo &cached_column_info(int p_cx, int p_cz) const;
 	void generate_terrain_chunk(const Vector3i &p_chunk, const ColumnInfo &p_info, Chunk &r_chunk) const;
-	int8_t terrain_point(int x, int y, int z, float p_height, float p_slope, MaterialId *r_material) const;
-	float terrain_value(int x, int y, int z, float p_height, float p_slope, MaterialId *r_material) const; // (not quantized)
+	int8_t terrain_point(int x, int y, int z, const TerrainColumn &p_column, MaterialId *r_material) const;
+	float terrain_value(int x, int y, int z, const TerrainColumn &p_column, MaterialId *r_material) const; // (not quantized)
 	// A point as generated, quantized as stored (far air's material folded).
 	int8_t generated_point(int x, int y, int z, MaterialId *r_material) const;
 	// Fills a chunk's points: from the save if edited, else generated.
@@ -582,6 +789,13 @@ private:
 	std::vector<Vector3i> finished_writes; // under write_mutex
 	bool write_settings();
 	bool read_settings();
+
+public:
+	// The tuning keys (world.cfg [generation], get_world_settings()).
+	void write_tuning(const Ref<ConfigFile> &p_config) const;
+	static void read_tuning(const Ref<ConfigFile> &p_config, IslandSettings &r_settings);
+	static Dictionary tuning_dict(const IslandSettings &p_settings);
+	static void tuning_from_dict(const Dictionary &p_dict, IslandSettings &r_settings);
 };
 
 } // namespace godot

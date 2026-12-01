@@ -13,6 +13,7 @@ extends PanelContainer
 ##   Layer       how high Layer raises the ground
 ##   Lazy mouse  the brush trails the crosshair on a string, for steady lines
 ##   Smooth wheel  the wheel eases the radius and strength
+##   Freecam collides  flying bumps into things (to test collision)
 ##   Delete all objects (asks again: no undo)
 
 const FALLOFFS := ["Smooth", "Linear", "Sharp", "Round", "Constant"]
@@ -33,6 +34,7 @@ var layer_label: Label
 var lazy: HSlider
 var lazy_label: Label
 var smooth_wheel: CheckBox
+var fly_collides: CheckBox
 const DELETE_ALL_TEXT := "Delete all objects (balls, creatures, pieces)"
 var delete_all: Button
 var delete_armed := false
@@ -78,6 +80,14 @@ func _init(p_world: Node) -> void:
 			world.smooth_wheel = on
 			world.save_brush_settings())
 	box.add_child(smooth_wheel)
+	fly_collides = CheckBox.new()
+	fly_collides.text = "Freecam collides (fly into the ground to test it)"
+	fly_collides.focus_mode = Control.FOCUS_NONE
+	fly_collides.toggled.connect(func(on: bool) -> void:
+		if not updating:
+			world.set_fly_collides(on)
+			world.save_brush_settings())
+	box.add_child(fly_collides)
 	var keys := Label.new()
 	keys.text = "Alt: any brush the other way.  Shift + click: a straight\nstroke from where the last ended (grab: pulls it here)."
 	keys.modulate = Color(1, 1, 1, 0.7)
@@ -151,6 +161,7 @@ func refresh() -> void:
 	lazy.value = world.lazy_mouse
 	lazy_label.text = "Lazy mouse: %s" % ("off" if world.lazy_mouse <= 0.0 else "%d%%" % roundi(world.lazy_mouse * 100.0))
 	smooth_wheel.button_pressed = world.smooth_wheel
+	fly_collides.button_pressed = world.fly_collides
 	updating = false
 	reset_size()
 	var area: Vector2 = get_parent().size if get_parent() is Control else Vector2(1280, 720)

@@ -726,7 +726,7 @@ void SculptTerrain::bind_material() {
 	}
 	if (material.is_valid()) {
 		// Terrain worlds have a sea (islands don't).
-		material->set_shader_parameter("has_sea", world.get_settings().world_type == WORLD_TERRAIN);
+		material->set_shader_parameter("has_sea", world.get_settings().has_water());
 		material->set_shader_parameter("sea_level", world.get_settings().sea_level);
 	}
 }
@@ -812,6 +812,7 @@ Dictionary SculptTerrain::get_world_settings() const {
 	d["caves"] = s.caves;
 	d["sea_level"] = s.sea_level;
 	d["terrain_version"] = s.terrain_version;
+	d.merge(VoxelWorld::tuning_dict(s));
 	return d;
 }
 
@@ -833,6 +834,7 @@ void SculptTerrain::set_world_settings(const Dictionary &p_settings) {
 	s.caves = p_settings.get("caves", s.caves);
 	s.sea_level = (float)(double)p_settings.get("sea_level", s.sea_level);
 	s.terrain_version = p_settings.get("terrain_version", s.terrain_version);
+	VoxelWorld::tuning_from_dict(p_settings, s);
 }
 
 TypedArray<Vector3i> SculptTerrain::get_edited_chunks() const {
@@ -1178,8 +1180,13 @@ void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
 		float distance;
 		DensityBody3D *body;
 	};
-	std::vector<Drawn> sphere_bodies, grid_bodies;
+	std::vector<Drawn> sphere_bodies, grid_bodies, mesh_bodies;
 	for (DensityBody3D *b : DensityBody3D::all()) {
+		if (b->is_inside_tree() && !b->is_drawn() && b->is_mesh_model() && b->is_visible_in_tree()) {
+			// Drawn as meshes: only their shadows here.
+			mesh_bodies.push_back({ std::max(b->get_global_center_of_mass().distance_to(p_camera) - (float)b->get_bound_radius(), 0.0f), b });
+			continue;
+		}
 		if (!b->is_inside_tree() || !b->is_drawn() || !b->is_visible_in_tree()) {
 			continue;
 		}
@@ -1193,6 +1200,7 @@ void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
 	auto nearest = [](const Drawn &a, const Drawn &b) { return a.distance < b.distance; };
 	std::sort(sphere_bodies.begin(), sphere_bodies.end(), nearest);
 	std::sort(grid_bodies.begin(), grid_bodies.end(), nearest);
+	std::sort(mesh_bodies.begin(), mesh_bodies.end(), nearest);
 
 	// Spheres. The uniforms' full length, so a shrinking list leaves nothing stale.
 	PackedVector4Array spheres, colors;
@@ -1211,9 +1219,19 @@ void SculptTerrain::bind_bodies(const Vector3 &p_camera) {
 			sphere_count++;
 		}
 	}
+	const int drawn_spheres = sphere_count;
+	for (const Drawn &d : mesh_bodies) {
+		if (sphere_count >= MAX_BODY_SPHERES) {
+			break;
+		}
+		spheres.set(sphere_count, d.body->get_shadow_sphere());
+		colors.set(sphere_count, Vector4(1, 1, 1, -1));
+		sphere_count++;
+	}
 	set_body_parameter("body_spheres", spheres);
 	set_body_parameter("body_colors", colors);
-	set_body_parameter("body_sphere_count", sphere_count);
+	set_body_parameter("body_sphere_count", drawn_spheres);
+	set_body_parameter("shadow_sphere_count", sphere_count);
 
 	// Grids: each body's parts, each part's grid in a slot of the atlas
 	// (uploaded when new or sculpted), where its joint has it now. Bodies
@@ -1396,6 +1414,67 @@ double SculptTerrain::clear_distance(const Vector3 &p_pos, int p_level) {
 		best = std::min(best, distance);
 	}
 	return std::max(best, 0.0);
+}
+
+double SculptTerrain::get_surface_density(const Vector3 &p_pos, double p_within) {
+	const double d0 = cached_sample(p_pos);
+	// Stored densities overstate the distance by up to ~1.7x (edited
+	// chunks): past that, clear by more than p_within.
+	if (std::abs(d0) * 0.6 > p_within) {
+		return d0;
+	}
+	// Straight towards the surface (inside: out of it), stepping by the
+	// density (no farther than the surface, about), then halving the last
+	// step across it. Each such distance is to a point of the surface, so
+	// never short of the nearest; the way the density slopes at p_pos only
+	// roughly points at the nearest, so once more along the surface's own
+	// normal where the first went through it, and the nearer of the two.
+	const bool solid = d0 > 0.0;
+	auto along = [&](const Vector3 &p_dir, Vector3 &r_at) {
+		double t = 0.0, v = d0;
+		for (int i = 0; i < 32; i++) {
+			const double a = std::abs(v);
+			if (a < 0.02) {
+				break;
+			}
+			const double before = t;
+			t += std::max(a * 0.9, 0.05);
+			if (t > p_within + 1.0) {
+				return -1.0; // (none within reach that way)
+			}
+			v = cached_sample(p_pos + p_dir * (float)t);
+			if ((v > 0.0) != solid) {
+				double lo = before, hi = t;
+				for (int k = 0; k < 8; k++) {
+					const double mid = 0.5 * (lo + hi);
+					if ((cached_sample(p_pos + p_dir * (float)mid) > 0.0) == solid) {
+						lo = mid;
+					} else {
+						hi = mid;
+					}
+				}
+				t = 0.5 * (lo + hi);
+				break;
+			}
+		}
+		r_at = p_pos + p_dir * (float)t;
+		return t;
+	};
+	const Vector3 out = get_normal(p_pos, 1.0);
+	Vector3 at;
+	double best = along(solid ? out : -out, at);
+	if (best > 0.05) {
+		const Vector3 there = get_normal(at, 0.5);
+		Vector3 unused;
+		const double again = along(solid ? there : -there, unused);
+		if (again >= 0.0 && (best < 0.0 || again < best)) {
+			best = again;
+		}
+	}
+	if (best < 0.0) {
+		best = p_within + 1.0; // (at least that far)
+	}
+	return solid ? best : -best;
 }
 
 Vector3 SculptTerrain::get_normal(const Vector3 &p_pos, double p_spread) {
@@ -3123,7 +3202,8 @@ Variant SculptTerrain::raycast(const Vector3 &p_from, const Vector3 &p_dir, doub
 			const Vector3i q((int)std::lround(p.x / s) * s, (int)std::lround(p.y / s) * s, (int)std::lround(p.z / s) * s);
 			MaterialId material;
 			const double d = world.lod_texel(q.x, q.y, q.z, level, material) * DENSITY_STEP * s;
-			coarse_step = 0.6 * -d - (Vector3(q) - p).length();
+			// (Less what that level leaves out of the full detail.)
+			coarse_step = 0.6 * -d - (Vector3(q) - p).length() - island_settings.detail_removed(s);
 			if (coarse_step > 2.0 * s) {
 				break; // (a long step: this level's will do)
 			}
@@ -3322,6 +3402,7 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("warp", "centers", "deltas", "radius", "grab"), &SculptTerrain::warp);
 	ClassDB::bind_method(D_METHOD("twist", "centers", "bases", "radius"), &SculptTerrain::twist);
 	ClassDB::bind_method(D_METHOD("get_density", "position"), &SculptTerrain::get_density);
+	ClassDB::bind_method(D_METHOD("get_surface_density", "position", "within"), &SculptTerrain::get_surface_density);
 	ClassDB::bind_method(D_METHOD("get_normal", "position", "spread"), &SculptTerrain::get_normal, DEFVAL(0.5));
 	ClassDB::bind_method(D_METHOD("set_flatten_plane", "point", "normal"), &SculptTerrain::set_flatten_plane);
 	ClassDB::bind_method(D_METHOD("clear_flatten_plane"), &SculptTerrain::clear_flatten_plane);
@@ -3366,7 +3447,7 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_redo_count"), &SculptTerrain::get_redo_count);
 
 	ADD_GROUP("World", "");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "world_type", PROPERTY_HINT_ENUM, "Islands,Terrain"), "set_world_type", "get_world_type");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "world_type", PROPERTY_HINT_ENUM, "Islands,Terrain,Clouds,Caves"), "set_world_type", "get_world_type");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "world_size", PROPERTY_HINT_RANGE, "256,16384,256,suffix:voxels"), "set_world_size", "get_world_size");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "world_height", PROPERTY_HINT_RANGE, "64,4096,32,suffix:voxels"), "set_world_height", "get_world_height");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "seed"), "set_seed", "get_seed");
@@ -3420,4 +3501,6 @@ void SculptTerrain::_bind_methods() {
 	BIND_ENUM_CONSTANT(BRUSH_CLONE);
 	BIND_ENUM_CONSTANT(WORLD_ISLANDS);
 	BIND_ENUM_CONSTANT(WORLD_TERRAIN);
+	BIND_ENUM_CONSTANT(WORLD_CLOUDS);
+	BIND_ENUM_CONSTANT(WORLD_CAVES);
 }

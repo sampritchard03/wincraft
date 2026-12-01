@@ -45,7 +45,11 @@ const float CLAMP = 127.0 / 16.0; // DENSITY_CLAMP, in texels of the level
 const float BRICK = 8.0; // Clipmap::BRICK
 const float STEP_CONE = 1.5; // smallest step, in pixel widths
 const float BLEND = 16.0; // texels over which a level hands over to the next
-const int MAX_STEPS = 160;
+// Rays skimming low over bumpy ground or past cloud edges need hundreds of
+// steps to reach what's behind (Gewgel: up to ~400); at 200 that land was left
+// out as a band of sky behind every near silhouette. Only those rays take
+// the extra steps, so it costs next to nothing in frame time.
+const int MAX_STEPS = 512;
 // The most a drawn ray may pass from a surface and still count as hitting it,
 // in voxels, however wide a pixel is out there. It must stay under the
 // smallest distance open air can be stored as: an edited chunk's air (clamped
@@ -306,6 +310,26 @@ float density_only(vec3 p) {
 	return density_blended(p, s, f);
 }
 
+// How far from a surface a point the density says is d (< 0) away really
+// is, about: d over how fast the density changes there. The generator's
+// densities are only safe bounds on the distance (divided by how fast its
+// noise could change, or held low near terrace risers and where it doesn't
+// look closer), so a reading of a few voxels can be open air a dozen or more
+// voxels from anything: taken as "within a pixel of a surface" from afar,
+// that drew ground in mid-air. scale: the level's voxels per texel.
+float surface_distance(vec3 p, float d, float scale) {
+	float e = 0.5 * scale;
+	vec3 g = vec3(0.0);
+	for (int k = 0; k < 4; k++) {
+		vec3 dir = tetra_direction(k);
+		g += dir * density_only(p + dir * e);
+	}
+	// tetra_direction()s are (+-1, +-1, +-1), not unit: the 4 directions' sum
+	// of d d^T is 4 (not 4/3), so g is 4 e times the gradient.
+	float slope = length(g) / (e * 4.0);
+	return -d / max(slope, 0.1);
+}
+
 // How far the clipmap reaches along a ray, at most.
 float view_distance() {
 	// The last level ends at its reach (a cube around the camera); fade out
@@ -323,6 +347,74 @@ float step_length(float d, float far, float scale) {
 vec3 view_ray(vec2 screen_uv, mat4 inv_projection, mat4 inv_view) {
 	vec4 far_point = inv_projection * vec4(screen_uv * 2.0 - 1.0, 1.0, 1.0);
 	return normalize((inv_view * vec4(far_point.xyz / far_point.w, 0.0)).xyz);
+}
+
+// VR (scripts/world/vr.gd), in the copies of these shaders it makes with
+// VR_STEREO defined (flat play compiles none of this): each eye's rays come
+// from these instead of the camera's built-ins, in every pass. The march
+// and body passes are plain viewports (one per eye), the full image is
+// multiview, and all of them must shoot exactly the same ray through a
+// pixel (the full image uses the passes' hits as they are); the built-ins
+// differ between them (the multiview ones are the centre camera's, plus
+// EYE_OFFSET) and come from the headset's pose at different moments. Per
+// eye (0 left, 1 right): its position, its axes (x right, y up, z back,
+// world space) and the tangents of its view's edges (left, right, bottom,
+// top; asymmetric in a headset).
+#ifdef VR_STEREO
+uniform vec3 vr_eye_position[2];
+uniform vec3 vr_eye_x[2];
+uniform vec3 vr_eye_y[2];
+uniform vec3 vr_eye_z[2];
+uniform vec4 vr_eye_tangents[2];
+// The eye a march or body pass renders (its quad's; the full image's is
+// VIEW_INDEX).
+instance uniform int vr_pass_eye = 0;
+#endif
+
+// Which eye this pixel is for (0 without VR).
+int vr_eye(int view_index) {
+#ifdef VR_STEREO
+	return clamp(view_index + vr_pass_eye, 0, 1);
+#else
+	return 0;
+#endif
+}
+
+// The ray through the pixel at screen_uv: the camera's, or in VR the eye's.
+void camera_ray(vec2 screen_uv, int eye, mat4 inv_projection, mat4 inv_view, vec3 camera_position, out vec3 r_origin, out vec3 r_direction) {
+#ifdef VR_STEREO
+	vec4 tan_edges = vr_eye_tangents[eye];
+	// screen_uv (0, 0) is the top left.
+	float x = mix(tan_edges.x, tan_edges.y, screen_uv.x);
+	float y = mix(tan_edges.w, tan_edges.z, screen_uv.y);
+	r_origin = vr_eye_position[eye];
+	r_direction = normalize(vr_eye_x[eye] * x + vr_eye_y[eye] * y - vr_eye_z[eye]);
+#else
+	r_origin = camera_position;
+	r_direction = view_ray(screen_uv, inv_projection, inv_view);
+#endif
+}
+
+// How wide a pixel is, as an angle (radians, near enough): 2 / ([1][1] *
+// height) for a camera (abs(): the projection can be flipped vertically
+// when rendering into a texture), the eye's view height / pixels in VR.
+float pixel_cone(int eye, mat4 projection, float viewport_height) {
+#ifdef VR_STEREO
+	return (vr_eye_tangents[eye].w - vr_eye_tangents[eye].z) / viewport_height;
+#else
+	return 2.0 / (abs(projection[1][1]) * viewport_height);
+#endif
+}
+
+// A pass's pixel for the pixel being drawn. Flat: the same one (the passes
+// are the same size). VR: the multiview image may be a pixel off the passes'
+// size (scaled), so by position.
+ivec2 pass_pixel(vec2 frag_coord, vec2 screen_uv, ivec2 pass_size) {
+#ifdef VR_STEREO
+	return clamp(ivec2(screen_uv * vec2(pass_size)), ivec2(0), pass_size - 1);
+#else
+	return ivec2(frag_coord);
+#endif
 }
 
 // How the march pass (terrain_prepass.gdshader) hands terrain.gdshader each
@@ -399,8 +491,21 @@ int march_core(vec3 ro, vec3 rd, float p_hit_cone, float p_hit_limit, float p_st
 		}
 		float far;
 		r_d = density(ro + rd * r_t, r_scale, far);
-		if (r_d > -min(p_hit_cone * r_t, p_hit_limit)) {
-			return MARCH_HIT;
+		float within = min(p_hit_cone * r_t, p_hit_limit);
+		if (r_d > -within) {
+			if (r_d > 0.0) {
+				return MARCH_HIT;
+			}
+			// Near by the density: a hit only if the surface really is (see
+			// surface_distance()); otherwise on, by about that distance.
+			float really = surface_distance(ro + rd * r_t, r_d, r_scale);
+			if (really <= within) {
+				return MARCH_HIT;
+			}
+			r_t_prev = r_t;
+			r_d_prev = r_d;
+			r_t += max(min(0.5 * really, CLAMP * r_scale), p_step_cone * r_t);
+			continue;
 		}
 		r_t_prev = r_t;
 		r_d_prev = r_d;
@@ -428,11 +533,12 @@ float march(vec3 ro, vec3 rd, float t_start, float p_cone) {
 	float hit = -1.0;
 	if (result == MARCH_OUT_OF_STEPS) {
 		// That happens to rays skimming low over the ground for a long way;
-		// if one is within a few voxels of a surface, drawing that beats
-		// leaving a hole. (Not just "near" one as the clipmap sees it: open
-		// air can be stored a few voxels from a surface, e.g. in edited
-		// chunks, and a ray running along it would draw it as ground.)
-		hit = d > -1.5 * HIT_LIMIT ? t : -1.0;
+		// if one is within a pixel and a half of a surface (or a few voxels,
+		// near), drawing that beats leaving a hole. (Really within: see
+		// surface_distance(). Open air can be stored as only a few voxels
+		// from a surface, and a ray running along it would draw it as ground.)
+		float near = 1.5 * max(HIT_LIMIT, p_cone * t);
+		hit = d > -near && surface_distance(ro + rd * t, min(d, 0.0), scale) < near ? t : -1.0;
 	} else if (result == MARCH_HIT) {
 		if (d <= 0.0) {
 			hit = t; // grazing within a pixel

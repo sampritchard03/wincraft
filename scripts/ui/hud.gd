@@ -7,7 +7,7 @@ extends Control
 ##   material, brush radius and strength, symmetry, blocky mode, the
 ##   selection and undo / redo, with their icons (tool_*.png, stat_*.png);
 ## - top left, the status panel (panel.png): the current tool's hint, the
-##   object editor's or the connection's status (world.info_label);
+##   the connection's status (world.info_label);
 ## - top right, frames per second and, online, the players and traffic;
 ## - H shows every key (the help panel), Tab held the tool wheel
 ##   (radial_menu.gd), C the color picker (world.gd's color_panel, added here).
@@ -146,8 +146,13 @@ func toggle_help() -> void:
 	help_panel.visible = not help_panel.visible
 
 func _process(_delta: float) -> void:
-	update_status()  # (the editor and the connection set it too)
+	update_status()  # (the connection sets it too)
 	crosshair.visible = not radial.visible
+	# Drawing mode (R): the crosshair is where the mouse is.
+	var at := size * 0.5
+	if world.drawing and Input.mouse_mode == Input.MOUSE_MODE_CONFINED_HIDDEN:
+		at = get_local_mouse_position()
+	crosshair.position = at - crosshair.size * 0.5
 
 
 # --- Building it ----------------------------------------------------------------------
@@ -163,7 +168,7 @@ func _make_status() -> void:
 	status_icon = _icon(UiSkin.texture("stat_info"), 24.0)
 	status_icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	row.add_child(status_icon)
-	# The scene's Info label lives here now: the world, the object editor and
+	# The scene's Info label lives here now: the world and
 	# the connection write their messages into it.
 	var info: Label = world.info_label
 	info.get_parent().remove_child(info)
@@ -341,20 +346,22 @@ const HELP := [
 	["Paint fill (6 x3)", "Click: paints the surface colored like it there (strength: how alike the colors it takes in)"],
 	["Symmetry", ""],
 	["E / Q", "Symmetry axis along the view (on an object: fixed to it, along where a creature faces) / remove it"],
-	["Shift+E", "Mirror symmetry on an object: the half you're looking from mirrored onto the other (once; M has buttons too)"],
+	["Shift+E", "Mirror symmetry on an object: the half you're looking from mirrored onto the other (once)"],
 	["Transform (8)", "Click an object or creature to move or turn it (no selection needed); Ctrl+Z undoes"],
 	["Z,  + / -", "Mirror or radial, radial count"],
 	["Selection", ""],
 	["P", "Selection to a physics object (selected objects: back to ground)"],
 	["Select tools on an object", "Select it (RMB: let it go); not with ground"],
 	["Ctrl+C / Ctrl+V", "Copy / paste the selection, or the selected objects (pasted at the crosshair)"],
-	["Ctrl+P / Ctrl+O", "Export the selection or selected object / import a shape (Ctrl+Shift+O: import to paste)"],
+	["Ctrl+P / Ctrl+O", "Export the selection or selected object (a density shape, or a .glb model for Blender) / import a shape or .glb model (Ctrl+Shift+O: import a shape to paste)"],
 	["World", ""],
 	["F / G / X", "Throw a ball / drop a frog or chiggin / remove the one aimed at (Ctrl+Z brings it back)"],
 	["Shift+G", "Frog or chiggin for G"],
-	["M", "Edit the object aimed at"],
 	["B", "Blocky mode (its size: N)"],
 	["J", "Shadows on / off (for painting)"],
+	["F1", "Hide / show everything on screen but the world (for screenshots)"],
+	["F2", "Render distance: full, 1/2, 1/4, 1/8"],
+	["R", "Drawing mode: the camera holds still and the mouse moves the crosshair, to sculpt with"],
 	["Ctrl+Z / Ctrl+Y", "Undo / redo (Ctrl+Shift+Z too)"],
 	["K / L", "Grow / shrink"],
 	["V", "Walk / freecam / orbit cam (WASD, Space / Shift: up / down; orbit: Alt+wheel zooms)"],

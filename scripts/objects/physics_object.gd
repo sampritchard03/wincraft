@@ -5,8 +5,8 @@ extends DensityBody3D
 ## Plain physics objects are ground set loose: one shape (no parts) of
 ## terrain-sized voxels, so P puts one back into the terrain voxel for voxel.
 ## Entities (entity.gd: bouncy balls, frogs, chiggins) are the subcategory
-## that may have more: parts on joints (and the animations that move them) and
-## finer voxels.
+## with models: meshes made in Blender (.glb), with their skeletons and
+## animations.
 ##
 ##   PhysicsObject (this)
 ##   └─ Entity (entity.gd)
@@ -39,8 +39,7 @@ static func body_is_entity(p_body: Object) -> bool:
 
 ## p_shape as a plain physics object may have it: one grid (a model's parts
 ## merged where they are at rest), at its own voxel size (finer than the
-## terrain's is kept: the object editor sets it; an export and import keeps
-## it). p_shape itself if it already is; otherwise a new shape.
+## terrain's is kept: an export and import keeps it). p_shape itself if it already is; otherwise a new shape.
 static func conform_shape(p_shape: DensityShape) -> DensityShape:
 	if p_shape == null:
 		return null

@@ -16,6 +16,9 @@ const int MAX_BODY_SPHERES = 32; // SculptTerrain::MAX_BODY_SPHERES
 uniform vec4 body_spheres[MAX_BODY_SPHERES]; // xyz centre, w radius
 uniform vec4 body_colors[MAX_BODY_SPHERES]; // rgb, w: block texture layer, or -1 for the plain colour
 uniform int body_sphere_count = 0;
+// After the drawn ones, up to here: spheres that only cast shadows and
+// darken what's near (entities drawn as meshes: one round each, entity.gd).
+uniform int shadow_sphere_count = 0;
 
 // Density grids (bodies with a DensityShape), marched like the terrain. A
 // body is one grid or a model of several, its parts (each where its joint
@@ -339,7 +342,7 @@ bool grid_shadow(vec3 p, vec3 sun) {
 // doesn't shadow itself.
 bool sphere_shadow(vec3 p, vec3 sun) {
 	bool shadowed = false;
-	int count = min(body_sphere_count, MAX_BODY_SPHERES);
+	int count = min(max(body_sphere_count, shadow_sphere_count), MAX_BODY_SPHERES);
 	for (int i = 0; i < count; i++) {
 		vec3 oc = p - body_spheres[i].xyz;
 		float r = body_spheres[i].w;
@@ -356,7 +359,7 @@ bool sphere_shadow(vec3 p, vec3 sun) {
 // p_skip_sphere / p_skip_grid: the body p is on (-1 for none).
 float body_occlusion(vec3 p, vec3 n, int p_skip_sphere, int p_skip_grid) {
 	float occlusion = 0.0;
-	int spheres = min(body_sphere_count, MAX_BODY_SPHERES);
+	int spheres = min(max(body_sphere_count, shadow_sphere_count), MAX_BODY_SPHERES);
 	for (int i = 0; i < spheres; i++) {
 		if (i != p_skip_sphere) {
 			vec3 to = body_spheres[i].xyz - p;
@@ -402,56 +405,7 @@ int trace_spheres(vec3 ro, vec3 rd, out float r_t) {
 	return hit;
 }
 
-// Sun shadow maps (sun_shadows.gd, terrain_sun_map.gdshader): for each texel
-// of a square facing the sun, how far its ray from sun_map_origin went before
-// meeting the ground (/ sun_map_depth). Map 0 is fine and near the camera, map
-// 1 coarse and wide. Off (sun_map_on false) until both have been drawn.
-uniform bool sun_map_on = false;
-uniform sampler2D sun_map0 : filter_nearest;
-uniform sampler2D sun_map1 : filter_nearest;
-uniform vec3 sun_map_origin0;
-uniform vec3 sun_map_origin1;
-uniform float sun_map_extent0 = 256.0;
-uniform float sun_map_extent1 = 1536.0;
-uniform float sun_map_depth0 = 512.0;
-uniform float sun_map_depth1 = 1500.0;
-uniform vec3 sun_map_right;
-uniform vec3 sun_map_up;
-uniform float sun_map_size = 512.0;
-
-// A map texel's depth (0..1 of its map's depth): 16 bits, the high byte in
-// red and the low in green (terrain_sun_map.gdshader).
-float sun_map_depth(vec4 p_texel) {
-	return (floor(p_texel.r * 255.0 + 0.5) * 256.0 + floor(p_texel.g * 255.0 + 0.5)) / 65535.0;
-}
-
-// One map's verdict at p (1 lit, 0 shadow, between at an edge): four texels
-// around it compared and blended (so edges are smooth, not texel squares).
-// r_covered: whether p is inside the map at all.
-// (p_map picks sun_map0 or sun_map1 here, rather than the sampler being
-// passed in: Mali's compiler got the sampler argument wrong, darkening
-// everything.)
-float sun_map_lookup(int p_map, vec3 p_origin, float p_extent, float p_depth, vec3 p, vec3 sun, float p_bias, out bool r_covered) {
-	vec3 rel = p - p_origin;
-	vec2 uv = vec2(dot(rel, sun_map_right), dot(rel, sun_map_up)) / p_extent + 0.5;
-	float t = -dot(rel, sun); // how far along its texel's ray p is
-	r_covered = all(greaterThan(uv, vec2(0.01))) && all(lessThan(uv, vec2(0.99))) && t > 0.0 && t < p_depth;
-	if (!r_covered) {
-		return 1.0;
-	}
-	vec2 texel = uv * sun_map_size - 0.5;
-	vec2 b = floor(texel);
-	vec2 f = texel - b;
-	ivec2 c = ivec2(b);
-	int last = int(sun_map_size) - 1;
-	float lit[4];
-	for (int k = 0; k < 4; k++) {
-		ivec2 q = clamp(c + ivec2(k & 1, k >> 1), ivec2(0), ivec2(last));
-		vec4 texel = p_map == 0 ? texelFetch(sun_map0, q, 0) : texelFetch(sun_map1, q, 0);
-		lit[k] = t - p_bias <= sun_map_depth(texel) * p_depth ? 1.0 : 0.0;
-	}
-	return mix(mix(lit[0], lit[1], f.x), mix(lit[2], lit[3], f.x), f.y);
-}
+#include "res://shaders/sun_map.gdshaderinc"
 
 // The sun shadow from the maps (the bodies' own shadows as sun_shadow()).
 float sun_map_shadow(vec3 p, vec3 n, vec3 sun, float scale) {

@@ -6,17 +6,16 @@ extends "res://scripts/objects/entities/entity.gd"
 ## good shove knocks it over. Tipped past fall_angle it's down: it lies
 ## there a while (flailing: its air animation), then rolls itself upright.
 ##
-## Animation: its animations (in its AnimationPlayer) move its parts'
-## joints (DensityBody3D: "Parts/<part>" position / rotation / scale
-## tracks), played through an AnimationTree the script makes (_build_tree()):
+## Animation: its animations (the AnimationPlayer its model came with: made
+## in Blender, moving its skeleton's bones; an old density kind's move its
+## parts' joints, "Parts/<part>" tracks), played through an AnimationTree
+## the script makes (_build_tree()):
 ## a base layer, crossfaded from one animation into the next (each carrying
 ## on where it was when it loops: a walk interrupted by a moment's flap
 ## picks up mid-stride; one that doesn't loop starts over), and a head layer
 ## on top (head_animation: its tracks win). With no head animation (or one
-## with no keys), its part named "head" turns now and then to look about.
-## Edit them on one with the object editor (M); every one of a kind shares
-## them, and they're saved with the world ("Make game default" in the
-## editor makes them the game's own).
+## with no keys), its bone (or part) named "head" turns now and then to look
+## about.
 ##
 ## Far off (or behind the camera) the tree is advanced less often, by the
 ## time since; far enough away, not at all (it holds its pose). Moving a
@@ -43,8 +42,8 @@ const HEAD_PART := "head"
 ## Seconds to blend from one animation into the next.
 @export var blend_time := 0.25
 ## Which way its model faces: degrees about its up from the way the script
-## expects (_model_forward()), for a model made facing elsewhere. Every one of
-## a kind shares it (the object editor's "Faces" sets it; saved with the world).
+## expects (_model_forward()), for a model made facing elsewhere (set in its
+## scene).
 @export var facing_offset := 0.0
 ## And tilted this many degrees up (+) or down from level, about its side:
 ## for a model made leaning. Its up tilts with it (what it stands upright by).
@@ -52,7 +51,7 @@ const HEAD_PART := "head"
 
 enum State { UP, DOWN, RIGHTING }
 
-@onready var animator: AnimationPlayer = get_node_or_null("AnimationPlayer")
+var animator: AnimationPlayer = null
 var state := State.UP
 var down_timer := 0.0
 var air_time := 0.0
@@ -67,6 +66,7 @@ var tree_library: AnimationLibrary = null  # the library it was made for
 var base_names: Array = []
 var current_action := ""
 var head_part := -1
+var head_bone := -1  # a model's: its skeleton's head bone
 var head_animated := false
 var head_layered := false  # the head animation has keys: played on top
 ## Animation detail: time not yet played (see _process()).
@@ -125,6 +125,8 @@ func _move(_delta: float, _on_feet: bool) -> void:
 
 
 func _ready() -> void:
+	super()
+	animator = model_animator()
 	_build_tree()
 
 
@@ -142,6 +144,8 @@ func _build_tree() -> void:
 		add_child(tree)
 	tree.active = false
 	tree.anim_player = tree.get_path_to(animator)
+	# (A model's tracks are from its own root, as its player has them.)
+	tree.root_node = tree.get_path_to(animator.get_node(animator.root_node))
 	tree.callback_mode_process = AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
 	tree_library = animator.get_animation_library("") if animator.has_animation_library("") else null
 	base_names = _base_animations().filter(func(n: String) -> bool: return animator.has_animation(n))
@@ -153,12 +157,23 @@ func _build_tree() -> void:
 	blend.add_node("base", base)
 	head_animated = false
 	head_part = -1
-	if shape != null:
+	head_bone = -1
+	var head_path := ""
+	var skeleton := model_skeleton()
+	if skeleton != null:
+		for b in skeleton.get_bone_count():
+			if skeleton.get_bone_name(b).to_lower().contains(HEAD_PART):
+				head_bone = b
+				break
+		if head_bone >= 0:
+			var root := animator.get_node(animator.root_node)
+			head_path = "%s:%s" % [root.get_path_to(skeleton), skeleton.get_bone_name(head_bone)]
+	elif shape != null:
 		for k in shape.get_part_count():
 			if shape.get_part_name(k).to_lower().contains(HEAD_PART):
 				head_part = k
 				break
-	var head_path := "Parts/" + shape.get_part_name(head_part) if head_part >= 0 else ""
+		head_path = "Parts/" + shape.get_part_name(head_part) if head_part >= 0 else ""
 	for i in base_names.size():
 		var anim_name: String = base_names[i]
 		var anim := animator.get_animation(anim_name)
@@ -195,13 +210,7 @@ func _build_tree() -> void:
 	if head_layered:
 		tree.set("parameters/layer/blend_amount", 1.0)
 	current_action = ""
-	tree.active = not has_meta("editing") and get_meta("plays_animation", "") == ""
-
-
-## Its animations changed (the object editor, Update others): the tree
-## made again for them.
-func refresh_animation() -> void:
-	_build_tree()
+	tree.active = true
 
 
 ## Whether it's on its feet (not knocked over, and not long off the ground).
@@ -210,8 +219,8 @@ func on_feet() -> bool:
 
 
 func _physics_process(delta: float) -> void:
-	if has_meta("editing") or freeze:
-		return  # (the object editor has it, or it's pinned)
+	if freeze:
+		return  # (pinned)
 	var up := _up()
 	var tilt_angle := rad_to_deg(up.angle_to(Vector3.UP))
 	touching = get_contact_count() > 0
@@ -246,8 +255,9 @@ func _physics_process(delta: float) -> void:
 
 
 func _process(delta: float) -> void:
-	if has_meta("editing") or not get_meta("net_sim", true):
-		return  # (the editor plays its animations; a copy is posed by its owner)
+	super(delta)
+	if not get_meta("net_sim", true):
+		return  # (a copy is posed by its owner)
 	if animator != null and animator.is_playing():
 		animator.stop()  # (the tree plays them: both at once fight over the joints)
 	if tree == null or not tree.active:
@@ -296,7 +306,12 @@ func _animate(p_action: String, p_delta: float) -> void:
 		current_action = p_action
 		tree.set("parameters/base/transition_request", p_action)
 	tree.advance(p_delta)
-	if head_part < 0 or head_layered:
+	if head_layered:
+		return
+	if head_bone >= 0:
+		_turn_head_bone(p_delta)
+		return
+	if head_part < 0:
 		return
 	var node := get_part_node(head_part)
 	if node == null:
@@ -306,6 +321,22 @@ func _animate(p_action: String, p_delta: float) -> void:
 	var up := (get_part_frame(head_part).basis.inverse() * (_facing_basis() * Vector3.UP)).normalized()
 	var look := Quaternion(up, look_angle)
 	node.quaternion = look * node.quaternion if head_animated else look
+
+
+## The head bone turned about its up by where it looks (on top of what an
+## animation has it doing).
+func _turn_head_bone(p_delta: float) -> void:
+	var skeleton := model_skeleton()
+	if skeleton == null:
+		return
+	_look_around(p_delta)
+	# Its up, in the frame its pose turns it in (its parent bone's).
+	var parent := skeleton.get_bone_parent(head_bone)
+	var frame: Basis = skeleton.global_basis * (skeleton.get_bone_global_pose(parent).basis if parent >= 0 else Basis.IDENTITY)
+	var up := (frame.inverse() * _up()).normalized()
+	var look := Quaternion(up, look_angle)
+	var base := skeleton.get_bone_pose_rotation(head_bone) if head_animated else skeleton.get_bone_rest(head_bone).basis.get_rotation_quaternion()
+	skeleton.set_bone_pose_rotation(head_bone, look * base)
 
 
 func _animation(p_name: String) -> Animation:

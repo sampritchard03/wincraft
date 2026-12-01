@@ -53,8 +53,14 @@ static_assert(sizeof(GpuDab) == 208, "std430 layout");
 
 const char *BRUSH_SHADER = R"(
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifdef READ_IMAGE
+layout(set = 0, binding = 0, rgba8) uniform restrict image3D level_image;
+#define LEVEL_FETCH(c) imageLoad(level_image, c)
+#else
 layout(set = 0, binding = 0, rgba8) uniform restrict writeonly image3D level_image;
 layout(set = 0, binding = 1) uniform sampler3D level_texture; // (level 0 again, for reading)
+#define LEVEL_FETCH(c) texelFetch(level_texture, c, 0)
+#endif
 layout(set = 0, binding = 2, r32ui) uniform restrict uimage3D stroke_image;
 struct Dab {
 	ivec4 lo, n, rlo, rn, clone, misc;
@@ -109,7 +115,7 @@ int tile_of(ivec3 l) {
 	return flatten(l / 8, (D.rn.xyz + 7) / 8);
 }
 vec4 texel(ivec3 w) {
-	return texelFetch(level_texture, wrap3(w), 0);
+	return LEVEL_FETCH(wrap3(w));
 }
 int stored_of(vec4 t) {
 	return int(round(t.r * 255.0)) - 128;
@@ -289,7 +295,7 @@ void main() {
 	const ivec3 SIDES[6] = ivec3[](ivec3(-1, 0, 0), ivec3(1, 0, 0), ivec3(0, -1, 0), ivec3(0, 1, 0), ivec3(0, 0, -1), ivec3(0, 0, 1));
 	if (PASS == 0) { // PASS_SNAP
 		ivec3 s = snaps[D.misc.z + i / 4096].xyz * 16 + unflatten(i % 4096, ivec3(16));
-		int q = stored_of(texelFetch(level_texture, s, 0));
+		int q = stored_of(LEVEL_FETCH(s));
 		imageStore(stroke_image, s, uvec4((uint(q + 128) << 16) | (uint(q * 128) & 0xFFFFu)));
 	} else if (PASS == 1) { // PASS_BRUSH
 		ivec3 w = D.rlo.xyz + unflatten(i, D.rn.xyz);
@@ -440,7 +446,7 @@ void main() {
 		}
 		int q = int(clamp(steps, -127.0, 127.0));
 		ivec3 s = wrap3(w);
-		vec4 t = texelFetch(level_texture, s, 0);
+		vec4 t = LEVEL_FETCH(s);
 		uint material = m & 0xFFFFu;
 		bool changed = q != stored_of(t) || material != material_of(t);
 		if (changed) {
@@ -464,7 +470,7 @@ bool ClipGpu::init_brush() {
 	for (int pass = 0; pass < PASS_COUNT; pass++) {
 		Ref<RDShaderSource> source;
 		source.instantiate();
-		source->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, vformat("#version 450\n#define PASS %d\n", pass) + BRUSH_SHADER);
+		source->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, vformat("#version 450\n#define PASS %d\n", pass) + read_define() + BRUSH_SHADER);
 		const Ref<RDShaderSPIRV> spirv = rd->shader_compile_spirv_from_source(source);
 		const String error = spirv.is_valid() ? spirv->get_stage_compile_error(RenderingDevice::SHADER_STAGE_COMPUTE) : String("no SPIR-V");
 		if (!error.is_empty()) {
@@ -672,13 +678,15 @@ void ClipGpu::prepare_dabs(std::vector<Vector3i> &r_touched, std::vector<uint8_t
 			uniforms.push_back(u);
 		};
 		add(RenderingDevice::UNIFORM_TYPE_IMAGE, 0, texture_rids[0]);
-		Ref<RDUniform> sampled;
-		sampled.instantiate();
-		sampled->set_uniform_type(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE);
-		sampled->set_binding(1);
-		sampled->add_id(sampler);
-		sampled->add_id(texture_rids[0]);
-		uniforms.push_back(sampled);
+		if (!read_image) {
+			Ref<RDUniform> sampled;
+			sampled.instantiate();
+			sampled->set_uniform_type(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE);
+			sampled->set_binding(1);
+			sampled->add_id(sampler);
+			sampled->add_id(texture_rids[0]);
+			uniforms.push_back(sampled);
+		}
 		add(RenderingDevice::UNIFORM_TYPE_IMAGE, 2, stroke_rid);
 		add(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 3, dab_buffer);
 		add(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 4, snap_buffer);

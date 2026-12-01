@@ -5,6 +5,9 @@
 #include "sculpt_terrain.h"
 
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/mesh_instance3d.hpp>
+#include <godot_cpp/classes/skeleton3d.hpp>
+#include <godot_cpp/classes/skin.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -58,6 +61,25 @@ Basis zero_basis() {
 	return Basis(Vector3(), Vector3(), Vector3());
 }
 
+// A mesh model's hull's planes (DensityBody3D::build_dop()): facing the
+// cube's 6 faces (+x, -x, +y, -y, +z, -z first), 12 edges and 8 corners.
+const std::vector<Vector3> &dop_normals() {
+	static const std::vector<Vector3> list = [] {
+		std::vector<Vector3> out = { Vector3(1, 0, 0), Vector3(-1, 0, 0), Vector3(0, 1, 0), Vector3(0, -1, 0), Vector3(0, 0, 1), Vector3(0, 0, -1) };
+		for (int x = -1; x <= 1; x++) {
+			for (int y = -1; y <= 1; y++) {
+				for (int z = -1; z <= 1; z++) {
+					if (std::abs(x) + std::abs(y) + std::abs(z) >= 2) {
+						out.push_back(Vector3((float)x, (float)y, (float)z).normalized());
+					}
+				}
+			}
+		}
+		return out;
+	}();
+	return list;
+}
+
 } // namespace
 
 // --- DensityBody3D -----------------------------------------------------------------
@@ -86,6 +108,18 @@ void DensityBody3D::_notification(int p_what) {
 		world_centers.clear();
 	} else if (p_what == NOTIFICATION_EXIT_TREE) {
 		list.erase(std::remove(list.begin(), list.end(), this), list.end());
+	} else if (p_what == NOTIFICATION_INTERNAL_PROCESS) {
+		// Sculpted meshes drawn as they are now: once a frame, however many dabs.
+		mesh_commit_due = false;
+		for (size_t k = 0; k < meshes.size(); k++) {
+			if (meshes[k].is_valid() && meshes[k]->commit()) {
+				MeshInstance3D *node = mesh_node((int)k);
+				if (node != nullptr && node->get_mesh() != meshes[k]->get_output_mesh()) {
+					node->set_mesh(meshes[k]->get_output_mesh());
+				}
+			}
+		}
+		set_process_internal(false);
 	}
 }
 
@@ -159,7 +193,8 @@ void DensityBody3D::wake() {
 
 bool DensityBody3D::shape_changed() const {
 	if (shape.is_null()) {
-		return false;
+		// A sculpted mesh: its hull made again at most every 100 ms meanwhile.
+		return hull_mode() && get_mesh_version() != dop_version && (dop_version < 0 || now_ms() - inertia_ms >= 100);
 	}
 	if (synced_shape != shape.ptr() || synced_version != shape->get_structure_version()) {
 		return true; // (parts added or taken away: at once)
@@ -357,6 +392,18 @@ Transform3D DensityBody3D::get_part_frame(int p_part) {
 
 PackedFloat32Array DensityBody3D::get_part_pose() const {
 	PackedFloat32Array out;
+	if (mesh_mode()) {
+		const Skeleton3D *skeleton = model_skeleton();
+		for (int k = 0; skeleton != nullptr && k < skeleton->get_bone_count(); k++) {
+			const Vector3 p = skeleton->get_bone_pose_position(k);
+			const Quaternion q = skeleton->get_bone_pose_rotation(k);
+			const Vector3 sc = skeleton->get_bone_pose_scale(k);
+			for (float v : { p.x, p.y, p.z, q.x, q.y, q.z, q.w, sc.x, sc.y, sc.z }) {
+				out.push_back(v);
+			}
+		}
+		return out;
+	}
 	for (size_t k = 0; k < part_node_ids.size(); k++) {
 		const Node3D *node = Object::cast_to<Node3D>(ObjectDB::get_instance(part_node_ids[k]));
 		const Vector3 p = node != nullptr ? node->get_position() : Vector3();
@@ -371,6 +418,21 @@ PackedFloat32Array DensityBody3D::get_part_pose() const {
 
 void DensityBody3D::blend_part_pose(const PackedFloat32Array &p_pose, double p_weight) {
 	constexpr int N = 10; // position, rotation, scale
+	if (mesh_mode()) {
+		Skeleton3D *skeleton = model_skeleton();
+		for (int k = 0; skeleton != nullptr && k < skeleton->get_bone_count() && (int64_t)(k * N + N - 1) < p_pose.size(); k++) {
+			const float *v = p_pose.ptr() + k * N;
+			Quaternion q(v[3], v[4], v[5], v[6]);
+			if (!q.is_normalized()) {
+				q = q.length_squared() > 1e-8f ? q.normalized() : Quaternion();
+			}
+			const float w = (float)std::min(p_weight, 1.0);
+			skeleton->set_bone_pose_position(k, skeleton->get_bone_pose_position(k).lerp(Vector3(v[0], v[1], v[2]), w));
+			skeleton->set_bone_pose_rotation(k, skeleton->get_bone_pose_rotation(k).normalized().slerp(q, w));
+			skeleton->set_bone_pose_scale(k, skeleton->get_bone_pose_scale(k).lerp(Vector3(v[7], v[8], v[9]), w));
+		}
+		return;
+	}
 	for (size_t k = 0; k < part_node_ids.size() && (int64_t)(k * N + N - 1) < p_pose.size(); k++) {
 		Node3D *node = Object::cast_to<Node3D>(ObjectDB::get_instance(part_node_ids[k]));
 		if (node == nullptr) {
@@ -564,6 +626,62 @@ void DensityBody3D::update_inertia() {
 		inverse_inertia_local = std::abs(inertia.determinant()) > 1e-12 ? inertia.inverse() : Basis();
 		return;
 	}
+	if (hull_mode()) {
+		// A mesh model: its hull, probed by spheres round its surface; its
+		// inertia a solid box's as big as the hull.
+		build_dop();
+		const std::vector<Vector3> &normals = dop_normals();
+		com_local = auto_center_of_mass ? dop_center : center_of_mass;
+		// Half sizes along x, y, z (the first six planes face +-x, +-y, +-z).
+		const Vector3 half(0.5f * (dop_offsets[0] + dop_offsets[1]), 0.5f * (dop_offsets[2] + dop_offsets[3]), 0.5f * (dop_offsets[4] + dop_offsets[5]));
+		const float smallest_half = std::max(std::min(half.x, std::min(half.y, half.z)), 0.05f);
+		constexpr int PROBES = 64;
+		const float area = 4.0f * (float)Math_PI * (half.x * half.y + half.y * half.z + half.z * half.x) / 3.0f;
+		const float spacing = std::sqrt(area / PROBES);
+		const float r = std::clamp(0.6f * spacing, std::min(0.25f, smallest_half), smallest_half);
+		for (int i = 0; i < PROBES; i++) {
+			// Fibonacci sphere directions from the hull's middle.
+			const float y = 1.0f - 2.0f * (i + 0.5f) / PROBES;
+			const float ring = std::sqrt(std::max(0.0f, 1.0f - y * y));
+			const float a = (float)i * 2.39996323f;
+			const Vector3 u(std::cos(a) * ring, y, std::sin(a) * ring);
+			float t = 1e30f;
+			Vector3 facing = u;
+			for (size_t k = 0; k < normals.size(); k++) {
+				const float along = u.dot(normals[k]);
+				if (along <= 1e-4f) {
+					continue;
+				}
+				const float tk = (dop_offsets[k] - dop_center.dot(normals[k])) / along;
+				if (tk < t) {
+					t = tk;
+					facing = normals[k];
+				}
+			}
+			if (t >= 1e29f) {
+				continue;
+			}
+			const Vector3 at = dop_center + u * std::max(t, 0.0f) - facing * r;
+			local_offsets.push_back((at - com_local) * scale);
+			local_radii.push_back(r * (float)scale);
+		}
+		const Vector3 size = half * 2.0f * (float)scale;
+		const Vector3 shift = (dop_center - com_local) * scale;
+		const double m = mass;
+		const double diag[3] = { m / 12.0 * (size.y * size.y + size.z * size.z), m / 12.0 * (size.x * size.x + size.z * size.z),
+			m / 12.0 * (size.x * size.x + size.y * size.y) };
+		for (int a = 0; a < 3; a++) {
+			for (int b = 0; b < 3; b++) {
+				inertia.rows[a][b] = (a == b ? diag[a] + m * shift.length_squared() : 0.0) - m * shift[a] * shift[b];
+			}
+		}
+		model_lo = Vector3(-dop_offsets[1], -dop_offsets[3], -dop_offsets[5]);
+		model_hi = Vector3(dop_offsets[0], dop_offsets[2], dop_offsets[4]);
+		has_model_box = true;
+		finish_offsets();
+		inverse_inertia_local = std::abs(inertia.determinant()) > 1e-12 ? inertia.inverse() : Basis();
+		return;
+	}
 	{
 		com_local = center_of_mass;
 		double total = 0.0;
@@ -636,7 +754,7 @@ void DensityBody3D::finish_offsets() {
 	}
 	// Probes are small, but a grid body can't slip through much less than
 	// about its own size in a substep: count its reach, not its probes.
-	if (shape.is_valid()) {
+	if (solid_model()) {
 		smallest = std::max(smallest, std::min(bound * 0.5f, 3.0f));
 	}
 }
@@ -829,7 +947,7 @@ void DensityBody3D::collide_terrain(SculptTerrain *p_terrain, double p_rest_spee
 	// A grid has many small probes: each one's impulse, but one push out of
 	// the ground (along the deepest), or neighbouring probes would each push
 	// it the whole way and it would never rest.
-	const bool grid = shape.is_valid();
+	const bool grid = solid_model();
 	double deepest = 0.0;
 	Vector3 deepest_normal;
 	for (const SphereGroup &g : groups) {
@@ -844,9 +962,10 @@ void DensityBody3D::collide_terrain(SculptTerrain *p_terrain, double p_rest_spee
 		for (int i = g.begin; i < g.end; i++) {
 			const Vector3 c = world_centers[i];
 			const double r = world_radii[i];
-			// The density is (about) the signed distance to the surface,
-			// positive inside: a sphere is r + density deep in the ground.
-			const double depth = r + p_terrain->get_density(c);
+			// The signed distance to the surface, positive inside: a sphere
+			// is r + that deep in the ground. (Not the density itself: that's
+			// only a bound on it; see get_surface_density().)
+			const double depth = r + p_terrain->get_surface_density(c, r + 1.0);
 			if (depth <= 0.0) {
 				continue;
 			}
@@ -1101,11 +1220,11 @@ void DensityBody3D::step_group(SculptTerrain *p_terrain, std::vector<DensityBody
 			// Each of a's probes against b's density; for two grids, both
 			// ways round (a grid's probes are only its skin points).
 			auto probe = [&](DensityBody3D *p_from, DensityBody3D *p_into) {
-				const bool grid = p_from->shape.is_valid();
+				const bool grid = p_from->solid_model();
 				// p_into's grid box (its own space), grown by a voxel: beyond it
 				// there's only air, so a probe clear of it by more than its radius
 				// needs no density lookup.
-				const bool boxed = p_into->shape.is_valid() && p_into->has_model_box;
+				const bool boxed = p_into->solid_model() && p_into->has_model_box;
 				const Vector3 box_lo = p_into->model_lo, box_hi = p_into->model_hi;
 				double deepest = 0.0;
 				Vector3 deepest_normal;
@@ -1144,7 +1263,7 @@ void DensityBody3D::step_group(SculptTerrain *p_terrain, std::vector<DensityBody
 				}
 			};
 			probe(a, b);
-			if (a->shape.is_valid() && b->shape.is_valid()) {
+			if (a->solid_model() && b->solid_model()) {
 				probe(b, a);
 			}
 			if (touched) {
@@ -1335,6 +1454,12 @@ double DensityBody3D::distance_at(const Vector3 &p_point, Vector3 &r_normal) {
 		r_normal = rotation.xform(grid_normal(local));
 		return grid_density(local) * scale;
 	}
+	if (hull_mode()) {
+		Vector3 n;
+		const float d = dop_distance(to_local(p_point), &n);
+		r_normal = rotation.xform(n);
+		return -d * scale;
+	}
 	if (capsule_radius > 0.0) {
 		Vector3 d;
 		const double inside = capsule_inside(p_point, d);
@@ -1361,6 +1486,9 @@ double DensityBody3D::density_at(const Vector3 &p_point) {
 	}
 	if (shape.is_valid()) {
 		return grid_density(to_local(p_point)) * scale;
+	}
+	if (hull_mode()) {
+		return -dop_distance(to_local(p_point)) * scale;
 	}
 	if (capsule_radius > 0.0) {
 		Vector3 d;
@@ -1436,6 +1564,9 @@ double DensityBody3D::get_bound_radius() {
 }
 
 bool DensityBody3D::apply_brush(const Vector3 &p_center, double p_radius, double p_strength, int p_mode, int p_material) {
+	if (mesh_mode()) {
+		return mesh_brush(p_center, p_radius, p_strength, p_mode, p_material);
+	}
 	if (shape.is_null()) {
 		return false;
 	}
@@ -1483,6 +1614,9 @@ bool DensityBody3D::apply_brush(const Vector3 &p_center, double p_radius, double
 }
 
 bool DensityBody3D::paint_color(const Vector3 &p_center, double p_radius, const Color &p_color, double p_opacity, double p_hardness, double p_scatter, int p_seed) {
+	if (mesh_mode()) {
+		return mesh_paint(p_center, p_radius, p_color, p_opacity, p_hardness, p_scatter, p_seed);
+	}
 	if (shape.is_null()) {
 		return false;
 	}
@@ -1499,6 +1633,11 @@ bool DensityBody3D::paint_color(const Vector3 &p_center, double p_radius, const 
 }
 
 int DensityBody3D::paint_fill(const Vector3 &p_center, double p_threshold, int p_material, const Color &p_color, double p_opacity, double p_scatter, int p_seed) {
+	if (mesh_mode()) {
+		const SculptTerrain *terrain = SculptTerrain::get_singleton();
+		const Color color = p_material >= 0 && terrain != nullptr ? terrain->get_material_color(p_material) : p_color;
+		return mesh_fill(p_center, p_threshold, color, p_opacity, p_scatter, p_seed);
+	}
 	if (shape.is_null()) {
 		return 0;
 	}
@@ -1513,6 +1652,13 @@ int DensityBody3D::paint_fill(const Vector3 &p_center, double p_threshold, int p
 }
 
 void DensityBody3D::begin_grab() {
+	if (mesh_mode()) {
+		for (size_t k = 0; k < meshes.size(); k++) {
+			meshes[k]->set_pose(mesh_skin((int)k, false));
+			meshes[k]->begin_grab();
+		}
+		return;
+	}
 	if (shape.is_null()) {
 		return;
 	}
@@ -1533,6 +1679,9 @@ bool DensityBody3D::warp(const Vector3 &p_center, const Vector3 &p_delta, double
 }
 
 bool DensityBody3D::warp_copies(const PackedVector3Array &p_centers, const PackedVector3Array &p_deltas, double p_radius, bool p_grab) {
+	if (mesh_mode()) {
+		return mesh_warp(p_centers, p_deltas, p_radius, p_grab);
+	}
 	if (shape.is_null() || p_centers.is_empty()) {
 		return false;
 	}
@@ -1558,6 +1707,9 @@ bool DensityBody3D::warp_copies(const PackedVector3Array &p_centers, const Packe
 }
 
 bool DensityBody3D::twist(const PackedVector3Array &p_centers, const Array &p_bases, double p_radius) {
+	if (mesh_mode()) {
+		return mesh_twist(p_centers, p_bases, p_radius);
+	}
 	if (shape.is_null() || p_centers.is_empty()) {
 		return false;
 	}
@@ -1582,6 +1734,9 @@ bool DensityBody3D::twist(const PackedVector3Array &p_centers, const Array &p_ba
 }
 
 void DensityBody3D::end_grab() {
+	for (const Ref<SculptMesh> &m : meshes) {
+		m->end_grab();
+	}
 	for (const Ref<DensityShape> &grid : part_shapes) {
 		if (grid.is_valid()) {
 			grid->end_grab();
@@ -1592,6 +1747,9 @@ void DensityBody3D::end_grab() {
 }
 
 Variant DensityBody3D::raycast(const Vector3 &p_from, const Vector3 &p_direction, double p_max_distance) {
+	if (mesh_mode()) {
+		return mesh_raycast(p_from, p_direction, p_max_distance);
+	}
 	if (p_direction.length_squared() < 1e-12f || (spheres.is_empty() && shape.is_null())) {
 		return Variant();
 	}
@@ -1647,6 +1805,406 @@ Dictionary DensityBody3D::raycast_bodies(const Vector3 &p_from, const Vector3 &p
 	return best;
 }
 
+// --- Mesh models -------------------------------------------------------------------------
+
+void DensityBody3D::set_mesh_instances(const Array &p_nodes) {
+	mesh_node_ids.clear();
+	meshes.clear();
+	for (int64_t i = 0; i < p_nodes.size(); i++) {
+		MeshInstance3D *node = Object::cast_to<MeshInstance3D>(p_nodes[i]);
+		if (node == nullptr || node->get_mesh().is_null()) {
+			continue;
+		}
+		Ref<SculptMesh> mesh;
+		mesh.instantiate();
+		if (!mesh->set_mesh(node->get_mesh())) {
+			continue;
+		}
+		mesh_node_ids.push_back(node->get_instance_id());
+		meshes.push_back(mesh);
+	}
+	dop_version = -1;
+	inertia_dirty = true;
+	world_centers.clear();
+	wake();
+}
+
+Array DensityBody3D::get_mesh_instances() const {
+	Array out;
+	for (size_t k = 0; k < mesh_node_ids.size(); k++) {
+		out.push_back(mesh_node((int)k));
+	}
+	return out;
+}
+
+Array DensityBody3D::get_mesh_models() const {
+	Array out;
+	for (const Ref<SculptMesh> &m : meshes) {
+		out.push_back(m);
+	}
+	return out;
+}
+
+Array DensityBody3D::get_mesh_edits() const {
+	Array out;
+	for (const Ref<SculptMesh> &m : meshes) {
+		out.push_back(m->is_edited() ? Variant(m->get_edits()) : Variant());
+	}
+	return out;
+}
+
+void DensityBody3D::set_mesh_edits(const Array &p_edits) {
+	bool any = false;
+	for (size_t k = 0; k < meshes.size() && (int64_t)k < p_edits.size(); k++) {
+		if (p_edits[k].get_type() == Variant::DICTIONARY) {
+			any |= meshes[k]->set_edits(p_edits[k]);
+		}
+	}
+	if (any) {
+		mesh_edited();
+		refresh_mesh_hull();
+	}
+}
+
+int64_t DensityBody3D::get_mesh_version() const {
+	int64_t total = 0;
+	for (const Ref<SculptMesh> &m : meshes) {
+		total += m->get_version();
+	}
+	return total;
+}
+
+Array DensityBody3D::snapshot_meshes() const {
+	Array out;
+	for (const Ref<SculptMesh> &m : meshes) {
+		out.push_back(m->duplicate_mesh());
+	}
+	return out;
+}
+
+void DensityBody3D::restore_meshes(const Array &p_copies) {
+	for (size_t k = 0; k < meshes.size() && (int64_t)k < p_copies.size(); k++) {
+		meshes[k]->copy_state_from(p_copies[k]);
+	}
+	mesh_edited();
+	refresh_mesh_hull();
+}
+
+void DensityBody3D::set_mesh_hull(bool p_value) {
+	mesh_hull = p_value;
+	inertia_dirty = true;
+	world_centers.clear();
+	wake();
+}
+
+Vector4 DensityBody3D::get_shadow_sphere() {
+	if (!stepped || inertia_dirty || shape_changed()) {
+		begin_step(false);
+	}
+	float radius;
+	Vector3 centre = com;
+	if (hull_mode() && has_model_box) {
+		const Vector3 half = (model_hi - model_lo) * 0.5f;
+		radius = 0.8f * (half.x + half.y + half.z) / 3.0f * (float)scale;
+		centre = com + rotation.xform((dop_center - com_local) * scale);
+	} else {
+		radius = spheres.is_empty() ? bound : spheres[0].w * (float)scale;
+	}
+	return Vector4(centre.x, centre.y, centre.z, radius);
+}
+
+void DensityBody3D::refresh_mesh_hull() {
+	if (mesh_mode()) {
+		dop_version = -1;
+		inertia_dirty = true;
+		wake();
+	}
+}
+
+MeshInstance3D *DensityBody3D::mesh_node(int p_index) const {
+	if (p_index < 0 || p_index >= (int)mesh_node_ids.size()) {
+		return nullptr;
+	}
+	return Object::cast_to<MeshInstance3D>(ObjectDB::get_instance(mesh_node_ids[p_index]));
+}
+
+Skeleton3D *DensityBody3D::model_skeleton() const {
+	for (size_t k = 0; k < mesh_node_ids.size(); k++) {
+		MeshInstance3D *node = mesh_node((int)k);
+		if (node == nullptr || node->get_skeleton_path().is_empty()) {
+			continue;
+		}
+		Skeleton3D *skeleton = Object::cast_to<Skeleton3D>(node->get_node_or_null(node->get_skeleton_path()));
+		if (skeleton != nullptr) {
+			return skeleton;
+		}
+	}
+	return nullptr;
+}
+
+std::vector<Transform3D> DensityBody3D::mesh_skin(int p_index, bool p_rest) const {
+	std::vector<Transform3D> out;
+	MeshInstance3D *node = mesh_node(p_index);
+	if (node == nullptr || p_index >= (int)meshes.size() || !meshes[p_index]->is_skinned() || node->get_skeleton_path().is_empty()) {
+		return out;
+	}
+	Skeleton3D *skeleton = Object::cast_to<Skeleton3D>(node->get_node_or_null(node->get_skeleton_path()));
+	if (skeleton == nullptr) {
+		return out;
+	}
+	auto pose = [&](int p_bone) {
+		return p_rest ? skeleton->get_bone_global_rest(p_bone) : skeleton->get_bone_global_pose(p_bone);
+	};
+	const Ref<Skin> skin = node->get_skin();
+	if (skin.is_valid()) {
+		for (int i = 0; i < skin->get_bind_count(); i++) {
+			int bone = skin->get_bind_bone(i);
+			if (bone < 0) {
+				bone = skeleton->find_bone(String(skin->get_bind_name(i)));
+			}
+			out.push_back(bone >= 0 && bone < skeleton->get_bone_count() ? pose(bone) * skin->get_bind_pose(i) : Transform3D());
+		}
+	} else {
+		// No skin of its own: the skeleton's bones, bound where they rest.
+		for (int bone = 0; bone < skeleton->get_bone_count(); bone++) {
+			out.push_back(pose(bone) * skeleton->get_bone_global_rest(bone).affine_inverse());
+		}
+	}
+	return out;
+}
+
+bool DensityBody3D::mesh_space(int p_index, Transform3D &r_to_mesh, Transform3D &r_from_mesh, float &r_scale) const {
+	MeshInstance3D *node = mesh_node(p_index);
+	if (node == nullptr || !node->is_inside_tree()) {
+		return false;
+	}
+	r_from_mesh = node->get_global_transform();
+	r_to_mesh = r_from_mesh.affine_inverse();
+	r_scale = std::max(r_from_mesh.basis.get_column(0).length(), 1e-6f);
+	return true;
+}
+
+void DensityBody3D::build_dop() {
+	const std::vector<Vector3> &normals = dop_normals();
+	dop_offsets.assign(normals.size(), -1e30f);
+	dop_version = get_mesh_version();
+	const Transform3D to_node = is_inside_tree() ? get_global_transform().affine_inverse() : Transform3D();
+	bool any = false;
+	for (size_t k = 0; k < meshes.size(); k++) {
+		MeshInstance3D *node = mesh_node((int)k);
+		if (node == nullptr) {
+			continue;
+		}
+		// The mesh at rest (its skeleton's rest pose), in the body's space.
+		const Transform3D mesh_to_node = node->is_inside_tree() ? to_node * node->get_global_transform() : node->get_transform();
+		const std::vector<Transform3D> skin = mesh_skin((int)k, true);
+		std::vector<Vector3> points;
+		meshes[k]->rest_posed(skin, points);
+		for (const Vector3 &q : points) {
+			const Vector3 p = mesh_to_node.xform(q);
+			for (size_t i = 0; i < normals.size(); i++) {
+				dop_offsets[i] = std::max(dop_offsets[i], normals[i].dot(p));
+			}
+			any = true;
+		}
+	}
+	if (!any) {
+		dop_offsets.assign(normals.size(), 0.5f);
+	}
+	dop_center = Vector3(0.5f * (dop_offsets[0] - dop_offsets[1]), 0.5f * (dop_offsets[2] - dop_offsets[3]), 0.5f * (dop_offsets[4] - dop_offsets[5]));
+}
+
+float DensityBody3D::dop_distance(const Vector3 &p_local, Vector3 *r_normal) const {
+	const std::vector<Vector3> &normals = dop_normals();
+	float best = -1e30f;
+	int which = 2;
+	for (size_t i = 0; i < normals.size() && i < dop_offsets.size(); i++) {
+		const float d = normals[i].dot(p_local) - dop_offsets[i];
+		if (d > best) {
+			best = d;
+			which = (int)i;
+		}
+	}
+	if (r_normal != nullptr) {
+		*r_normal = normals[which];
+	}
+	return best;
+}
+
+void DensityBody3D::mesh_edited() {
+	if (!mesh_commit_due) {
+		mesh_commit_due = true;
+		set_process_internal(true);
+	}
+	wake();
+}
+
+bool DensityBody3D::mesh_brush(const Vector3 &p_center, double p_radius, double p_strength, int p_mode, int p_material) {
+	enum { PAINT = 4 };
+	if (p_mode == PAINT) {
+		// A block painted on: its average colour.
+		const SculptTerrain *terrain = SculptTerrain::get_singleton();
+		if (terrain == nullptr || p_material < 0) {
+			return false;
+		}
+		return mesh_paint(p_center, p_radius, terrain->get_material_color(p_material), 1.0, 0.5, 0.0, 0);
+	}
+	bool any = false;
+	for (size_t k = 0; k < meshes.size(); k++) {
+		Transform3D to_mesh, from_mesh;
+		float s;
+		if (!mesh_space((int)k, to_mesh, from_mesh, s)) {
+			continue;
+		}
+		meshes[k]->set_pose(mesh_skin((int)k, false));
+		meshes[k]->set_layer_scale(1.0f / s);
+		const Vector3 plane_point = flatten_plane_set ? to_mesh.xform(flatten_point) : Vector3();
+		const Vector3 plane_normal = flatten_plane_set ? to_mesh.basis.xform(flatten_normal).normalized() : Vector3(0, 1, 0);
+		any |= meshes[k]->brush(to_mesh.xform(p_center), p_radius / s, p_strength / s, p_mode, flatten_plane_set, plane_point, plane_normal, Color());
+	}
+	if (any) {
+		mesh_edited();
+	}
+	return any;
+}
+
+bool DensityBody3D::mesh_paint(const Vector3 &p_center, double p_radius, const Color &p_color, double p_opacity, double p_hardness, double p_scatter, int p_seed) {
+	bool any = false;
+	for (size_t k = 0; k < meshes.size(); k++) {
+		Transform3D to_mesh, from_mesh;
+		float s;
+		if (!mesh_space((int)k, to_mesh, from_mesh, s)) {
+			continue;
+		}
+		meshes[k]->set_pose(mesh_skin((int)k, false));
+		any |= meshes[k]->paint(to_mesh.xform(p_center), p_radius / s, p_color.srgb_to_linear(), p_opacity, p_hardness, p_scatter, p_seed); // (vertex colours are linear)
+	}
+	if (any) {
+		mesh_edited();
+	}
+	return any;
+}
+
+int DensityBody3D::mesh_fill(const Vector3 &p_center, double p_threshold, const Color &p_color, double p_opacity, double p_scatter, int p_seed) {
+	// The mesh nearest the point (the one it's on).
+	int best = -1;
+	float nearest = 1e30f;
+	for (size_t k = 0; k < meshes.size(); k++) {
+		Transform3D to_mesh, from_mesh;
+		float s;
+		if (!mesh_space((int)k, to_mesh, from_mesh, s)) {
+			continue;
+		}
+		meshes[k]->set_pose(mesh_skin((int)k, false));
+		Vector3 lo, hi;
+		meshes[k]->posed_bounds(lo, hi);
+		const Vector3 c = to_mesh.xform(p_center);
+		const float d = c.distance_to(c.clamp(lo, hi)) * s;
+		if (d < nearest) {
+			nearest = d;
+			best = (int)k;
+		}
+	}
+	if (best < 0) {
+		return 0;
+	}
+	Transform3D to_mesh, from_mesh;
+	float s;
+	mesh_space(best, to_mesh, from_mesh, s);
+	const int count = meshes[best]->fill(to_mesh.xform(p_center), p_threshold, p_color.srgb_to_linear(), p_opacity, p_scatter, p_seed);
+	if (count > 0) {
+		mesh_edited();
+	}
+	return count;
+}
+
+bool DensityBody3D::mesh_warp(const PackedVector3Array &p_centers, const PackedVector3Array &p_deltas, double p_radius, bool p_grab) {
+	bool any = false;
+	for (size_t k = 0; k < meshes.size(); k++) {
+		Transform3D to_mesh, from_mesh;
+		float s;
+		if (!mesh_space((int)k, to_mesh, from_mesh, s)) {
+			continue;
+		}
+		if (!p_grab) {
+			meshes[k]->set_pose(mesh_skin((int)k, false));
+		}
+		std::vector<Vector3> centers, deltas;
+		for (int64_t i = 0; i < std::min(p_centers.size(), p_deltas.size()); i++) {
+			centers.push_back(to_mesh.xform(p_centers[i]));
+			deltas.push_back(to_mesh.basis.xform(p_deltas[i]));
+		}
+		any |= meshes[k]->warp(centers, deltas, p_radius / s, p_grab);
+	}
+	if (any) {
+		mesh_edited();
+	}
+	return any;
+}
+
+bool DensityBody3D::mesh_twist(const PackedVector3Array &p_centers, const Array &p_bases, double p_radius) {
+	bool any = false;
+	for (size_t k = 0; k < meshes.size(); k++) {
+		Transform3D to_mesh, from_mesh;
+		float s;
+		if (!mesh_space((int)k, to_mesh, from_mesh, s)) {
+			continue;
+		}
+		std::vector<Vector3> centers;
+		std::vector<Basis> bases;
+		for (int64_t i = 0; i < std::min<int64_t>(p_centers.size(), p_bases.size()); i++) {
+			centers.push_back(to_mesh.xform(p_centers[i]));
+			const Basis b = p_bases[i];
+			bases.push_back(to_mesh.basis * b * from_mesh.basis); // (the same turn and scale, about the mesh's axes)
+		}
+		any |= meshes[k]->twist(centers, bases, p_radius / s);
+	}
+	if (any) {
+		mesh_edited();
+	}
+	return any;
+}
+
+Variant DensityBody3D::mesh_raycast(const Vector3 &p_from, const Vector3 &p_direction, double p_max_distance) {
+	if (p_direction.length_squared() < 1e-12f) {
+		return Variant();
+	}
+	if (!stepped || inertia_dirty || shape_changed()) {
+		begin_step(false);
+	}
+	const Vector3 dir = p_direction.normalized();
+	// Only near it: its hull's reach, with room for limbs an animation moves out.
+	const double radius = bound * 1.5 + 1.0;
+	const Vector3 oc = p_from - com;
+	const double b = oc.dot(dir), c = oc.length_squared() - radius * radius;
+	if (b * b - c < 0.0 || (c > 0.0 && b > 0.0)) {
+		return Variant();
+	}
+	double best = p_max_distance;
+	bool hit = false;
+	for (size_t k = 0; k < meshes.size(); k++) {
+		Transform3D to_mesh, from_mesh;
+		float s;
+		if (!mesh_space((int)k, to_mesh, from_mesh, s)) {
+			continue;
+		}
+		meshes[k]->set_pose(mesh_skin((int)k, false));
+		const Vector3 from = to_mesh.xform(p_from);
+		const Vector3 d = to_mesh.basis.xform(dir);
+		const double t = meshes[k]->raycast(from, d, best / s + 1e-3);
+		if (t < 0.0) {
+			continue;
+		}
+		const Vector3 at = from_mesh.xform(from + d.normalized() * (float)t);
+		const double distance = at.distance_to(p_from);
+		if (distance < best) {
+			best = distance;
+			hit = true;
+		}
+	}
+	return hit ? Variant(p_from + dir * (float)best) : Variant();
+}
+
 void DensityBody3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_spheres", "spheres"), &DensityBody3D::set_spheres);
 	ClassDB::bind_method(D_METHOD("get_spheres"), &DensityBody3D::get_spheres);
@@ -1696,6 +2254,18 @@ void DensityBody3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_contact_body", "index"), &DensityBody3D::get_contact_body);
 	ClassDB::bind_method(D_METHOD("is_touching_terrain"), &DensityBody3D::is_touching_terrain);
 	ClassDB::bind_method(D_METHOD("get_global_center_of_mass"), &DensityBody3D::get_global_center_of_mass);
+	ClassDB::bind_method(D_METHOD("set_mesh_instances", "nodes"), &DensityBody3D::set_mesh_instances);
+	ClassDB::bind_method(D_METHOD("get_mesh_instances"), &DensityBody3D::get_mesh_instances);
+	ClassDB::bind_method(D_METHOD("get_mesh_models"), &DensityBody3D::get_mesh_models);
+	ClassDB::bind_method(D_METHOD("is_mesh_model"), &DensityBody3D::is_mesh_model);
+	ClassDB::bind_method(D_METHOD("get_mesh_edits"), &DensityBody3D::get_mesh_edits);
+	ClassDB::bind_method(D_METHOD("set_mesh_edits", "edits"), &DensityBody3D::set_mesh_edits);
+	ClassDB::bind_method(D_METHOD("get_mesh_version"), &DensityBody3D::get_mesh_version);
+	ClassDB::bind_method(D_METHOD("snapshot_meshes"), &DensityBody3D::snapshot_meshes);
+	ClassDB::bind_method(D_METHOD("restore_meshes", "copies"), &DensityBody3D::restore_meshes);
+	ClassDB::bind_method(D_METHOD("refresh_mesh_hull"), &DensityBody3D::refresh_mesh_hull);
+	ClassDB::bind_method(D_METHOD("set_mesh_hull", "on"), &DensityBody3D::set_mesh_hull);
+	ClassDB::bind_method(D_METHOD("get_mesh_hull"), &DensityBody3D::get_mesh_hull);
 	ClassDB::bind_method(D_METHOD("set_shape", "shape"), &DensityBody3D::set_shape);
 	ClassDB::bind_method(D_METHOD("get_shape"), &DensityBody3D::get_shape);
 	ClassDB::bind_method(D_METHOD("get_part_count"), &DensityBody3D::get_part_count);
@@ -1981,6 +2551,11 @@ double DensityCharacter3D::worst_gap(SculptTerrain *p_terrain, const Vector3 &p_
 					// Densities can overstate the distance (up to ~1.7x): half of it.
 					sample_margin[k] = (float)(0.5 * (g + samples[k].w) - samples[k].w * 0.5 - CLEAR_GAP);
 					sample_feet[k] = p_feet;
+					if (g < 1.0) {
+						// Maybe touching: the density's only a bound on the
+						// distance (often well under it), so the real one.
+						g = -p_terrain->get_surface_density(c, samples[k].w + 2.0) - samples[k].w;
+					}
 				} else {
 					Vector3 n;
 					g = gap(p_terrain, c, samples[k].w, true, n);
@@ -1999,7 +2574,7 @@ double DensityCharacter3D::worst_gap(SculptTerrain *p_terrain, const Vector3 &p_
 }
 
 double DensityCharacter3D::gap(SculptTerrain *p_terrain, const Vector3 &p_center, double p_radius, bool p_bodies, Vector3 &r_normal) const {
-	const double distance = -p_terrain->get_density(p_center); // to the ground, from the centre
+	const double distance = -p_terrain->get_surface_density(p_center, p_radius + 2.0); // to the ground, from the centre
 	double best = distance - p_radius;
 	r_normal = Vector3(0, 1, 0);
 	if (best < 1.0) {
@@ -2193,21 +2768,34 @@ bool DensityCharacter3D::move_and_slide() {
 			if (worst >= -1e-3) {
 				break;
 			}
+			const bool is_wall = out.y < floor_cos && out.y > -0.7;
+			// A wall's way out, level: walking into a steep slope mustn't
+			// lift the player up it (pushed out and slid along its normal,
+			// every step, it would climb it and fly off the top).
+			Vector3 level(out.x, 0.0f, out.z);
+			const bool level_out = is_wall && level.length_squared() > 1e-6f;
+			if (level_out) {
+				level.normalize();
+			}
 			if (out.y >= floor_cos) {
 				// A floor: straight up, enough to clear it (as far along the
 				// normal as it's in), so rough ground doesn't push sideways.
 				r_feet.y += (float)(-worst / out.y);
+			} else if (level_out) {
+				r_feet += level * (float)(-worst / std::max((double)level.dot(out), 0.3));
 			} else {
 				r_feet += out * -worst;
 			}
-			wall |= out.y < floor_cos && out.y > -0.7;
+			wall |= is_wall;
 			if (p_slide) {
 				touched = true;
 				classify(out);
-				// Slide: no velocity left into what it hit.
-				const double into = velocity.dot(out);
+				// Slide: no velocity left into what it hit (into a wall: none
+				// left sideways into it, and none gained upwards).
+				const Vector3 against = level_out ? level : out;
+				const double into = velocity.dot(against);
 				if (into < 0.0) {
-					velocity -= out * into;
+					velocity -= against * into;
 				}
 			}
 		}

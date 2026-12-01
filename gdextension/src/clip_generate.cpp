@@ -39,12 +39,24 @@ struct GpuSettings {
 	int32_t b[4]; // cell size, octaves, caves, has features (at this spacing: per level below)
 	float c[4]; // detail, detail frequency, min radius, margin
 	float d[4]; // terrain scale, terrain height, sea level, terrain top
-	float e[4]; // terrain bottom, terrain version, -, -
-	int32_t fbm_repeats[4];
-	int32_t fbm_octaves[4];
-	float fbm_k[4];
-	int32_t noise_repeats[4]; // overhang, caves
-	float noise_k[4];
+	float e[4]; // terrain bottom, terrain version, overhang, overhang lipschitz
+	int32_t m[4]; // surface, soil, rock, shore materials
+	int32_t m2[4]; // cliff, band materials, cloud layers, -
+	float f[4]; // continent, hills, mountain amounts, mountain dip
+	float g[4]; // soil depth, shore height, cliff slope (< 0: none), band height
+	float h[4]; // sea depth, cave width, cave depth, terrace height
+	float t[4]; // terrace sharpness, warp amount, tunnels' distance per unit, cloud thickness
+	float k[4]; // cloud altitude, amplitude, threshold, flatness
+	float l[4]; // cloud puffiness, layer gap, cave entrances (0: none), top
+	float q[4]; // cloud bottom, cavern threshold, cavern change per voxel, cavern y scale
+	// tiled_fbm(): continent, hills, mountains, ridge, warp, clouds, -, -
+	int32_t fbm_repeats[8];
+	int32_t fbm_octaves[8];
+	float fbm_k[8];
+	// tiled_noise(): overhang, tunnels, caverns, caverns (finer), cloud puffs, cave entrances, -, -
+	int32_t noise_repeats[8];
+	float noise_k[8];
+	float noise_wavelength[8];
 };
 struct GpuGenBlock {
 	int32_t storage[4]; // first texel in storage; w: level
@@ -71,15 +83,25 @@ struct GpuShape {
 
 const char *GEN_SHADER = R"(
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifdef READ_IMAGE
+layout(set = 0, binding = 0, rgba8) uniform restrict image3D level_images[5];
+#define LEVEL_FETCH(l, c) imageLoad(level_images[l], c)
+#else
 layout(set = 0, binding = 0, rgba8) uniform restrict writeonly image3D level_images[5];
 layout(set = 0, binding = 1) uniform sampler3D level_textures[5];
+#define LEVEL_FETCH(l, c) texelFetch(level_textures[l], c, 0)
+#endif
 layout(set = 0, binding = 2, std430) restrict readonly buffer Settings {
 	ivec4 a, b;
 	vec4 c, d, e;
-	ivec4 fbm_repeats, fbm_octaves;
-	vec4 fbm_k;
-	ivec4 noise_repeats;
-	vec4 noise_k;
+	ivec4 m, m2;
+	vec4 f, g, h, t, k, l, q;
+	int fbm_repeats[8];
+	int fbm_octaves[8];
+	float fbm_k[8];
+	int noise_repeats[8];
+	float noise_k[8];
+	float noise_wavelength[8];
 	uint perm[1536]; // simplex, Perlin, Perlin caves: 512 each
 } S;
 struct GenBlock {
@@ -90,7 +112,7 @@ struct Cell {
 	vec4 centre, depth;
 };
 layout(set = 0, binding = 4, std430) restrict readonly buffer Cells { Cell cells[]; };
-layout(set = 0, binding = 5, std430) restrict buffer Columns { vec2 columns[]; };
+layout(set = 0, binding = 5, std430) restrict buffer Columns { vec4 columns[]; }; // VoxelWorld::TerrainColumn
 struct Instance {
 	vec4 shift, origin, row0, row1, row2, lo, hi;
 };
@@ -112,14 +134,7 @@ const float DENSITY_CLAMP = 127.0 / 16.0;
 const uint MAT_GRASS = 0u, MAT_DIRT = 1u, MAT_STONE = 2u, MAT_SAND = 3u, MATERIAL_COUNT = 8u;
 const int PERLIN = 512, CAVES = 1024;
 // voxel_world.cpp's terrain constants.
-const float OVERHANG = 4.0;
-const float OVERHANG_FREQUENCY = 1.0 / 24.0;
-const float OVERHANG_LIPSCHITZ = 1.0 + OVERHANG * OVERHANG_FREQUENCY * 2.2;
-const float CAVE_FREQUENCY = 1.0 / 40.0;
-const float CAVE_WIDTH = 0.085;
-const float CAVE_DEPTH = 90.0;
-const float SAND_BELOW = 2.0;
-const float SEA_BASIN = 0.5;
+// (The rest are per world: the settings.)
 
 int P(int base, int i) {
 	return int(S.perm[base + i]);
@@ -213,9 +228,12 @@ float simplex_fbm(float x, float y, float z, int octaves) {
 	return total > 0.0 ? sum / total : 0.0;
 }
 
+// v modulo period, 0 .. period - 1. Only ever `%` of non-negative numbers:
+// a negative one gives the wrong answer on some GPUs (computed as unsigned:
+// NVIDIA, Vulkan and D3D12 alike), which moved the ground wherever a noise
+// lattice coordinate went negative (the continents' finer octaves).
 int wrap_period(int v, int period) {
-	int m = v % period;
-	return m < 0 ? m + period : m;
+	return v >= 0 ? v % period : period - 1 - (-1 - v) % period;
 }
 int hash2(int base, int x, int y) {
 	return P(base, (P(base, x & 255) + y) & 255);
@@ -264,45 +282,138 @@ float smooth01(float a, float b, float x) {
 	float t = clamp((x - a) / (b - a), 0.0, 1.0);
 	return t * t * (3.0 - 2.0 * t);
 }
-// tiled_fbm(): which (0..3: continent, hills, mountains, ridge) with its offset.
+// IslandSettings::rock_at(): rock, or in bands of rock and the band material.
+uint rock_at(float y) {
+	return uint(S.g.w > 0.0 && (int(floor(y / S.g.w)) & 1) != 0 ? S.m2.y : S.m.z);
+}
+// tiled_fbm(): which (0..5: continent, hills, mountains, ridge, warp, clouds) with its offset.
 float tiled_fbm(float x, float z, int which, float offset) {
 	float k = S.fbm_k[which];
 	return perlin2_fbm_periodic(x * k + offset, z * k + offset * 0.7, S.fbm_octaves[which], S.fbm_repeats[which]);
 }
-float terrain_base_height(float fx, float fz) {
+// VoxelWorld::terrace().
+float terrace(float h) {
+	float T = S.h.w;
+	if (T <= 0.0) {
+		return h;
+	}
+	float u = h / T;
+	float i = floor(u);
+	float sharp = S.t.x;
+	float r = clamp((u - i - sharp) / (1.0 - sharp), 0.0, 1.0);
+	r = r * r * (3.0 - 2.0 * r);
+	return (i + r) * T;
+}
+// VoxelWorld::terrace_steepest(), terrace_safety().
+float terrace_steepest(vec4 column, float down, float up) {
+	float T = S.h.w;
+	float sharp = S.t.x;
+	float u0 = (column.z - down) / T, u1 = (column.z + up) / T;
+	float peak = 1.5 / (1.0 - sharp);
+	float p = floor(u0) + sharp + 0.5 * (1.0 - sharp);
+	float most;
+	if (u1 - u0 >= 1.0 || (p >= u0 && p <= u1) || (p + 1.0 >= u0 && p + 1.0 <= u1)) {
+		most = peak;
+	} else {
+		float t0 = clamp((u0 - floor(u0) - sharp) / (1.0 - sharp), 0.0, 1.0);
+		float t1 = clamp((u1 - floor(u1) - sharp) / (1.0 - sharp), 0.0, 1.0);
+		most = max(6.0 * t0 * (1.0 - t0), 6.0 * t1 * (1.0 - t1)) / (1.0 - sharp);
+	}
+	return max(column.y, column.w * most);
+}
+float terrace_safety(vec4 column, float base, float reach) {
+	float e = abs(base);
+	if (e <= 0.0) {
+		return 1.0;
+	}
+	bool air = base < 0.0;
+	float T = S.h.w, sharp = S.t.x;
+	float w = reach * column.w + 1.0;
+	float steepest = terrace_steepest(column, air ? 0.0 : w, air ? w : 0.0);
+	float bound = e * sqrt(1.0 + column.y * column.y) / sqrt(1.0 + steepest * steepest);
+	float u = column.z / T, i = floor(u), f = u - i;
+	if (f < sharp) {
+		float gap = (air ? i + sharp - u : f) * T;
+		bound = max(bound, gap / (column.w * 1.25 + 0.05));
+	}
+	return min(1.0, bound / e);
+}
+// VoxelWorld::terrain_raw_height() (terrain_base_height(): terraced).
+float terrain_raw_height(float fx, float fz) {
 	float H = S.d.y;
+	if (S.t.y > 0.0) {
+		float wx = tiled_fbm(fx, fz, 4, 211.0) * S.t.y;
+		float wz = tiled_fbm(fx, fz, 4, -157.0) * S.t.y;
+		fx += wx;
+		fz += wz;
+	}
 	float continent = tiled_fbm(fx, fz, 0, 0.0);
 	float hills = tiled_fbm(fx, fz, 1, 101.0);
 	float mountains = smooth01(-0.1, 0.35, tiled_fbm(fx, fz, 2, -63.0));
 	float ridge = 1.0 - abs(tiled_fbm(fx, fz, 3, 5.0));
-	float h = 6.0 + H * (0.6 * continent + 0.45 * hills + mountains * (1.8 * ridge * ridge - 0.3));
+	float h = 6.0 + H * (S.f.x * continent + S.f.y * hills + mountains * (S.f.z * ridge * ridge - S.f.w));
 	if (S.b.w >= 2) {
-		h -= H * SEA_BASIN * smooth01(-0.05, -0.35, continent);
+		h -= H * S.h.x * smooth01(-0.05, -0.35, continent);
 	}
 	return h;
 }
-float tiled_noise(int base, int which, float x, float y, float z, float wavelength, float y_scale) {
-	return perlin3_periodic(base, x * S.noise_k[which], y / wavelength * y_scale, z * S.noise_k[which], S.noise_repeats[which]);
+// tiled_noise(): which (0..5: overhang, tunnels, caverns, finer caverns, puffs, cave entrances).
+float tiled_noise(int base, int which, float x, float y, float z, float y_scale) {
+	return perlin3_periodic(base, x * S.noise_k[which], y / S.noise_wavelength[which] * y_scale, z * S.noise_k[which], S.noise_repeats[which]);
 }
-float terrain_at(int x, int y, int z, float h, float slope, float accuracy, int spacing, out uint material) {
+// VoxelWorld::detail_kept().
+float detail_kept(float wavelength, int spacing) {
+	if (spacing <= 1) {
+		return 1.0;
+	}
+	float t = clamp((float(spacing) / wavelength - 0.2) / 0.3, 0.0, 1.0);
+	return 1.0 - t * t * (3.0 - 2.0 * t);
+}
+float terrain_at(int x, int y, int z, vec4 column, float accuracy, int spacing, out uint material) {
+	float h = column.x, slope = column.y;
 	float fy = float(y);
 	float vertical = h - fy;
 	float ground = vertical / sqrt(1.0 + slope * slope);
-	if (abs(ground) < accuracy + OVERHANG) {
-		ground += OVERHANG * tiled_noise(PERLIN, 0, float(x), float(y), float(z), 1.0 / OVERHANG_FREQUENCY, 1.0);
-	} else {
-		ground += ground > 0.0 ? -OVERHANG : OVERHANG;
+	float overhang_amount = S.e.z * detail_kept(S.noise_wavelength[0], spacing);
+	float overhang = overhang_amount;
+	if (S.h.w > 0.0) {
+		overhang *= sqrt(1.0 + column.w * column.w) / sqrt(1.0 + slope * slope);
 	}
-	ground /= OVERHANG_LIPSCHITZ;
+	float divisor = max(1.0, (1.0 + overhang_amount * 2.2 / S.noise_wavelength[0]) / 1.5); // (VoxelWorld::overhang_divisor())
+	float safety = S.h.w > 0.0 ? terrace_safety(column, vertical / sqrt(1.0 + slope * slope), min(accuracy, abs(vertical) + 1.0)) : 1.0;
+	// (The noise wherever it can matter: as generate_terrain_at().)
+	if ((abs(ground) - overhang) * safety < accuracy * divisor) {
+		ground += overhang * tiled_noise(PERLIN, 0, float(x), float(y), float(z), 1.0);
+	} else {
+		ground += ground > 0.0 ? -overhang : overhang;
+	}
+	ground /= divisor;
+	float surface = ground;
+	ground *= safety;
 	bool in_cave_rock = false;
-	if (S.b.z != 0 && spacing <= 4 && vertical > 3.0 && vertical < CAVE_DEPTH && ground > -accuracy) {
-		const float f = CAVE_FREQUENCY;
-		float per_unit = 1.0 / (2.2 * 1.5 * f);
-		float narrowing = max(0.0, 8.0 - (vertical - 3.0)) + max(0.0, 8.0 - (CAVE_DEPTH - vertical));
-		float a = tiled_noise(PERLIN, 1, float(x), float(y), float(z), 1.0 / f, 1.5);
-		if ((abs(a) - CAVE_WIDTH) * per_unit + narrowing < min(ground, accuracy)) {
-			float b = tiled_noise(CAVES, 1, float(x), float(y), float(z), 1.0 / f, 1.5);
-			float cave = (sqrt(a * a + b * b) - CAVE_WIDTH) * per_unit + narrowing;
+	float cave_depth = S.h.z;
+	float per_unit = S.t.z;
+	float radius = S.h.y * per_unit;
+	bool coarse_caves = spacing > 4 && float(spacing) <= radius && S.l.z > 0.0; // (as generate_terrain_at())
+	if (S.b.z != 0 && (spacing <= 4 || coarse_caves) && ground > -accuracy) {
+		// (IslandSettings::cave_narrowing(): closing up smoothly near the
+		// surface and the bottom of their band, except where they open.)
+		float shell = max(6.0, 1.5 * float(spacing)); // (cave_shell())
+		float open = 0.0;
+		if (S.l.z > 0.0 && (coarse_caves || ground < radius + max(12.0, shell))) { // (cave_open_reach())
+			float n = tiled_noise(CAVES, 5, float(x), 0.37 * S.noise_wavelength[5], float(z), 1.0);
+			float t = clamp((n - (0.55 - 1.1 * S.l.z)) / 0.25, 0.0, 1.0); // (cave_open())
+			open = t * t * (3.0 - 2.0 * t);
+		}
+		float seal = max(0.0, radius + shell - ground);
+		float widen = 0.5 * max(0.0, 12.0 - max(ground, 0.0));
+		float narrowing = seal + (-widen - seal) * open + max(0.0, vertical - (cave_depth - radius));
+		float least = min(ground, accuracy);
+		bool here = spacing <= 4 || (open > 0.0 && float(spacing) <= radius); // (caves_at())
+		float a = here && narrowing - radius < least ? tiled_noise(PERLIN, 1, float(x), float(y), float(z), 1.5) : 1.0;
+		if ((abs(a) - S.h.y) * per_unit + narrowing < least) {
+			float b = tiled_noise(CAVES, 1, float(x), float(y), float(z), 1.5);
+			float cave = (sqrt(a * a + b * b) - S.h.y) * per_unit + narrowing;
 			if (cave < ground) {
 				ground = cave;
 				in_cave_rock = true;
@@ -310,31 +421,164 @@ float terrain_at(int x, int y, int z, float h, float slope, float accuracy, int 
 		}
 	}
 	float sp = float(spacing);
-	bool low = h < S.d.z + SAND_BELOW;
+	bool low = h < S.d.z + S.g.y;
+	bool steep = S.g.z >= 0.0 && slope > S.g.z;
+	uint shore = uint(S.m.w);
+	uint top_material = uint(steep ? S.m2.x : S.m.x);
+	uint soil_material = uint(steep ? S.m2.x : S.m.y);
 	if (in_cave_rock) {
-		material = MAT_STONE;
-	} else if (ground < max(1.2, sp)) {
-		material = low ? MAT_SAND : MAT_GRASS;
-	} else if (ground < max(4.0, 2.0 * sp)) {
-		material = low ? MAT_SAND : MAT_DIRT;
+		material = rock_at(fy);
+	} else if (surface < max(1.2, sp)) {
+		material = low ? shore : top_material;
+	} else if (surface < max(S.g.x, 2.0 * sp)) {
+		material = low ? shore : soil_material;
 	} else {
-		material = MAT_STONE;
+		material = rock_at(fy);
 	}
 	return ground;
 }
-float terrain(int x, int y, int z, float accuracy, int spacing, vec2 column, out uint material) {
+float terrain(int x, int y, int z, float accuracy, int spacing, vec4 column, out uint material) {
 	float fy = float(y);
 	float top = S.d.w;
 	if (fy > top + accuracy) {
-		material = MAT_GRASS;
+		material = uint(S.m.x);
 		return -(fy - top);
 	}
-	float floor_y = S.e.x - CAVE_DEPTH;
+	float floor_y = S.e.x - S.h.z;
 	if (fy < floor_y - accuracy) {
-		material = MAT_STONE;
+		material = rock_at(fy);
 		return floor_y - fy;
 	}
-	return terrain_at(x, y, z, column.x, column.y, accuracy, spacing, material);
+	return terrain_at(x, y, z, column, accuracy, spacing, material);
+}
+
+// --- Cloud lands (VoxelWorld::generate_clouds()) ---
+
+struct CloudColumn {
+	float height[4];
+	float slope[4];
+};
+float cloud_cover(float x, float z, int layer) {
+	return tiled_fbm(x, z, 5, 37.0 + 53.0 * float(layer));
+}
+// IslandSettings::cloud_height().
+float cloud_height(float cover) {
+	float c = cover - S.k.z;
+	return c > 0.0 ? S.t.w * (sqrt(c / 0.3 + 0.25) - 0.5) : S.k.y * c;
+}
+CloudColumn cloud_column(int x, int z) {
+	CloudColumn c;
+	float fx = float(x), fz = float(z);
+	for (int l = 0; l < 4; l++) {
+		c.height[l] = 0.0;
+		c.slope[l] = 0.0;
+		if (l < S.m2.z) {
+			c.height[l] = cloud_height(cloud_cover(fx, fz, l));
+			float gx = (cloud_height(cloud_cover(fx + 1.0, fz, l)) - cloud_height(cloud_cover(fx - 1.0, fz, l))) * 0.5;
+			float gz = (cloud_height(cloud_cover(fx, fz + 1.0, l)) - cloud_height(cloud_cover(fx, fz - 1.0, l))) * 0.5;
+			c.slope[l] = sqrt(gx * gx + gz * gz);
+		}
+	}
+	return c;
+}
+float clouds(int x, int y, int z, float accuracy, int spacing, CloudColumn column, out uint material) {
+	float fy = float(y);
+	float top = S.l.w, bottom = S.q.x;
+	if (fy > top + accuracy || fy < bottom - accuracy) {
+		material = uint(S.m.x);
+		return fy > top ? -(fy - top) : -(bottom - fy);
+	}
+	float puff = S.l.x * detail_kept(S.noise_wavelength[4], spacing);
+	float flat_under = S.k.w, lipschitz = max(1.0, (1.0 + puff * (2.2 / S.noise_wavelength[4] + S.k.w * 0.125)) / 1.5); // (VoxelWorld::cloud_divisor())
+	float best = -1e30;
+	bool best_under = false;
+	for (int l = 0; l < S.m2.z; l++) {
+		float base = S.k.x + float(l) * S.l.y;
+		float h = column.height[l];
+		float slope = column.slope[l], under_slope = slope * (1.0 - flat_under);
+		float d_top = (base + h - fy) / sqrt(1.0 + slope * slope);
+		float d_under = (fy - (base - h * (1.0 - flat_under))) / sqrt(1.0 + under_slope * under_slope);
+		float d = min(d_top, d_under);
+		if (puff > 0.0) {
+			if (abs(d) - puff < accuracy * lipschitz) { // (as generate_clouds())
+				float under = clamp((fy - base) * 0.125 + 0.5, 0.0, 1.0);
+				float weight = 1.0 + (under - 1.0) * flat_under;
+				d += puff * weight * tiled_noise(CAVES, 4, float(x), float(y), float(z), 1.0);
+			} else {
+				d += d > 0.0 ? -puff : puff;
+			}
+		}
+		d /= lipschitz;
+		if (d > best) {
+			best = d;
+			best_under = d_under < d_top;
+		}
+	}
+	best = min(best, min(top - fy, fy - bottom));
+	float sp = float(spacing);
+	if (best_under) {
+		material = rock_at(fy);
+	} else if (best < max(1.2, sp)) {
+		material = uint(S.m.x);
+	} else if (best < max(S.g.x, 2.0 * sp)) {
+		material = uint(S.m.y);
+	} else {
+		material = rock_at(fy);
+	}
+	return best;
+}
+// VoxelWorld::add_clouds().
+float add_clouds(int x, int y, int z, float density, float accuracy, int spacing, CloudColumn column, inout uint material) {
+	if (S.m2.z <= 0 || density >= accuracy) {
+		return density;
+	}
+	uint m;
+	float c = clouds(x, y, z, accuracy, spacing, column, m);
+	if (c > density) {
+		material = m;
+		return c;
+	}
+	return density;
+}
+
+// --- Caves world (VoxelWorld::generate_caves()) ---
+
+float cavern_field(int x, int y, int z) {
+	float stretch = S.q.w;
+	return (tiled_noise(PERLIN, 2, float(x), float(y), float(z), stretch) + 0.5 * tiled_noise(CAVES, 3, float(x), float(y), float(z), stretch)) * (1.0 / 1.5);
+}
+float cavern(int x, int y, int z) {
+	return (S.q.y - cavern_field(x, y, z)) / S.q.z;
+}
+float tunnels(int x, int y, int z, float far_away) {
+	float per_unit = S.t.z;
+	float a = tiled_noise(PERLIN, 1, float(x), float(y), float(z), 1.5);
+	if ((abs(a) - S.h.y) * per_unit >= far_away) {
+		return far_away;
+	}
+	float b = tiled_noise(CAVES, 1, float(x), float(y), float(z), 1.5);
+	return min((sqrt(a * a + b * b) - S.h.y) * per_unit, far_away);
+}
+float caves(int x, int y, int z, float accuracy, int spacing, out uint material) {
+	float d = cavern(x, y, z);
+	bool tunnel = false;
+	if (S.b.z != 0 && spacing <= 4 && d > -accuracy) {
+		float t = tunnels(x, y, z, min(d, accuracy));
+		if (t < d) {
+			d = t;
+			tunnel = true;
+		}
+	}
+	float sp = float(spacing);
+	float soil = max(S.g.x, 2.0 * sp);
+	material = rock_at(float(y));
+	if (!tunnel && d < soil && d > -soil) {
+		int up = int(ceil(soil)) + 1;
+		if (cavern(x, y + up, z) < 0.0 && cavern(x, y - 2, z) > 0.0) {
+			material = d < max(1.2, sp) ? uint(S.m.x) : uint(S.m.y);
+		}
+	}
+	return d;
 }
 
 // --- Islands ---
@@ -408,34 +652,42 @@ float islands(GenBlock g, int x, int y, int z, int octaves, float accuracy, int 
 		best = max(best, d + fatten(radius, spacing));
 		float sp = float(spacing);
 		bool top = q.y > -(detail + 3.0 + sp);
-		float skin = max(1.5, 0.9 * sp), soil = max(4.5, 1.8 * sp);
-		material = !top ? MAT_STONE : (best < skin ? MAT_GRASS : (best < soil ? MAT_DIRT : MAT_STONE));
+		float skin = max(1.5, 0.9 * sp), soil = max(S.g.x * 1.125, 1.8 * sp);
+		uint rock = rock_at(float(y));
+		material = !top ? rock : (best < skin ? uint(S.m.x) : (best < soil ? uint(S.m.y) : rock));
 		return best;
 	}
-	material = MAT_STONE;
+	material = rock_at(float(y));
 	return best;
 }
 
 // --- The generator (VoxelWorld::generate()) ---
 
-float ground_within(GenBlock g, int x, int y, int z, int octaves, float accuracy, int spacing, vec2 column, out uint material) {
+float ground_within(GenBlock g, int x, int y, int z, int octaves, float accuracy, int spacing, vec4 column, CloudColumn cloud, out uint material) {
 	if (S.a.x == 1) {
-		return terrain(x, y, z, accuracy, spacing, column, material);
+		float d = terrain(x, y, z, accuracy, spacing, column, material);
+		return add_clouds(x, y, z, d, accuracy, spacing, cloud, material);
+	}
+	if (S.a.x == 2) {
+		return clouds(x, y, z, accuracy, spacing, cloud, material);
+	}
+	if (S.a.x == 3) {
+		return caves(x, y, z, accuracy, spacing, material);
 	}
 	return islands(g, x, y, z, octaves, accuracy, spacing, material);
 }
-float ground(GenBlock g, int x, int y, int z, int octaves, float accuracy, int spacing, vec2 column, out uint material) {
+float ground(GenBlock g, int x, int y, int z, int octaves, float accuracy, int spacing, vec4 column, CloudColumn cloud, out uint material) {
 	int y_min = S.a.z, y_max = S.a.w;
 	if (y >= y_max) {
-		float edge = ground_within(g, x, y_max - 1, z, octaves, accuracy, spacing, column, material);
+		float edge = ground_within(g, x, y_max - 1, z, octaves, accuracy, spacing, column, cloud, material);
 		return min(edge, 0.5) - float(y - (y_max - 1));
 	}
 	if (y < y_min) {
-		float edge = ground_within(g, x, y_min, z, octaves, accuracy, spacing, column, material);
+		float edge = ground_within(g, x, y_min, z, octaves, accuracy, spacing, column, cloud, material);
 		float beyond = float(y_min - y);
 		return edge > 0.0 ? edge + beyond : edge - beyond;
 	}
-	return ground_within(g, x, y, z, octaves, accuracy, spacing, column, material);
+	return ground_within(g, x, y, z, octaves, accuracy, spacing, column, cloud, material);
 }
 float feature_value(Instance it, vec3 q, out uint material) {
 	Shape shape = shapes[int(it.lo.w)];
@@ -460,8 +712,8 @@ float feature_value(Instance it, vec3 q, out uint material) {
 	}
 	return inside > 0.0 ? -out_dist : -sqrt(out_dist * out_dist + inside * inside);
 }
-float generate(GenBlock g, int x, int y, int z, int octaves, float accuracy, int spacing, vec2 column, out uint material) {
-	float d = ground(g, x, y, z, octaves, accuracy, spacing, column, material);
+float generate(GenBlock g, int x, int y, int z, int octaves, float accuracy, int spacing, vec4 column, CloudColumn cloud, out uint material) {
+	float d = ground(g, x, y, z, octaves, accuracy, spacing, column, cloud, material);
 	if (g.misc.x == 0) {
 		return d;
 	}
@@ -494,6 +746,19 @@ uvec2 render_bytes(uint m) {
 	return uvec2(m < MATERIAL_COUNT && m < 128u ? m : MAT_STONE, 0u);
 }
 
+// A column's ground height and slope, and the same before the terraces
+// (VoxelWorld::terrain_column()).
+vec4 column_at(int x, int z) {
+	float fx = float(x), fz = float(z);
+	float r0 = terrain_raw_height(fx, fz);
+	float rx1 = terrain_raw_height(fx + 1.0, fz), rx0 = terrain_raw_height(fx - 1.0, fz);
+	float rz1 = terrain_raw_height(fx, fz + 1.0), rz0 = terrain_raw_height(fx, fz - 1.0);
+	float gx = (terrace(rx1) - terrace(rx0)) * 0.5;
+	float gz = (terrace(rz1) - terrace(rz0)) * 0.5;
+	float rgx = (rx1 - rx0) * 0.5, rgz = (rz1 - rz0) * 0.5;
+	return vec4(terrace(r0), sqrt(gx * gx + gz * gz), r0, sqrt(rgx * rgx + rgz * rgz));
+}
+
 void main() {
 	int i = int((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x);
 	if (i >= p.a.y) {
@@ -503,13 +768,9 @@ void main() {
 		GenBlock g = blocks[owners[i / 256]];
 		int level = g.storage.w, s = 1 << level;
 		int ws = S.a.y;
-		int x = (((g.world.x + (i % 16)) * s) % ws + ws) % ws;
-		int z = (((g.world.z + ((i / 16) % 16)) * s) % ws + ws) % ws;
-		float fx = float(x), fz = float(z);
-		float h = terrain_base_height(fx, fz);
-		float gx = (terrain_base_height(fx + 1.0, fz) - terrain_base_height(fx - 1.0, fz)) * 0.5;
-		float gz = (terrain_base_height(fx, fz + 1.0) - terrain_base_height(fx, fz - 1.0)) * 0.5;
-		columns[g.misc.y + i % 256] = vec2(h, sqrt(gx * gx + gz * gz));
+		int x = wrap_period((g.world.x + (i % 16)) * s, ws);
+		int z = wrap_period((g.world.z + ((i / 16) % 16)) * s, ws);
+		columns[g.misc.y + i % 256] = column_at(x, z);
 		return;
 	}
 	// GEN_TEXELS: a thread a column of a block, its 16 texels bottom up.
@@ -518,19 +779,28 @@ void main() {
 	int level = g.storage.w, s = 1 << level;
 	int ws = S.a.y;
 	ivec2 lxz = ivec2(column % 16, column / 16);
-	int x = (((g.world.x + lxz.x) * s) % ws + ws) % ws, z = (((g.world.z + lxz.y) * s) % ws + ws) % ws;
-	vec2 col = S.a.x == 1 ? columns[g.misc.y + lxz.y * 16 + lxz.x] : vec2(0.0);
+	int x = wrap_period((g.world.x + lxz.x) * s, ws), z = wrap_period((g.world.z + lxz.y) * s, ws);
+	vec4 col = S.a.x == 1 ? columns[g.misc.y + lxz.y * 16 + lxz.x] : vec4(0.0);
+	CloudColumn cloud;
+	if (S.m2.z > 0) {
+		cloud = cloud_column(x, z);
+	} else {
+		for (int l = 0; l < 4; l++) {
+			cloud.height[l] = 0.0;
+			cloud.slope[l] = 0.0;
+		}
+	}
 	for (int ly = 0; ly < 16; ly++) {
 		ivec3 storage = g.storage.xyz + ivec3(lxz.x, ly, lxz.y);
 		if (g.world.w != 0) {
 			// (Each level's own texture: a constant index each.)
-			vec4 old = level == 0 ? texelFetch(level_textures[0], storage, 0) : (level == 1 ? texelFetch(level_textures[1], storage, 0) : (level == 2 ? texelFetch(level_textures[2], storage, 0) : (level == 3 ? texelFetch(level_textures[3], storage, 0) : texelFetch(level_textures[4], storage, 0))));
+			vec4 old = level == 0 ? LEVEL_FETCH(0, storage) : (level == 1 ? LEVEL_FETCH(1, storage) : (level == 2 ? LEVEL_FETCH(2, storage) : (level == 3 ? LEVEL_FETCH(3, storage) : LEVEL_FETCH(4, storage))));
 			if (int(round(old.a * 255.0)) != 2) {
 				continue; // sent: not the generator's
 			}
 		}
 		uint material = MAT_STONE;
-		float d = generate(g, x, (g.world.y + ly) * s, z, S.b.y, DENSITY_CLAMP * float(s), s, col, material);
+		float d = generate(g, x, (g.world.y + ly) * s, z, S.b.y, DENSITY_CLAMP * float(s), s, col, cloud, material);
 		int q = int(clamp(roundEven(d * 16.0 / float(s)), -127.0, 127.0));
 		uvec2 bytes = render_bytes(material);
 		vec4 texel = vec4(float(q + 128), float(bytes.x), float(bytes.y), 0.0) / 255.0;
@@ -560,7 +830,7 @@ bool ClipGpu::init_generator() {
 	for (int pass = 0; pass < GEN_COUNT; pass++) {
 		Ref<RDShaderSource> source;
 		source.instantiate();
-		source->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, vformat("#version 450\n#define PASS %d\n", pass) + GEN_SHADER);
+		source->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, vformat("#version 450\n#define PASS %d\n", pass) + read_define() + GEN_SHADER);
 		const Ref<RDShaderSPIRV> spirv = rd->shader_compile_spirv_from_source(source);
 		const String error = spirv.is_valid() ? spirv->get_stage_compile_error(RenderingDevice::SHADER_STAGE_COMPUTE) : String("no SPIR-V");
 		if (!error.is_empty()) {
@@ -662,11 +932,48 @@ bool ClipGpu::prepare_generation() {
 		gs.d[3] = world.terrain_top();
 		gs.e[0] = world.terrain_bottom();
 		gs.e[1] = (float)st.terrain_version;
-		// tiled_fbm()'s calls (terrain_base_height()) and tiled_noise()'s.
+		gs.e[2] = st.overhang;
+		gs.e[3] = st.overhang_divisor();
+		gs.m[0] = st.surface_material;
+		gs.m[1] = st.soil_material;
+		gs.m[2] = st.rock_material;
+		gs.m[3] = st.shore_material;
+		gs.m2[0] = st.cliff_material;
+		gs.m2[1] = st.band_material;
+		gs.m2[2] = st.clouds_on() ? st.cloud_layers : 0;
+		gs.f[0] = st.continent_amount;
+		gs.f[1] = st.hills_amount;
+		gs.f[2] = st.mountain_amount;
+		gs.f[3] = st.mountain_dip();
+		gs.g[0] = st.soil_depth;
+		gs.g[1] = st.shore_height;
+		gs.g[2] = st.cliff_slope();
+		gs.g[3] = st.band_height;
+		gs.h[0] = st.sea_depth;
+		gs.h[1] = st.cave_width;
+		gs.h[2] = st.cave_depth;
+		gs.h[3] = st.terrace_height;
+		gs.t[0] = st.terrace_sharpness;
+		gs.t[1] = st.warp_amount;
+		gs.t[2] = 1.0f / (2.2f * 1.5f * st.cave_frequency()); // (as generate_terrain_at(), tunnels())
+		gs.t[3] = st.cloud_dome();
+		gs.k[0] = st.cloud_altitude;
+		gs.k[1] = st.cloud_amplitude();
+		gs.k[2] = st.cloud_threshold();
+		gs.k[3] = st.cloud_flatness;
+		gs.l[0] = st.cloud_puffiness;
+		gs.l[1] = st.cloud_layer_gap;
+		gs.l[2] = st.caves ? st.cave_entrances : 0.0f; // (the clouds' divisor is worked out per level now)
+		gs.l[3] = st.clouds_top();
+		gs.q[0] = st.clouds_bottom();
+		gs.q[1] = st.cavern_threshold();
+		gs.q[2] = (2.2f + 2.2f) / 1.5f * std::max(1.0f, 1.0f / st.cavern_stretch) / st.cavern_size; // (as generate_caves())
+		gs.q[3] = 1.0f / st.cavern_stretch;
+		// tiled_fbm()'s calls (terrain_base_height(), cloud_cover()) and tiled_noise()'s.
 		const float S = st.terrain_scale;
-		const float wavelengths[4] = { S * 4.0f, S, S * 2.0f, S * 0.75f };
-		const int octaves[4] = { 3, 5, 2, 4 };
-		for (int k = 0; k < 4; k++) {
+		const float wavelengths[6] = { S * st.continent_size, S * st.hills_size, S * st.mountain_size, S * st.ridge_size, st.warp_size, st.cloud_size };
+		const int octaves[6] = { 3, 5, 2, 4, 3, 4 };
+		for (int k = 0; k < 6; k++) {
 			const int repeats = std::clamp((int)std::lround(st.world_size / wavelengths[k]), 1, 256);
 			int o = octaves[k];
 			while (o > 1 && repeats << (o - 1) > 256) {
@@ -676,11 +983,13 @@ bool ClipGpu::prepare_generation() {
 			gs.fbm_octaves[k] = o;
 			gs.fbm_k[k] = (float)repeats / (float)st.world_size;
 		}
-		const float noise_wavelengths[2] = { 24.0f, 40.0f }; // 1 / OVERHANG_FREQUENCY, 1 / CAVE_FREQUENCY
-		for (int k = 0; k < 2; k++) {
+		// (Each exactly the wavelength the CPU's calls pass.)
+		const float noise_wavelengths[6] = { 1.0f / st.overhang_frequency(), 1.0f / st.cave_frequency(), st.cavern_size, st.cavern_size * 0.5f, st.cloud_puff_size, st.cave_entrance_size() };
+		for (int k = 0; k < 6; k++) {
 			const int repeats = std::clamp((int)std::lround(st.world_size / noise_wavelengths[k]), 1, 256);
 			gs.noise_repeats[k] = repeats;
 			gs.noise_k[k] = (float)repeats / (float)st.world_size;
+			gs.noise_wavelength[k] = noise_wavelengths[k];
 		}
 		std::vector<uint8_t> settings_bytes(sizeof(gs) + 1536 * 4);
 		memcpy(settings_bytes.data(), &gs, sizeof(gs));
@@ -765,7 +1074,7 @@ bool ClipGpu::prepare_generation() {
 		// straddles the wrap: world sizes are multiples of its extent).
 		const Vector3i lo(wrap(gb.world.x * s), gb.world.y * s, wrap(gb.world.z * s));
 		const Vector3i hi = lo + Vector3i(BLOCK * s - 1, BLOCK * s - 1, BLOCK * s - 1);
-		if (!terrain) {
+		if (st.world_type == WORLD_ISLANDS) {
 			Vector3i c0, c1;
 			// (Past the y limits the generator looks at the limit: clamped.)
 			Vector3i clo = lo, chi = hi;
@@ -851,7 +1160,7 @@ bool ClipGpu::prepare_generation() {
 	upload(gen_cell_buffer, gen_cell_capacity, bytes_of(cells));
 	upload(gen_instance_buffer, gen_instance_capacity, bytes_of(instances));
 	upload(gen_list_buffer, gen_list_capacity, bytes_of(lists));
-	grow(gen_column_buffer, gen_column_capacity, std::max<int64_t>((int64_t)column_owners.size(), 1) * 256 * 8);
+	grow(gen_column_buffer, gen_column_capacity, std::max<int64_t>((int64_t)column_owners.size(), 1) * 256 * 16);
 	grow(gen_owner_buffer, gen_owner_capacity, 16);
 	if (sets_stale || gen_set_stale || !gen_set.is_valid() || !rd->uniform_set_is_valid(gen_set)) {
 		if (gen_set.is_valid() && rd->uniform_set_is_valid(gen_set)) {
@@ -872,7 +1181,9 @@ bool ClipGpu::prepare_generation() {
 			samplers->add_id(texture);
 		}
 		uniforms.push_back(images);
-		uniforms.push_back(samplers);
+		if (!read_image) {
+			uniforms.push_back(samplers);
+		}
 		const RID buffers[] = { gen_settings_buffer, gen_block_buffer, gen_cell_buffer, gen_column_buffer, gen_instance_buffer, gen_list_buffer, gen_shape_buffer,
 			gen_density_buffer, gen_material_buffer, gen_owner_buffer };
 		for (int b = 0; b < 10; b++) {

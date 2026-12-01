@@ -33,7 +33,7 @@ extends Node
 ## frozen copy that follows the owner's updates (its velocity set too, so
 ## their own objects bounce off it properly). Whoever makes an object owns
 ## it, so each player simulates what they throw or drop and the work is
-## spread out; using one (physics gun, sculpting it, the object editor) takes
+## spread out; using one (physics gun, sculpting it) takes
 ## it over. The host keeps the order of hand-overs, and takes the objects of
 ## a player who leaves. New and removed objects are found by looking (every
 ## SCAN_INTERVAL), so every way of making or removing one is covered. Other
@@ -49,8 +49,8 @@ extends Node
 ## more loaded) and, past IMBALANCE, moves the overloaded computer's region
 ## nearest the least loaded one's player over to it. Objects go to the owner
 ## of the region they are in (so things near each other are simulated
-## together), except while someone is using one (physics gun, sculpting,
-## object editor: a short lease, renewed every frame by use()). Owners send
+## together), except while someone is using one (physics gun, sculpting:
+## a short lease, renewed every frame by use()). Owners send
 ## fast updates only to players within INTEREST_RADIUS of an object; the rest
 ## get one a second.
 ##
@@ -74,7 +74,6 @@ extends Node
 ## keep the player near 0 (_wrap_player()), differently on each computer.
 ## Each receiver puts a remote player at the repeat nearest its own.
 
-const BodyAnimation := preload("res://scripts/editor/body_animation.gd")
 
 signal settings_received  ## joining: open the world with host_settings, then call world_opened()
 signal joined  ## joining: every edited chunk has arrived and been applied
@@ -141,8 +140,8 @@ var batches_received := 0
 ## Physics objects: net id ("peer:n") -> DensityBody3D, ours and copies.
 ## Each body's metadata: net_id, net_owner (peer id), net_sim (simulated
 ## here), net_frozen (a copy: the owner's freeze), net_target / net_turn
-## (a copy: where the owner last had it), net_shape (the shape and version
-## last sent).
+## (a copy: where the owner last had it), net_shape (its look's version
+## last sent: _model_version()).
 const BODY_INTERVAL := 0.05  # seconds between updates of moving objects
 const REST_INTERVAL := 1.0  # ... and of ones at rest
 const SCAN_INTERVAL := 0.1
@@ -156,11 +155,6 @@ var scan_timer := 0.0
 var shape_timer := 0.0
 var ready_for_bodies := false
 var early_bodies: Array[Callable] = []
-## Animations: each AnimationLibrary (a body's own, or one a kind of
-## creature shares) -> the hash of what it held when last sent or received.
-## A change made here goes to everyone (with one of its bodies' ids), and
-## a received one is put in the copy's library, so all of that kind get it.
-var library_hashes: Dictionary = {}
 
 ## Regions (step 4). The host keeps region_owners (region -> peer id) and
 ## each peer's speed; everyone gets the region counts for the HUD.
@@ -313,7 +307,9 @@ func _on_peer_connected(p_id: int) -> void:
 		if _chunk_distance(c, join_spot[p_id]) <= JOIN_RADIUS:
 			needed += 1
 	print("Network: player %d joined, sending %d of %d edited chunks now (the rest as they come near)" % [p_id, needed, chunks.size()])
-	_welcome.rpc_id(p_id, world.terrain.get_world_settings(), spawn, needed, world_id)
+	var settings: Dictionary = world.terrain.get_world_settings()
+	settings["extras"] = world.world_extras  # (sky, features...: the scripts' tuning)
+	_welcome.rpc_id(p_id, settings, spawn, needed, world_id)
 	# Every object, with its owner (they appear once the joiner's world is ready).
 	for id in bodies:
 		var b = bodies[id]
@@ -655,7 +651,7 @@ func world_ready() -> void:
 		call.call()
 	early_bodies.clear()
 
-## Using an object (the physics gun, sculpting it, the object editor): call
+## Using an object (the physics gun, sculpting it): call
 ## every frame while in use. It's simulated here from now on, and isn't
 ## handed to its region's owner until LEASE seconds after the last call.
 func use(p_body: DensityBody3D) -> void:
@@ -730,9 +726,35 @@ func _describe(p_body: DensityBody3D) -> Dictionary:
 	for key in BODY_PROPERTIES:
 		props[key] = p_body.get(key)
 	var frozen: bool = p_body.freeze if p_body.get_meta("net_sim", true) else p_body.get_meta("net_frozen", false)
-	return {"scene": p_body.scene_file_path, "kind": world.objects.kind_of(p_body), "shape": p_body.shape.to_dict(), "props": props,
+	var desc := {"scene": p_body.scene_file_path, "kind": world.objects.kind_of(p_body), "model": _model_of(p_body), "props": props,
 			"position": _wrapped(p_body.global_position), "turn": p_body.global_basis.get_rotation_quaternion(),
-			"velocity": p_body.linear_velocity, "spin": p_body.angular_velocity, "frozen": frozen, "pose": _pose_of(p_body), "animation": BodyAnimation.to_dict(p_body)}
+			"velocity": p_body.linear_velocity, "spin": p_body.angular_velocity, "frozen": frozen, "pose": _pose_of(p_body)}
+	if desc.kind == "ball":
+		desc["ball"] = [p_body.radius, p_body.look]
+	elif desc.kind == "model":
+		desc["glb"] = p_body.get_meta("glb", "")
+	return desc
+
+## What another computer needs to make a body's look the same as here: its
+## shape (a density body), or what's been sculpted and painted on its model
+## (a mesh model: entity.gd).
+func _model_of(p_body: DensityBody3D) -> Dictionary:
+	if p_body.is_mesh_model():
+		return {"edits": p_body.get_model_edits()}
+	return {"shape": p_body.shape.to_dict()} if p_body.shape != null else {}
+
+## Puts _model_of()'s description on a copy.
+func _set_model(p_body: DensityBody3D, p_model: Dictionary) -> void:
+	if p_model.get("edits") is Dictionary and p_body.is_mesh_model():
+		p_body.set_model_edits(p_model.edits)
+	elif p_model.get("shape") is Dictionary:
+		p_body.shape = DensityShape.from_dict(p_model.shape)
+
+## Changes when its look does (to send it again: _send_bodies()).
+func _model_version(p_body: DensityBody3D) -> Array:
+	if p_body.is_mesh_model():
+		return [null, p_body.get_mesh_version()]
+	return [p_body.shape, p_body.shape.get_version() if p_body.shape != null else -1]
 
 ## A body's pose: where its joints have its parts (DensityBody3D.get_part_pose()).
 func _pose_of(p_body: DensityBody3D) -> PackedFloat32Array:
@@ -760,14 +782,14 @@ func _scan_bodies() -> void:
 	var me := multiplayer.get_unique_id()
 	for parent in [world.objects, world.camera.get_parent()]:
 		for b in parent.get_children():
-			if b is DensityBody3D and not b is DensityCharacter3D and b.pickable and b.shape != null \
+			if b is DensityBody3D and not b is DensityCharacter3D and b.pickable and (b.shape != null or b.is_mesh_model()) \
 					and not b.has_meta("net_id") and not b.has_meta("net_avatar") and not b.is_queued_for_deletion():
 				next_body += 1
 				var id := "%s:%d" % [token, next_body]
 				b.set_meta("net_id", id)
 				b.set_meta("net_owner", me)
 				b.set_meta("net_sim", true)
-				b.set_meta("net_shape", [b.shape, b.shape.get_version()])
+				b.set_meta("net_shape", _model_version(b))
 				bodies[id] = b
 				_spawn.rpc(id, me, _describe(b))
 
@@ -782,31 +804,34 @@ func _spawn_now(p_id: String, p_owner: int, p_desc: Dictionary) -> void:
 	if bodies.has(p_id):
 		_set_owner_now(p_id, p_owner)  # (a new host telling us who has it now)
 		return
-	var shape := DensityShape.from_dict(p_desc.shape)
+	var model: Dictionary = p_desc.get("model", {})
 	var b: DensityBody3D
 	if p_desc.scene != "":
 		b = load(p_desc.scene).instantiate()
 		world.camera.get_parent().add_child(b)
-		b.shape = shape
 	elif p_desc.get("kind", "") == "ball":
-		b = world.objects.add_ball_body(shape, Vector3.ZERO)
+		var look: Array = p_desc.get("ball", [world.objects.ball_radius, Color.WHITE])
+		b = world.objects.add_ball(look[0], look[1])
+	elif p_desc.get("kind", "") == "model":
+		b = world.objects.add_model(p_desc.get("glb", ""))
+		if b == null:
+			return  # (a file this computer doesn't have)
+	elif model.get("shape") is Dictionary:
+		b = world.objects.add_shape_body(DensityShape.from_dict(model.shape), Vector3.ZERO)
 	else:
-		b = world.objects.add_shape_body(shape, Vector3.ZERO)
+		return
+	_set_model(b, model)
 	for key in p_desc.props:
 		b.set(key, p_desc.props[key])
 	b.set_meta("net_id", p_id)
 	b.set_meta("net_owner", p_owner)
 	b.set_meta("net_sim", true)
-	b.set_meta("net_shape", [b.shape, b.shape.get_version()])
+	b.set_meta("net_shape", _model_version(b))
 	bodies[p_id] = b
 	b.global_transform = Transform3D(Basis(p_desc.turn), _nearest_repeat(p_desc.position))
 	b.linear_velocity = p_desc.velocity
 	b.angular_velocity = p_desc.spin
 	_set_pose(b, p_desc.pose)
-	BodyAnimation.apply(b, p_desc.get("animation", {}))
-	var library := _library_of(b)
-	if library != null:
-		library_hashes[library] = _library_hash(library)
 	b.freeze = p_desc.frozen
 	_simulate_here(b, p_owner == multiplayer.get_unique_id())
 
@@ -831,7 +856,6 @@ func _send_bodies() -> void:
 	if send_shapes:
 		shape_timer = 0.0
 	var peers := multiplayer.get_peers()
-	var checked := {}  # libraries looked at this time
 	var batches := {}  # peer id -> Array
 	for peer in peers:
 		batches[peer] = []
@@ -841,16 +865,10 @@ func _send_bodies() -> void:
 			continue
 		if send_shapes:
 			var seen: Array = b.get_meta("net_shape", [null, -1])
-			if seen[0] != b.shape or seen[1] != b.shape.get_version():
-				b.set_meta("net_shape", [b.shape, b.shape.get_version()])
-				_shape.rpc(id, b.shape.to_dict())
-			var library := _library_of(b)
-			if library != null and not checked.has(library):
-				checked[library] = true
-				var hash := _library_hash(library)
-				if library_hashes.get(library, -1) != hash:
-					library_hashes[library] = hash
-					_animations.rpc(id, BodyAnimation.to_dict(b))
+			var now_version := _model_version(b)
+			if seen != now_version:
+				b.set_meta("net_shape", now_version)
+				_shape.rpc(id, _model_of(b))
 		var pose = _pose_of(b)
 		var sent = b.get_meta("net_pose_sent") if b.has_meta("net_pose_sent") else null
 		var posing: bool = typeof(sent) != typeof(pose) or sent != pose  # (animating: sent as often as a moving one)
@@ -906,94 +924,15 @@ func _states(p_batch: Array) -> void:
 		b.set_meta("net_in_use", flags & 4 != 0)
 
 @rpc("any_peer", "call_remote", "reliable", 1)
-func _shape(p_id: String, p_shape: Dictionary) -> void:
+func _shape(p_id: String, p_model: Dictionary) -> void:
 	if not ready_for_bodies:
-		early_bodies.append(_shape.bind(p_id, p_shape))
+		early_bodies.append(_shape.bind(p_id, p_model))
 		return
 	var b = bodies.get(p_id)
 	if b == null or not is_instance_valid(b):
 		return
-	b.shape = DensityShape.from_dict(p_shape)
-	b.set_meta("net_shape", [b.shape, b.shape.get_version()])
-
-## A body's animations (its AnimationPlayer's library), or null.
-func _library_of(p_body: Node) -> AnimationLibrary:
-	var player := BodyAnimation.player_of(p_body)
-	if player == null or not player.has_animation_library(""):
-		return null
-	return player.get_animation_library("")
-
-func _library_hash(p_library: AnimationLibrary) -> int:
-	var all := {}
-	for anim_name in p_library.get_animation_list():
-		all[anim_name] = BodyAnimation.animation_to_dict(p_library.get_animation(anim_name))
-	return all.hash()
-
-## Someone changed a body's animations (made, keyframed, imported): this
-## copy's (and, a creature's, all of its kind's) are made the same.
-@rpc("any_peer", "call_remote", "reliable", 1)
-func _animations(p_id: String, p_animation: Dictionary) -> void:
-	if not ready_for_bodies:
-		early_bodies.append(_animations.bind(p_id, p_animation))
-		return
-	var b = bodies.get(p_id)
-	if b == null or not is_instance_valid(b):
-		return
-	# (One creature's own: not into the library the rest of its kind share.)
-	if _library_of(b) != null and _library_of(b) in world.creatures.kind_libraries.values():
-		world.creatures.set_library(b, world.creatures.copy_library(_library_of(b)))
-	BodyAnimation.apply(b, p_animation)
-	var library := _library_of(b)
-	if library != null:
-		library_hashes[library] = _library_hash(library)  # (not sent back)
-	if not b.get_meta("net_sim", false):
-		for child in b.get_children():
-			if child is AnimationMixer:
-				child.active = false  # (apply() may have woken them: a copy's pose is the owner's)
-
-## A kind of creature's shape changed here (creatures.gd): everyone's
-## creatures of that kind take it on.
-func send_kind_shape(p_scene: String, p_shape: DensityShape) -> void:
-	if mode == Mode.OFFLINE or not ready_for_bodies or multiplayer.get_peers().is_empty():
-		return
-	_kind_shape.rpc(p_scene, p_shape.to_dict())
-
-@rpc("any_peer", "call_remote", "reliable", 1)
-func _kind_shape(p_scene: String, p_shape: Dictionary) -> void:
-	if not ready_for_bodies:
-		early_bodies.append(_kind_shape.bind(p_scene, p_shape))
-		return
-	world.creatures.take_kind_shape(p_scene, DensityShape.from_dict(p_shape))
-
-## A kind of creature's facing changed here (creatures.gd, set_kind_facing()).
-func send_kind_facing(p_scene: String, p_degrees: float, p_pitch: float) -> void:
-	if mode == Mode.OFFLINE or not ready_for_bodies or multiplayer.get_peers().is_empty():
-		return
-	_kind_facing.rpc(p_scene, p_degrees, p_pitch)
-
-@rpc("any_peer", "call_remote", "reliable", 1)
-func _kind_facing(p_scene: String, p_degrees: float, p_pitch: float) -> void:
-	if not ready_for_bodies:
-		early_bodies.append(_kind_facing.bind(p_scene, p_degrees, p_pitch))
-		return
-	world.creatures.set_kind_facing(p_scene, p_degrees, p_pitch, true)
-
-## A kind of creature's animations changed here (Update others).
-func send_kind_animations(p_scene: String, p_animation: Dictionary) -> void:
-	if mode == Mode.OFFLINE or not ready_for_bodies or multiplayer.get_peers().is_empty():
-		return
-	_kind_animations.rpc(p_scene, p_animation)
-
-@rpc("any_peer", "call_remote", "reliable", 1)
-func _kind_animations(p_scene: String, p_animation: Dictionary) -> void:
-	if not ready_for_bodies:
-		early_bodies.append(_kind_animations.bind(p_scene, p_animation))
-		return
-	world.creatures.take_kind_animations(p_scene, p_animation)
-	for body in world.creatures.all():
-		var library := _library_of(body)
-		if library != null:
-			library_hashes[library] = _library_hash(library)  # (not sent back)
+	_set_model(b, p_model)
+	b.set_meta("net_shape", _model_version(b))
 
 func _update_bodies(p_delta: float, p_k: float) -> void:
 	scan_timer += p_delta

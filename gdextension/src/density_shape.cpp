@@ -5,7 +5,9 @@
 
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/error_macros.hpp>
+#include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
+#include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/plane.hpp>
 
@@ -2645,6 +2647,124 @@ Ref<DensityShape> DensityShape::make_solids(const Array &p_solids, double p_voxe
 
 // --- Scripting -----------------------------------------------------------------------
 
+
+Array DensityShape::make_mesh_arrays() const {
+	Array out;
+	if (rest.empty() || size.x < 2 || size.y < 2 || size.z < 2) {
+		return out;
+	}
+	const float vs = (float)voxel_size;
+	const SculptTerrain *terrain = SculptTerrain::get_singleton();
+	// A vertex in each cell the surface crosses: the average of where it
+	// crosses the cell's edges.
+	const Vector3i cells(size.x - 1, size.y - 1, size.z - 1);
+	auto cell_index = [&](int x, int y, int z) { return ((size_t)z * cells.y + y) * cells.x + x; };
+	std::vector<int> vertex_of((size_t)cells.x * cells.y * cells.z, -1);
+	PackedVector3Array vertices, normals;
+	PackedColorArray colors;
+	static const int edges[12][2] = { { 0, 1 }, { 2, 3 }, { 4, 5 }, { 6, 7 }, { 0, 2 }, { 1, 3 }, { 4, 6 }, { 5, 7 }, { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 } };
+	for (int z = 0; z < cells.z; z++) {
+		for (int y = 0; y < cells.y; y++) {
+			for (int x = 0; x < cells.x; x++) {
+				float d[8];
+				int inside = 0;
+				for (int k = 0; k < 8; k++) {
+					d[k] = rest[index(x + (k & 1), y + ((k >> 1) & 1), z + ((k >> 2) & 1))];
+					inside += d[k] > 0.0f ? 1 : 0;
+				}
+				if (inside == 0 || inside == 8) {
+					continue;
+				}
+				Vector3 sum;
+				int count = 0;
+				for (const auto &e : edges) {
+					const float a = d[e[0]], b = d[e[1]];
+					if ((a > 0.0f) == (b > 0.0f)) {
+						continue;
+					}
+					const float t = a / (a - b);
+					const Vector3 pa((float)(e[0] & 1), (float)((e[0] >> 1) & 1), (float)((e[0] >> 2) & 1));
+					const Vector3 pb((float)(e[1] & 1), (float)((e[1] >> 1) & 1), (float)((e[1] >> 2) & 1));
+					sum += pa + (pb - pa) * t;
+					count++;
+				}
+				const Vector3 grid = Vector3((float)x, (float)y, (float)z) + sum / (float)count;
+				const Vector3 local = origin + grid * vs;
+				vertex_of[cell_index(x, y, z)] = (int)vertices.size();
+				vertices.push_back(local);
+				normals.push_back(get_normal(local));
+				// The material of the cell's most solid corner.
+				int best = 0;
+				for (int k = 1; k < 8; k++) {
+					if (d[k] > d[best]) {
+						best = k;
+					}
+				}
+				const MaterialId m = materials.empty() ? 0 : materials[index(x + (best & 1), y + ((best >> 1) & 1), z + ((best >> 2) & 1))];
+				const Color color = terrain != nullptr ? terrain->get_material_color((int)m) : Color(1, 1, 1);
+				colors.push_back(color.srgb_to_linear());
+			}
+		}
+	}
+	// A quad for each grid edge the surface crosses, joining the four cells
+	// round it; each triangle turned to face the way out.
+	PackedInt32Array indices;
+	auto add_triangle = [&](int a, int b, int c) {
+		const Vector3 n = (vertices[b] - vertices[a]).cross(vertices[c] - vertices[a]);
+		const Vector3 out_dir = normals[a] + normals[b] + normals[c];
+		// (Godot's front faces wind clockwise: their cross product faces in.)
+		if (n.dot(out_dir) > 0.0f) {
+			std::swap(b, c);
+		}
+		indices.push_back(a);
+		indices.push_back(b);
+		indices.push_back(c);
+	};
+	for (int z = 0; z < size.z; z++) {
+		for (int y = 0; y < size.y; y++) {
+			for (int x = 0; x < size.x; x++) {
+				const bool here = rest[index(x, y, z)] > 0.0f;
+				for (int axis = 0; axis < 3; axis++) {
+					Vector3i next(x, y, z);
+					next[axis] += 1;
+					if (next[axis] >= size[axis] || (rest[index(next.x, next.y, next.z)] > 0.0f) == here) {
+						continue;
+					}
+					// The four cells sharing this edge.
+					const int u = (axis + 1) % 3, v = (axis + 2) % 3;
+					int quad[4];
+					bool ok = true;
+					for (int k = 0; k < 4 && ok; k++) {
+						Vector3i cell(x, y, z);
+						cell[u] -= (k == 1 || k == 2) ? 1 : 0;
+						cell[v] -= (k >= 2) ? 1 : 0;
+						if (cell.x < 0 || cell.y < 0 || cell.z < 0 || cell.x >= cells.x || cell.y >= cells.y || cell.z >= cells.z) {
+							ok = false;
+							break;
+						}
+						quad[k] = vertex_of[cell_index(cell.x, cell.y, cell.z)];
+						ok = quad[k] >= 0;
+					}
+					if (!ok) {
+						continue;
+					}
+					add_triangle(quad[0], quad[1], quad[2]);
+					add_triangle(quad[0], quad[2], quad[3]);
+				}
+			}
+		}
+	}
+	if (indices.is_empty()) {
+		return out;
+	}
+	out.resize(Mesh::ARRAY_MAX);
+	out[Mesh::ARRAY_VERTEX] = vertices;
+	out[Mesh::ARRAY_NORMAL] = normals;
+	out[Mesh::ARRAY_COLOR] = colors;
+	out[Mesh::ARRAY_INDEX] = indices;
+	return out;
+}
+
 void DensityShape::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_size", "size"), &DensityShape::set_size);
 	ClassDB::bind_method(D_METHOD("get_size"), &DensityShape::get_size);
@@ -2692,6 +2812,7 @@ void DensityShape::_bind_methods() {
 	ClassDB::bind_static_method("DensityShape", D_METHOD("make_sphere", "radius", "material", "stripe_material", "voxel_size"), &DensityShape::make_sphere, DEFVAL(-1), DEFVAL(1.0));
 	ClassDB::bind_method(D_METHOD("bake_mesh", "triangles", "colors", "voxel_size", "margin"), &DensityShape::bake_mesh);
 	ClassDB::bind_method(D_METHOD("duplicate_shape"), &DensityShape::duplicate_shape);
+	ClassDB::bind_method(D_METHOD("make_mesh_arrays"), &DensityShape::make_mesh_arrays);
 	ClassDB::bind_method(D_METHOD("resampled", "voxel_size"), &DensityShape::resampled);
 	ClassDB::bind_method(D_METHOD("mirrored", "point", "normal"), &DensityShape::mirrored);
 	ClassDB::bind_method(D_METHOD("to_dict"), &DensityShape::to_dict);

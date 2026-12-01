@@ -75,7 +75,6 @@ var stick := Vector2.ZERO  # in radii, not clamped
 var pinch_from := 0.0  # the two look fingers' distance at the last notch (0: not pinching)
 var wheel_sticky := false  # the tool wheel opened with a tap: the next touch picks
 var menu: PanelContainer
-var menu_editor: Array[Button] = []  # the menu's object editor buttons (only while it's open)
 var _pressed_actions := {}  # the movement actions the thumbstick holds (not a keyboard's)
 
 ## Whether to use them: on phones and tablets, or asked for with --touch.
@@ -398,8 +397,6 @@ func _pinch(p_distance: float) -> void:
 func _on_gui(p_screen: Vector2) -> bool:
 	if hud.has_point(p_screen):
 		return true
-	if world.editor != null and world.editor.active and world.editor.has_point(p_screen):
-		return true
 	return world.file_dialog != null and is_instance_valid(world.file_dialog) and world.file_dialog.visible
 
 ## Lets go of everything (the app went to the background: its fingers' releases won't come).
@@ -449,13 +446,8 @@ const MENU := [
 	["Symmetry here", KEY_E], ["No symmetry", KEY_Q], ["Mirror / radial", KEY_Z], ["Radial +", KEY_EQUAL, false, false, true],
 	["Radial -", KEY_MINUS, false, false, true], ["Selection to object", KEY_P], ["Copy", KEY_C, false, true], ["Paste", KEY_V, false, true],
 	["Throw ball", KEY_F, false, false, true], ["Drop creature", KEY_G], ["Frog / chiggin", KEY_G, true], ["Remove object", KEY_X],
-	["Edit object", KEY_M], ["Walk / fly / orbit", KEY_V], ["Grow", KEY_K, false, false, true], ["Shrink", KEY_L, false, false, true],
+	["Walk / fly / orbit", KEY_V], ["Grow", KEY_K, false, false, true], ["Shrink", KEY_L, false, false, true],
 	["Respawn", KEY_BACKSLASH],
-]
-## The object editor's, shown while it's open (object_editor.gd).
-const MENU_EDITOR := [
-	["Key the pose", KEY_I], ["Delete keys", KEY_U], ["Play / stop", KEY_Y],
-	["Previous frame", KEY_COMMA, false, false, true], ["Next frame", KEY_PERIOD, false, false, true],
 ]
 
 func _make_menu() -> void:
@@ -470,11 +462,6 @@ func _make_menu() -> void:
 	menu.add_child(grid)
 	for entry in MENU:
 		grid.add_child(_menu_button(entry))
-	for entry in MENU_EDITOR:
-		var button := _menu_button(entry)
-		button.modulate = LIT
-		menu_editor.append(button)
-		grid.add_child(button)
 
 func _menu_button(p_entry: Array) -> Button:
 	var button := Button.new()
@@ -498,9 +485,6 @@ func _menu_button(p_entry: Array) -> Button:
 func _toggle_menu() -> void:
 	menu.visible = not menu.visible
 	if menu.visible:
-		var editing: bool = world.editor != null and world.editor.active
-		for button in menu_editor:
-			button.visible = editing
 		menu.reset_size()
 		menu.position = (size - menu.size) * 0.5
 
@@ -515,8 +499,6 @@ func go_back() -> bool:
 		world.toggle_color_panel()
 	elif world.brush_panel.visible:
 		world.toggle_brush_panel()
-	elif world.editor != null and world.editor.active:
-		world.editor.close()
 	else:
 		return false
 	return true

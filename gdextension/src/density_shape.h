@@ -135,6 +135,12 @@ public:
 	// box p_margin beyond them; the voxels grow if that would be over MAX_SIZE a side.
 	void bake_mesh(const PackedVector3Array &p_triangles, const PackedColorArray &p_colors, double p_voxel_size, double p_margin);
 	// Copy with its own data (its parts' too), to sculpt one body without changing others.
+	// Its surface as a triangle mesh (surface nets over its grid, the root
+	// part's only: each part is its own shape), in its own space: Mesh
+	// arrays (ARRAY_VERTEX, ARRAY_NORMAL, ARRAY_COLOR, ARRAY_INDEX), the
+	// colours its materials' (linear, as a model's vertex colours are).
+	// Empty if it has no surface.
+	Array make_mesh_arrays() const;
 	Ref<DensityShape> duplicate_shape() const;
 	// A copy sampled again at p_voxel_size (finer or coarser), its parts
 	// too, each on a grid trimmed to what it holds. Coarser than asked (twice,

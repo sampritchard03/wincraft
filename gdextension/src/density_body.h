@@ -1,6 +1,7 @@
 #pragma once
 
 #include "density_shape.h"
+#include "sculpt_mesh.h"
 
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/variant/basis.hpp>
@@ -15,6 +16,8 @@
 namespace godot {
 
 class SculptTerrain;
+class MeshInstance3D;
+class Skeleton3D;
 
 // A physics body that collides through the terrain's density field
 // (SculptTerrain.get_density()) rather than collision meshes: no Godot
@@ -153,6 +156,36 @@ public:
 	// this body's space (this one keeps the biggest). Make bodies of them
 	// with this body's transform.
 	Array split_disconnected();
+
+	// A mesh model (an entity's imported .glb): its MeshInstance3D nodes
+	// (anywhere under the body). With them and no shape, it isn't drawn by
+	// the terrain (the meshes draw themselves) and collides through a convex
+	// hull round the meshes at rest: a 26-sided one (planes facing the
+	// cube's faces, edges and corners), probed by spheres round its surface.
+	// Brushes, paint and rays work on the meshes themselves (SculptMesh:
+	// vertices move, none are added), posed as their skeleton has them now.
+	void set_mesh_instances(const Array &p_nodes);
+	Array get_mesh_instances() const;
+	Array get_mesh_models() const; // SculptMesh, one a node
+	bool is_mesh_model() const { return mesh_mode(); }
+	// Every mesh's edits (SculptMesh.get_edits(); null for one not edited),
+	// and back (for saving, other players).
+	Array get_mesh_edits() const;
+	void set_mesh_edits(const Array &p_edits);
+	// Goes up with every edit to any of them.
+	int64_t get_mesh_version() const;
+	// Copies of the meshes as they are (undo), and putting them back.
+	Array snapshot_meshes() const;
+	void restore_meshes(const Array &p_copies);
+	// The hull again now (sculpting does it itself, at most every 100 ms).
+	void refresh_mesh_hull();
+	// A ball round a mesh model, for its shadow on the ground (the terrain
+	// casts shadows of the bodies it draws itself): world centre and radius.
+	Vector4 get_shadow_sphere();
+	// Off: a mesh model collides through its `spheres` instead of a hull
+	// (a ball: one sphere, so it rolls smoothly).
+	void set_mesh_hull(bool p_value);
+	bool get_mesh_hull() const { return mesh_hull; }
 
 	// Sculpting the shape, in world space (as SculptTerrain's brushes). The
 	// first edit gives the body its own copy of a shared shape.
@@ -357,6 +390,39 @@ protected:
 	// One step of these bodies by p_delta seconds (they collide with each
 	// other and the terrain).
 	static void step_group(SculptTerrain *p_terrain, std::vector<DensityBody3D *> &r_bodies, double p_delta, const Vector3 &p_gravity);
+
+	// Mesh models (see set_mesh_instances()).
+	std::vector<uint64_t> mesh_node_ids;
+	std::vector<Ref<SculptMesh>> meshes;
+	bool mesh_mode() const { return shape.is_null() && !meshes.empty(); }
+	bool mesh_hull = true;
+	bool hull_mode() const { return mesh_mode() && mesh_hull; }
+	// Collides as a solid of its own (a grid, or a mesh's hull): many small
+	// probes on its skin, and others' probes ask its distance.
+	bool solid_model() const { return shape.is_valid() || hull_mode(); }
+	// The hull: a plane facing each of dop_normals() this far out (node space).
+	std::vector<float> dop_offsets;
+	Vector3 dop_center;
+	int64_t dop_version = -1; // get_mesh_version() when it was made
+	bool mesh_commit_due = false;
+	MeshInstance3D *mesh_node(int p_index) const;
+	Skeleton3D *model_skeleton() const;
+	// p_index's skin matrices (its skeleton's pose now, or at rest).
+	std::vector<Transform3D> mesh_skin(int p_index, bool p_rest) const;
+	void build_dop();
+	// How far outside the hull a node-space point is (negative: inside), and
+	// the plane's normal that says so.
+	float dop_distance(const Vector3 &p_local, Vector3 *r_normal = nullptr) const;
+	// A world point into mesh p_index's own space, and how big a unit there is in the world.
+	bool mesh_space(int p_index, Transform3D &r_to_mesh, Transform3D &r_from_mesh, float &r_scale) const;
+	// After an edit: drawn at the next frame, the hull renewed within 100 ms.
+	void mesh_edited();
+	bool mesh_brush(const Vector3 &p_center, double p_radius, double p_strength, int p_mode, int p_material);
+	bool mesh_paint(const Vector3 &p_center, double p_radius, const Color &p_color, double p_opacity, double p_hardness, double p_scatter, int p_seed);
+	int mesh_fill(const Vector3 &p_center, double p_threshold, const Color &p_color, double p_opacity, double p_scatter, int p_seed);
+	bool mesh_warp(const PackedVector3Array &p_centers, const PackedVector3Array &p_deltas, double p_radius, bool p_grab);
+	bool mesh_twist(const PackedVector3Array &p_centers, const Array &p_bases, double p_radius);
+	Variant mesh_raycast(const Vector3 &p_from, const Vector3 &p_direction, double p_max_distance);
 
 	bool dynamic() const { return !freeze; }
 	bool moving() const { return !freeze && !sleeping; }

@@ -14,6 +14,7 @@ static void initialize_wincraft(ModuleInitializationLevel p_level) {
 	}
 	GDREGISTER_CLASS(SculptTerrain);
 	GDREGISTER_CLASS(DensityShape);
+	GDREGISTER_CLASS(SculptMesh);
 	GDREGISTER_CLASS(DensityBody3D);
 	GDREGISTER_CLASS(DensityCharacter3D);
 }

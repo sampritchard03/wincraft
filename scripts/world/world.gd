@@ -44,9 +44,9 @@ var body_camera: Camera3D
 ## How far away you can sculpt, in voxels.
 @export var reach := 300.0
 ## Player height in voxels (the camera is at the top).
-@export var player_height := 40.0
+@export var player_height := 16.0
 ## Player width: the radius of its capsule, in voxels.
-@export var player_radius := 5.0
+@export var player_radius := 3.0
 ## Voxels per second squared.
 @export var gravity := 120.0
 ## Upward speed a jump starts with, voxels per second.
@@ -68,11 +68,18 @@ var creatures: Creatures
 ## World features (features.gd): trees, mushrooms... given to the terrain's
 ## generator before the world opens.
 const Features := preload("res://scripts/features/features.gd")
-## The object editor (M on a body: sculpt it, animate its pose keys; object_editor.gd).
-const ObjectEditor := preload("res://scripts/editor/object_editor.gd")
-var editor: ObjectEditor
+## The saved worlds (the menu's): which one this opens.
+const Worlds := preload("res://scripts/menu/worlds.gd")
+const PauseMenu := preload("res://scripts/ui/pause_menu.gd")
+const MENU_SCENE := "res://scenes/main_menu.tscn"
+## The open world's extra settings (world_settings.gd's "extra" ones: sky,
+## features, gravity), as apply_extras() applied them.
+var world_extras := {}
+var pause_menu: Control
 ## Multiplayer (network.gd): hosting or joining, from the command line.
 const Network := preload("res://scripts/world/network.gd")
+const ModelExport := preload("res://scripts/objects/model_export.gd")
+const Entity := preload("res://scripts/objects/entities/entity.gd")
 var network: Network
 ## Touch screen controls (touch_controls.gd): a phone or tablet (or --touch
 ## on the command line, to try them with the mouse).
@@ -121,7 +128,19 @@ var block_icons := {}  # material -> ImageTexture, for the HUD
 ## Sun shadows from shadow maps (sun_shadows.gd).
 const SunShadows := preload("res://scripts/world/sun_shadows.gd")
 var sun_shadows: SunShadows
+## VR (vr.gd): a PC headset through OpenXR, when the game was started with
+## --xr-mode on (or -- --vr-sim). Null otherwise: everything VR does is
+## behind it, so flat play is as it was.
+const VR := preload("res://scripts/world/vr.gd")
+var vr: VR
 var shadows_on := true  # J
+## F1: everything on screen but the world hidden (the HUD layer: crosshair,
+## bar, panels; and the brush sphere), for screenshots.
+var gui_hidden := false
+## F2 cycles the render distance: the terrain's (the most) and halves of it.
+const VIEW_DISTANCE_STEPS := [1.0, 0.5, 0.25, 0.125]
+var view_step := 0
+var max_view_distance := 0.0
 ## The ball or frog the brush is on this frame (null: the terrain).
 var target_body: DensityBody3D = null
 ## A body being sculpted is held still for the stroke (it would roll away
@@ -148,6 +167,10 @@ var gun_basis := Basis.IDENTITY
 enum MoveMode { WALK, FREECAM, ORBIT }
 const MOVE_MODE_NAMES := ["Walking", "Freecam", "Orbit cam"]
 var move_mode := MoveMode.WALK
+## R: drawing mode. The camera holds still (no looking round, no moving)
+## and the mouse moves the crosshair over the view instead; every tool aims
+## where the crosshair is (aim_dir()).
+var drawing := false
 var orbit_pivot := Vector3.ZERO
 var orbit_distance := 60.0
 
@@ -172,6 +195,8 @@ var body_clicked := false
 ## The file dialog open for Ctrl+P / Ctrl+O, if any.
 var file_dialog: FileDialog
 var held_shape_before: DensityShape  # the held body's shape before the stroke (for undo)
+var held_meshes_before: Array = []  # a mesh model's meshes before the stroke (SculptMesh copies)
+var held_mesh_version := 0
 ## How far the camera trails behind the player's height (see _process).
 var camera_lag := 0.0
 ## Flatten: the plane the current stroke flattens to (set when it starts).
@@ -208,9 +233,7 @@ var gizmo_mode := Gizmo.MOVE
 var floating: DensityBody3D = null
 ## Transform on an object or creature (clicked with Transform, no selection
 ## needed): the gizmo moves and turns it (held still while dragged). One undo
-## step per drag: {"moved": body, "before", "after"} (transforms). A centre
-## of mass dragged in the object editor: {"com": body, "before", "before_auto", "after"}.
-## Update others (creatures.gd, update_others()): {"group_update": scene, "members", ...}.
+## step per drag: {"moved": body, "before", "after"} (transforms).
 var gizmo_body: DensityBody3D = null
 var gizmo_body_frozen := false  # its freeze before the drag
 var gizmo_handles: Array[MeshInstance3D] = []  # x, y, z
@@ -284,6 +307,9 @@ var lazy_mouse := 0.0
 var lazy_point = null  # where the trailing brush is, while stroking
 ## The wheel eases the brush's radius and strength to where it's turned them.
 var smooth_wheel := true
+## Freecam bumps into the ground and bodies like walking (no gravity), to try
+## out collision while flying (N menu).
+var fly_collides := false
 var radius_target := -1.0
 var strength_target := -1.0
 ## Shift + click: a straight stroke from where the last one ended.
@@ -403,6 +429,8 @@ func respawn(spawn) -> void:
 	if player != null:
 		player.global_position = camera.global_position - Vector3.UP * player_height
 		player.velocity = Vector3.ZERO
+	if vr != null:
+		vr.place_head_at(camera.global_position)
 
 func _ready() -> void:
 	var start := Time.get_ticks_msec()
@@ -423,7 +451,17 @@ func _ready() -> void:
 	network.world = self
 	add_child(network)
 	network.configure_from_args()
-	Features.register(terrain)  # (part of the world's generation: before it opens)
+	# Which world: the menu's, or (the game scene started on its own) the
+	# one played last.
+	if not network.is_joining():
+		if Worlds.current.is_empty() and terrain.save_path == Worlds.LEGACY:
+			Worlds.current = Worlds.last_or_new()
+		if not Worlds.current.is_empty():
+			terrain.save_path = Worlds.current
+			Worlds.touch(Worlds.current)
+			world_extras = Worlds.read_extras(Worlds.current)
+	Features.register(terrain, world_extras)  # (part of the world's generation: before it opens)
+	apply_extras(world_extras)
 	if network.is_joining() and await _join():
 		pass  # the host's world is open, and we stand next to the host
 	else:
@@ -458,6 +496,9 @@ func _join() -> bool:
 	if network.is_joining():
 		terrain.save_path = ""  # the host's world: don't write it into ours
 		terrain.set_world_settings(network.host_settings)
+		world_extras = network.host_settings.get("extras", {})
+		Features.register(terrain, world_extras)
+		apply_extras(world_extras)
 		terrain.open_world()
 		network.world_opened()
 		if not network.synced and network.is_joining():
@@ -477,20 +518,19 @@ func _place_at_start() -> void:
 		# Start off the edge of the nearest island, looking at it.
 		var island = terrain.find_island(Vector3.ZERO)
 		var spawn := Vector3.ZERO
+		# Cloud lands and caves: standing on it (a cloud's top, a cavern's
+		# floor); otherwise off the edge, looking at it.
+		var on_top: bool = terrain.world_type in [SculptTerrain.WORLD_CLOUDS, SculptTerrain.WORLD_CAVES]
 		if island != null:
-			spawn = island + Vector3(0, 25, 90)
+			spawn = island + (Vector3.UP * (player_height + 2.0) if on_top else Vector3(0, 25, 90))  # (the camera's: at the head)
 		respawn(spawn)
-		if island != null:
+		if island != null and not on_top:
 			camera.look_at(island)
 
 func _finish_ready(p_start: int) -> void:
 	var material: ShaderMaterial = terrain.material
 	material_names = SculptTerrain.get_material_names()
 	_make_color_panel()
-	editor = ObjectEditor.new()
-	editor.name = "ObjectEditor"
-	editor.world = self
-	add_child(editor)
 	material.set_shader_parameter("block_textures", _load_block_textures())
 	material.set_shader_parameter("water_texture", _load_water_texture())
 	material.set_shader_parameter("prepass_texture", prepass_viewport.get_texture())
@@ -506,7 +546,13 @@ func _finish_ready(p_start: int) -> void:
 	get_viewport().size_changed.connect(_fit_screen)
 	_fit_screen()
 	_make_symmetry_visuals()
-	if TouchControls.wanted():
+	if VR.requested():
+		vr = VR.new(self)
+		add_child(vr)
+		if not vr.start():
+			vr.queue_free()
+			vr = null
+	if TouchControls.wanted() and vr == null:
 		assume_captured = true  # no mouse to capture: the on-screen buttons sculpt
 		touch = TouchControls.new(self)
 		hud.add_child(touch)
@@ -627,6 +673,12 @@ func _save_player() -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_APPLICATION_FOCUS_OUT and hud != null and hud.radial.visible:
 		_close_radial(false)  # (Tab's release won't come)
+	# In the background, a few frames a second will do (the world still runs:
+	# physics catches up several ticks a frame), to keep the fans quiet.
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT and vr == null:  # (in VR the window is in the background)
+		Engine.max_fps = BACKGROUND_FPS
+	elif what == NOTIFICATION_APPLICATION_FOCUS_IN:
+		Engine.max_fps = 0
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_save_player()
 		_save_objects()
@@ -709,14 +761,16 @@ func _fit_screen() -> void:
 	var sub := camera.get_viewport() as SubViewport
 	if _view_height == 0:
 		_view_height = sub.size.y
-	if window.y > 0.0:
+	if vr != null:
+		pass  # the headset sizes the view and its passes (vr.gd)
+	elif window.y > 0.0:
 		var width := maxi(roundi(_view_height * window.x / window.y), 1)
 		if sub.size.x != width:
 			sub.size = Vector2i(width, _view_height)
 			screen.size = Vector2(sub.size)
-	if prepass_viewport.size != sub.size:
+	if prepass_viewport.size != sub.size and vr == null:
 		prepass_viewport.size = sub.size  # (the march pass: pixel for pixel)
-	if body_viewport != null and body_viewport.size != sub.size:
+	if body_viewport != null and body_viewport.size != sub.size and vr == null:
 		body_viewport.size = sub.size
 	var view := Vector2(screen.size)
 	var fit := minf(window.x / view.x, window.y / view.y)
@@ -738,22 +792,17 @@ func _fit_screen() -> void:
 func _input(event: InputEvent) -> void:
 	if touch != null and event is InputEventMouse and not touch.sending:
 		return  # touch screen: fingers act through touch_controls.gd (a tap's emulated mouse is the GUI's)
-	if editor != null and editor.handle_input(event):
-		get_viewport().set_input_as_handled()
-		return
 	if hud.radial.visible and _radial_input(event):
 		get_viewport().set_input_as_handled()
 		return
-	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+	if event is InputEventMouseMotion and Input.mouse_mode == play_mouse_mode():
 		look_input(event.relative, event.shift_pressed, Input.is_physical_key_pressed(KEY_TAB))
 	elif event is InputEventMouseButton and event.pressed:
 		if not _captured():
 			if hud.has_point(event.position):
 				return  # the HUD's (the picker, its clickable slots)
-			if editor != null and editor.has_point(event.position):
-				return  # the object editor's panels
 			if event.button_index == MOUSE_BUTTON_LEFT:
-				Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+				Input.mouse_mode = play_mouse_mode()
 				capture_click = true
 				get_viewport().gui_release_focus()  # back to playing: keys are hotkeys again
 		elif event.button_index == MOUSE_BUTTON_RIGHT and event.shift_pressed and _begin_hoist():
@@ -765,7 +814,7 @@ func _input(event: InputEvent) -> void:
 		elif tool == Tool.GRAB and event.button_index == MOUSE_BUTTON_LEFT and event.shift_pressed and grab_end != null:
 			_grab_line()
 		elif tool == Tool.PHYSICS_GUN and event.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT]:
-			var aimed := DensityBody3D.raycast_bodies(camera.global_position, -camera.global_basis.z, reach)
+			var aimed := DensityBody3D.raycast_bodies(camera.global_position, aim_dir(), reach)
 			if not aimed.is_empty():
 				var body: DensityBody3D = aimed.body
 				network.use(body)  # (multiplayer: it's simulated here while used)
@@ -852,6 +901,14 @@ func _input(event: InputEvent) -> void:
 		match _key_of(event):
 			KEY_C:
 				toggle_color_panel()
+			KEY_ESCAPE:
+				open_pause_menu()
+			KEY_F1:
+				set_gui_hidden(not gui_hidden)
+			KEY_F2:
+				cycle_view_distance()
+			KEY_R:
+				toggle_drawing()
 			KEY_H:
 				hud.toggle_help()
 			KEY_J:
@@ -891,7 +948,7 @@ func _input(event: InputEvent) -> void:
 			KEY_F:
 				# Made of the selected block, or a random colour when "Color" is.
 				var ball_material := block if block < material_names.size() else -1
-				objects.throw(camera.global_position, -camera.global_basis.z, player.velocity, ball_material)
+				objects.throw(camera.global_position, aim_dir(), player.velocity, ball_material)
 			KEY_G:
 				if event.shift_pressed:
 					creature = (creature + 1) % CREATURE_NAMES.size()
@@ -900,7 +957,7 @@ func _input(event: InputEvent) -> void:
 					_spawn_frog()
 			KEY_X:
 				# Removes the ball or frog under the crosshair.
-				var aimed := DensityBody3D.raycast_bodies(camera.global_position, -camera.global_basis.z, reach)
+				var aimed := DensityBody3D.raycast_bodies(camera.global_position, aim_dir(), reach)
 				if not aimed.is_empty():
 					_delete_bodies([aimed.body])  # (Ctrl+Z brings it back)
 			KEY_BRACKETLEFT: block = posmod(block - 1, material_names.size() + 1)
@@ -914,7 +971,7 @@ func _input(event: InputEvent) -> void:
 					symmetry_body = null
 					symmetry_attached = false
 					axis_origin = camera.global_position
-					axis_dir = -camera.global_basis.z
+					axis_dir = aim_dir()
 					mirror_normal = camera.global_basis.x
 					_attach_symmetry()
 			KEY_Q:
@@ -956,7 +1013,7 @@ func look_input(p_relative: Vector2, p_roll: bool, p_turn: bool) -> void:
 		_twist_input(p_relative, p_roll)
 	elif gun_body != null and p_turn:
 		_turn_gun_body(p_relative)
-	else:
+	elif not drawing:  # (drawing: the mouse moves the crosshair instead)
 		yaw -= p_relative.x * mouse_sensitivity
 		pitch = clampf(pitch - p_relative.y * mouse_sensitivity, deg_to_rad(-89.0), deg_to_rad(89.0))
 		camera.rotation = Vector3(pitch, yaw, 0.0)
@@ -966,13 +1023,15 @@ func look_input(p_relative: Vector2, p_roll: bool, p_turn: bool) -> void:
 func _button(p_button: MouseButton) -> bool:
 	if touch != null:
 		return touch.is_held(p_button)
+	if vr != null and vr.is_held(p_button):
+		return true  # the sculpting hand's trigger and grip
 	return Input.is_mouse_button_pressed(p_button)
 
 func _shift_held() -> bool:
 	return Input.is_key_pressed(KEY_SHIFT) or (touch != null and touch.shift)
 
 func _alt_held() -> bool:
-	return Input.is_key_pressed(KEY_ALT) or (touch != null and touch.alt)
+	return Input.is_key_pressed(KEY_ALT) or (touch != null and touch.alt) or (vr != null and vr.invert)
 
 ## Whether opening a panel frees the mouse (not on a touch screen, where
 ## there's no captured mouse to free).
@@ -985,7 +1044,7 @@ func toggle_color_panel() -> void:
 	color_panel.visible = not color_panel.visible
 	_fit_screen()
 	if _frees_mouse():
-		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if color_panel.visible else Input.MOUSE_MODE_CAPTURED
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if color_panel.visible else play_mouse_mode()
 	get_viewport().gui_release_focus()
 
 ## While the tool wheel is open: the mouse moves its pointer (not the
@@ -1056,7 +1115,7 @@ func _cycle_tool(p_tools: Array) -> void:
 ## is on, the ground or an object, whichever is nearer. -1: nothing.
 func _material_under_crosshair() -> int:
 	var from := camera.global_position
-	var dir := -camera.global_basis.z
+	var dir := aim_dir()
 	var hit = terrain.raycast(from, dir, reach)
 	var aimed := DensityBody3D.raycast_bodies(from, dir, reach)
 	if not aimed.is_empty() and (hit == null or from.distance_to(aimed.position) < from.distance_to(hit)):
@@ -1075,7 +1134,7 @@ func _material_under_crosshair() -> int:
 ## goes on it, see symmetry_body.
 func _attach_symmetry() -> void:
 	var from := camera.global_position
-	var dir := -camera.global_basis.z
+	var dir := aim_dir()
 	var aimed := DensityBody3D.raycast_bodies(from, dir, reach)
 	if aimed.is_empty():
 		return
@@ -1089,7 +1148,7 @@ func _attach_symmetry() -> void:
 func attach_symmetry_to(p_body: DensityBody3D) -> void:
 	var body := p_body
 	symmetry_on = true
-	var forward := -camera.global_basis.z
+	var forward := aim_dir()
 	var up := camera.global_basis.y
 	if body.has_method("_forward"):
 		# A creature: along where it faces, mirrored left to right.
@@ -1262,6 +1321,9 @@ func _basis_along(p_dir: Vector3) -> Basis:
 	var x := y.cross(Vector3.UP if absf(y.y) < 0.99 else Vector3.RIGHT).normalized()
 	return Basis(x, y, x.cross(y))
 
+## Frames a second while the window isn't focused.
+const BACKGROUND_FPS := 20
+
 ## The slowest time (ms) each part of _process took since the last
 ## take_step_times().
 var step_times := {}
@@ -1317,15 +1379,20 @@ func take_step_times() -> String:
 
 func _process(delta: float) -> void:
 	_follow_symmetry_body()
-	if Input.is_action_pressed("ui_cancel") and touch == null:
-		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	_sync_model_material()
 	if not _button(MOUSE_BUTTON_LEFT):
 		capture_click = false
 
 	# The camera rides on top of the player (moved in _physics_process).
 	# Small ups and downs while walking (steps, rough ground) are eased, so
 	# the view glides instead of jolting; anything bigger is followed at once.
-	if move_mode == MoveMode.WALK:
+	# In VR the headset places it, and the tools aim from the hand (vr.gd).
+	if vr != null:
+		vr.update(delta)
+		vr.aim_camera()
+	elif drawing:
+		pass  # held still (the player stays put too: see _walk())
+	elif move_mode == MoveMode.WALK:
 		var eye := player.global_position + Vector3.UP * player_height
 		var off := camera_lag
 		if player.is_on_floor() and absf(off) < player.step_height * 2.0:
@@ -1348,6 +1415,8 @@ func _process(delta: float) -> void:
 	t = _time_step("gizmo/geometry/box", t)
 	_record_history()
 	t = _time_step("history", t)
+	if vr != null:
+		vr.head_camera()
 	terrain.update_view(camera.global_position)  # also sends the drawn bodies to the shader
 	t = _time_step("terrain.update_view", t)
 	sun_shadows.update(camera.global_position)
@@ -1370,8 +1439,12 @@ func _physics_process(delta: float) -> void:
 	# computer; see network.gd); only ones that fell out of the world go.
 	objects.stream(player.global_position, not network.is_online())
 
-	if move_mode == MoveMode.WALK:
+	if vr != null:
+		vr.physics_step(delta)  # the hands push the body about
+	elif move_mode == MoveMode.WALK:
 		_walk(delta)
+	elif move_mode == MoveMode.FREECAM and fly_collides:
+		_fly_colliding(delta)
 	_update_physics_gun(delta)
 
 ## The player's move this physics frame, walking (or hoisting).
@@ -1393,12 +1466,15 @@ func _walk(delta: float) -> void:
 	var side := facing.cross(Vector3.UP)
 	var forward: float = Input.get_action_strength("forward") - Input.get_action_strength("back")
 	var right: float = Input.get_action_strength("right") - Input.get_action_strength("left")
+	if drawing:
+		forward = 0.0  # (the camera's held still: the player too)
+		right = 0.0
 	var speed: float = move_speed * size_scale * (4.0 if Input.is_action_pressed("sprint") else 1.0)
 	var walk := (facing * forward + side * right).normalized() * speed
 	player.velocity.x = walk.x
 	player.velocity.z = walk.z
 	if player.is_on_floor():
-		player.velocity.y = jump_speed * size_scale if Input.is_action_pressed("jump") else 0.0
+		player.velocity.y = jump_speed * size_scale if Input.is_action_pressed("jump") and not drawing else 0.0
 	else:
 		player.velocity.y -= gravity * size_scale * delta  # a big player falls as a small one would, scaled up
 	var feet_before := player.global_position.y
@@ -1412,6 +1488,11 @@ func _walk(delta: float) -> void:
 ## for up / down, Ctrl 4x), and the player's capsule along under it, so
 ## loading, wrapping and saving go on as if it walked there.
 func _fly(delta: float) -> void:
+	if move_mode == MoveMode.FREECAM and fly_collides:
+		# The capsule moves (_fly_colliding()); the camera rides on it.
+		camera.global_position = player.global_position + Vector3.UP * player_height
+		camera_lag = 0.0
+		return
 	var size_scale := player_height / BASE_PLAYER_HEIGHT
 	var speed: float = move_speed * size_scale * 2.0 * (4.0 if Input.is_action_pressed("sprint") else 1.0)
 	var forward: float = Input.get_action_strength("forward") - Input.get_action_strength("back")
@@ -1435,16 +1516,43 @@ func _fly(delta: float) -> void:
 	player.velocity = Vector3.ZERO
 	camera_lag = 0.0
 
+## Freecam with fly_collides, each physics frame: flies the capsule as
+## _fly() would the camera, but sliding along whatever it runs into.
+func _fly_colliding(delta: float) -> void:
+	var size_scale := player_height / BASE_PLAYER_HEIGHT
+	var speed: float = move_speed * size_scale * 2.0 * (4.0 if Input.is_action_pressed("sprint") else 1.0)
+	var forward: float = Input.get_action_strength("forward") - Input.get_action_strength("back")
+	var right: float = Input.get_action_strength("right") - Input.get_action_strength("left")
+	var up: float = Input.get_action_strength("jump") - Input.get_action_strength("sneak")
+	if drawing:
+		forward = 0.0
+		right = 0.0
+		up = 0.0
+	var b := camera.global_basis
+	var move := -b.z * forward + b.x * right + Vector3.UP * up
+	player.velocity = move.normalized() * speed if move.length_squared() > 0.0 else Vector3.ZERO
+	player.move_and_slide()
+
+## Flying collides (N menu): see fly_collides.
+func set_fly_collides(p_on: bool) -> void:
+	fly_collides = p_on
+	if player != null:
+		player.collide_with_bodies = _player_collides_with_bodies()
+		player.velocity = Vector3.ZERO
+
+func _player_collides_with_bodies() -> bool:
+	return move_mode == MoveMode.WALK or (move_mode == MoveMode.FREECAM and fly_collides)
+
 ## V: walking -> freecam -> orbit cam -> walking.
 func _cycle_move_mode() -> void:
 	hoisting = false
 	move_mode = ((move_mode + 1) % MOVE_MODE_NAMES.size()) as MoveMode
-	player.collide_with_bodies = move_mode == MoveMode.WALK
+	player.collide_with_bodies = _player_collides_with_bodies()
 	camera_lag = 0.0
 	match move_mode:
 		MoveMode.ORBIT:
 			# Round what's under the crosshair (or a way in front).
-			var look := -camera.global_basis.z
+			var look := aim_dir()
 			var hit = terrain.raycast(camera.global_position, look, reach)
 			orbit_distance = maxf(camera.global_position.distance_to(hit), 2.0) if hit != null else 60.0 * player_height / BASE_PLAYER_HEIGHT
 			orbit_pivot = camera.global_position + look * orbit_distance
@@ -1460,7 +1568,7 @@ func _cycle_move_mode() -> void:
 func _begin_hoist() -> bool:
 	if move_mode != MoveMode.WALK:
 		return false
-	var hit = terrain.raycast(camera.global_position, -camera.global_basis.z, reach)
+	var hit = terrain.raycast(camera.global_position, aim_dir(), reach)
 	if hit == null:
 		return false
 	hoisting = true
@@ -1497,6 +1605,8 @@ func _wrap_player() -> void:
 		return
 	_end_drag()  # a drag in progress is in the old coordinates
 	camera.global_position += offset
+	if vr != null:
+		vr.shift(offset)
 	terrain.shift_origin(Vector3i(offset))  # moves every DensityBody3D too (the player, balls, frogs)
 	axis_origin += offset
 	for i in geo_points.size():
@@ -1551,6 +1661,81 @@ func _make_player() -> void:
 	camera.get_parent().add_child(player)
 	player.global_position = camera.global_position - Vector3.UP * player_height
 
+## A world's extra settings (world_settings.gd: "extra"): the sky's and the
+## light's colors, the sun, the water, gravity. Missing ones keep the scene's.
+## Before the world is ready (the sun's shadows follow sun_direction).
+func apply_extras(p_extras: Dictionary) -> void:
+	var material: ShaderMaterial = terrain.material
+	for pair in [["sky_color", "sky_color"], ["horizon_color", "horizon_color"], ["sun_color", "sun_color"],
+			["ambient", "ambient_strength"], ["water_tint", "water_tint"], ["water_clarity", "water_clarity"]]:
+		if p_extras.has(pair[0]):
+			var value = p_extras[pair[0]]
+			if value is Color:
+				value = Vector3(value.r, value.g, value.b)  # (vec3 uniforms)
+			material.set_shader_parameter(pair[1], value)
+	if p_extras.has("sun_height") or p_extras.has("sun_turn"):
+		var up := deg_to_rad(float(p_extras.get("sun_height", 52.7)))
+		var turn := deg_to_rad(float(p_extras.get("sun_turn", 37.9)))
+		material.set_shader_parameter("sun_direction", Vector3(cos(up) * cos(turn), sin(up), cos(up) * sin(turn)))
+	if p_extras.has("gravity"):
+		gravity = float(p_extras.gravity)
+		if terrain.is_world_open():
+			terrain.gravity = gravity
+
+## The terrain's lighting (sun, sky, its sun shadow maps) copied into the
+## material entities' meshes are drawn with (entity.gd, entity.gdshader),
+## so they're lit as the ground is.
+const MODEL_LIGHTING := ["sun_direction", "sun_color", "sky_color", "horizon_color", "ambient_strength", "shadows_on",
+		"sun_map_on", "sun_map0", "sun_map1", "sun_map_origin0", "sun_map_origin1", "sun_map_extent0", "sun_map_extent1",
+		"sun_map_depth0", "sun_map_depth1", "sun_map_right", "sun_map_up", "sun_map_size"]
+func _sync_model_material() -> void:
+	var from: ShaderMaterial = terrain.material
+	var to: ShaderMaterial = Entity.model_material()
+	for key in MODEL_LIGHTING:
+		to.set_shader_parameter(key, from.get_shader_parameter(key))
+	to.set_shader_parameter("haze_far", terrain.view_distance)
+
+## The pause menu (Esc): resume, or quit to the title. Pauses the game when
+## playing alone (with others the world goes on).
+func open_pause_menu() -> void:
+	if pause_menu == null:
+		var layer := CanvasLayer.new()
+		layer.layer = 10  # (over the HUD, and shown when F1 hides it)
+		add_child(layer)
+		pause_menu = PauseMenu.new(self)
+		layer.add_child(pause_menu)
+	if hud.radial.visible:
+		_close_radial(false)
+	pause_menu.open()
+
+## Saves everything and goes back to the title screen.
+func quit_to_title() -> void:
+	get_tree().paused = false
+	if terrain.is_world_open() and not terrain.save_path.is_empty():
+		_save_player()
+		_save_objects()
+		Worlds.touch(terrain.save_path)
+	if network.mode != Network.Mode.OFFLINE:
+		multiplayer.multiplayer_peer = null  # (leaves the game, or ends hosting it)
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	get_tree().change_scene_to_file(MENU_SCENE)  # (the terrain saves its ground as it leaves)
+
+## Hides (or shows again) the HUD layer and the brush sphere.
+func set_gui_hidden(p_hidden: bool) -> void:
+	gui_hidden = p_hidden
+	(hud.get_parent() as CanvasLayer).visible = not p_hidden
+	if p_hidden:
+		brush_preview.visible = false
+
+## The next render distance (F2): the full one, then half, a quarter, an
+## eighth, then the full one again.
+func cycle_view_distance() -> void:
+	if max_view_distance <= 0.0:
+		max_view_distance = terrain.view_distance
+	view_step = (view_step + 1) % VIEW_DISTANCE_STEPS.size()
+	terrain.view_distance = max_view_distance * VIEW_DISTANCE_STEPS[view_step]
+	_notify("Render distance: %d voxels (%d%%)  F2: next" % [roundi(terrain.view_distance), roundi(VIEW_DISTANCE_STEPS[view_step] * 100.0)])
+
 func _notify(p_text: String) -> void:
 	notice = p_text
 	notice_until = Time.get_ticks_msec() + 2500
@@ -1558,19 +1743,48 @@ func _notify(p_text: String) -> void:
 ## A frog (forg.tscn) or a chiggin (chiggin.tscn), whichever Shift+G last
 ## picked, dropped where the crosshair points.
 func _spawn_frog() -> void:
-	var hit = terrain.raycast(camera.global_position, -camera.global_basis.z, reach)
-	var spawn: Vector3 = hit + Vector3.UP * 20.0 if hit != null else camera.global_position - camera.global_basis.z * 30.0
+	var hit = terrain.raycast(camera.global_position, aim_dir(), reach)
+	var spawn: Vector3 = hit + Vector3.UP * 20.0 if hit != null else camera.global_position + aim_dir() * 30.0
 	creatures.spawn(CHIGGIN_SCENE if creature == 1 else forg_scene, spawn, randf() * TAU)
 
 ## Whether the mouse is the game's (captured), so the buttons sculpt.
 ## assume_captured: as if it were (a headless test run can't capture it).
 var assume_captured := false
 func _captured() -> bool:
-	return assume_captured or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
+	return assume_captured or Input.mouse_mode == play_mouse_mode()
+
+## The mouse while playing: captured (it turns the view), or in drawing
+## mode kept in the window and hidden (the crosshair follows it instead).
+func play_mouse_mode() -> Input.MouseMode:
+	return Input.MOUSE_MODE_CONFINED_HIDDEN if drawing else Input.MOUSE_MODE_CAPTURED
+
+## Which way the tools aim from the camera: through the crosshair (the
+## view's middle, or in drawing mode wherever the mouse has put it).
+func aim_dir() -> Vector3:
+	if drawing and touch == null:
+		return camera.project_ray_normal(cursor_in_view())
+	return -camera.global_basis.z
+
+## The mouse, in the low-resolution view's pixels.
+func cursor_in_view() -> Vector2:
+	var at := (get_viewport().get_mouse_position() - screen.position) / screen.scale.x
+	return at.clamp(Vector2.ZERO, Vector2(camera.get_viewport().size))
+
+## R: drawing mode on / off (see drawing).
+func toggle_drawing() -> void:
+	var playing := _captured()
+	drawing = not drawing
+	camera_lag = 0.0
+	if playing:
+		Input.mouse_mode = play_mouse_mode()
+		if drawing:
+			# The crosshair starts where it was, in the middle.
+			Input.warp_mouse(screen.position + screen.size * screen.scale * 0.5)
+	_notify("Drawing mode: the camera holds still, the mouse moves the crosshair (R: off)" if drawing else "Drawing mode off")
 
 func _sculpt(delta: float) -> void:
-	var look := -camera.global_basis.z
-	var sculpting := _captured() and not capture_click and not hud.radial.visible and not hoisting and not (editor != null and editor.com_dragging)
+	var look := aim_dir()
+	var sculpting := _captured() and not capture_click and not hud.radial.visible and not hoisting
 	var held := sculpting and _button(MOUSE_BUTTON_LEFT)
 	var pressing := held or (sculpting and _button(MOUSE_BUTTON_RIGHT))
 	if tool in [Tool.PHYSICS_GUN, Tool.TRANSFORM, Tool.GEOMETRY, Tool.SELECT_GEOMETRY, Tool.BOX]:
@@ -1610,7 +1824,12 @@ func _sculpt(delta: float) -> void:
 			_begin_drag(hit)
 		elif hit != null and held and tool in [Tool.ROTATE, Tool.SCALE]:
 			_begin_twist(hit)
-	brush_preview.visible = hit != null
+	if vr != null and vr.tip_mode and not dragging and not twisting and tool not in NON_SCULPT_TOOLS:
+		# VR, "brush at hand": the brush is in front of the hand, touching
+		# ground or not (held_body etc. above went by the pointer's hit).
+		hit = vr.tip_point()
+		target_body = null
+	brush_preview.visible = hit != null and not gui_hidden
 	if hit != null:
 		brush_preview.global_position = hit
 		brush_preview.scale = Vector3.ONE * _radius_on(target_body)
@@ -1765,7 +1984,7 @@ func _lazy(p_hit: Vector3) -> Vector3:
 const LINE_DAB := 1.0 / 30.0  # each dab's strength, in seconds of holding the brush
 func _brush_line(p_from: Vector3) -> void:
 	var from := camera.global_position
-	var look := -camera.global_basis.z
+	var look := aim_dir()
 	var to = terrain.raycast(from, look, reach)
 	var body: DensityBody3D = null
 	var aimed := DensityBody3D.raycast_bodies(from, look, reach if to == null else from.distance_to(to))
@@ -1804,7 +2023,7 @@ func _brush_line(p_from: Vector3) -> void:
 ## to the crosshair, in one go.
 func _grab_line() -> void:
 	var from := camera.global_position
-	var look := -camera.global_basis.z
+	var look := aim_dir()
 	var to = terrain.raycast(from, look, reach)
 	if to == null:
 		to = from + look * from.distance_to(grab_end)
@@ -1825,7 +2044,7 @@ func _grab_line() -> void:
 ## Ctrl + click with Clone: copies from here (the next stroke fixes where to).
 func _set_clone_source() -> void:
 	var from := camera.global_position
-	var look := -camera.global_basis.z
+	var look := aim_dir()
 	var hit = terrain.raycast(from, look, reach)
 	var aimed := DensityBody3D.raycast_bodies(from, look, reach if hit == null else from.distance_to(hit))
 	if not aimed.is_empty():
@@ -1907,11 +2126,9 @@ func _delete_bodies(p_bodies: Array, p_unloaded: Array = []) -> void:
 	if not entry.deleted.is_empty() or not p_unloaded.is_empty():
 		_push_history(entry)
 
-## Lets go of a body about to leave the world (editor, physics gun, brush,
+## Lets go of a body about to leave the world (physics gun, brush,
 ## selection, transform).
 func _take_out(p_body: DensityBody3D) -> void:
-	if editor != null and editor.active and editor.body == p_body:
-		editor.close()
 	if p_body == held_body:
 		_release_held_body()
 	if p_body == gun_body:
@@ -1956,7 +2173,7 @@ func toggle_brush_panel() -> void:
 	if brush_panel.visible:
 		brush_panel.refresh()
 	if _frees_mouse():
-		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if brush_panel.visible else Input.MOUSE_MODE_CAPTURED
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if brush_panel.visible else play_mouse_mode()
 	get_viewport().gui_release_focus()
 
 ## The brush preview's shape: a ball, or a cube for the cube brush.
@@ -1983,6 +2200,7 @@ func save_brush_settings() -> void:
 	config.set_value("brush", "layer_height", terrain.brush_layer_height)
 	config.set_value("brush", "lazy_mouse", lazy_mouse)
 	config.set_value("brush", "smooth_wheel", smooth_wheel)
+	config.set_value("brush", "fly_collides", fly_collides)
 	config.save(SETTINGS_PATH)
 
 func load_brush_settings() -> void:
@@ -1998,6 +2216,7 @@ func load_brush_settings() -> void:
 	terrain.brush_layer_height = config.get_value("brush", "layer_height", 2.0)
 	lazy_mouse = config.get_value("brush", "lazy_mouse", 0.0)
 	smooth_wheel = config.get_value("brush", "smooth_wheel", true)
+	set_fly_collides(config.get_value("brush", "fly_collides", false))
 	update_brush_preview_shape()
 
 func _begin_drag(p_hit: Vector3) -> void:
@@ -2024,7 +2243,7 @@ func _end_drag() -> void:
 		snake_last = drag_start
 	if dragging and tool == Tool.GRAB:
 		if drag_body == null:
-			grab_end = camera.global_position - camera.global_basis.z * drag_distance  # (Shift + click pulls on from here)
+			grab_end = camera.global_position + aim_dir() * drag_distance  # (Shift + click pulls on from here)
 		if drag_body != null:
 			if is_instance_valid(drag_body):
 				drag_body.end_grab()
@@ -2166,6 +2385,10 @@ func _hold_body(p_body: DensityBody3D) -> void:
 	held_body = p_body
 	held_was_frozen = p_body.freeze
 	p_body.freeze = true
+	if p_body.is_mesh_model():
+		held_meshes_before = p_body.snapshot_meshes()
+		held_mesh_version = p_body.get_mesh_version()
+		return
 	# Shared again, so the stroke edits a copy and this one stays as it was.
 	held_shape_before = p_body.shape
 	p_body.shape = held_shape_before
@@ -2176,7 +2399,12 @@ func _release_held_body() -> void:
 	if held_body != null and is_instance_valid(held_body):
 		held_body.freeze = held_was_frozen
 		held_body.sleeping = false  # its new shape may not rest as it is
-		if held_body.shape != held_shape_before:
+		if held_body.is_mesh_model():
+			if held_body.get_mesh_version() != held_mesh_version:
+				held_body.refresh_mesh_hull()
+				_push_history({"body": held_body, "meshes_before": held_meshes_before, "meshes_after": held_body.snapshot_meshes(), "parts": []})
+			held_meshes_before = []
+		elif held_body.shape != held_shape_before:
 			var part_shapes := held_body.split_disconnected()
 			var entry := {"body": held_body, "before": held_shape_before, "after": held_body.shape,
 					"part_shapes": part_shapes, "part_transform": held_body.global_transform, "parts": []}
@@ -2265,7 +2493,10 @@ func _undo() -> void:
 	if entry.has("terrain"):
 		terrain.undo()
 	elif entry.has("body") and is_instance_valid(entry.body):
-		entry.body.shape = entry.before
+		if entry.has("meshes_before"):
+			entry.body.restore_meshes(entry.meshes_before)
+		else:
+			entry.body.shape = entry.before
 		entry.body.sleeping = false
 		for part in entry.parts:
 			if is_instance_valid(part):
@@ -2277,12 +2508,6 @@ func _undo() -> void:
 		if is_instance_valid(entry.moved):
 			entry.moved.global_transform = entry.before
 			entry.moved.sleeping = false
-	elif entry.has("com"):
-		if is_instance_valid(entry.com):
-			entry.com.center_of_mass = entry.before
-			entry.com.auto_center_of_mass = entry.before_auto
-	elif entry.has("group_update"):
-		creatures.undo_update(entry, false)
 	elif entry.has("pasted"):
 		for r in entry.pasted:
 			if is_instance_valid(r.body) and r.body.is_inside_tree():
@@ -2306,9 +2531,12 @@ func _redo() -> void:
 	if entry.has("terrain"):
 		terrain.redo()
 	elif entry.has("body") and is_instance_valid(entry.body):
-		entry.body.shape = entry.after
+		if entry.has("meshes_after"):
+			entry.body.restore_meshes(entry.meshes_after)
+		else:
+			entry.body.shape = entry.after
+			_spawn_parts(entry)
 		entry.body.sleeping = false
-		_spawn_parts(entry)
 	elif entry.has("deleted"):
 		var gone: Array = []
 		for r in entry.deleted:
@@ -2323,12 +2551,6 @@ func _redo() -> void:
 		if is_instance_valid(entry.moved):
 			entry.moved.global_transform = entry.after
 			entry.moved.sleeping = false
-	elif entry.has("com"):
-		if is_instance_valid(entry.com):
-			entry.com.center_of_mass = entry.after
-			entry.com.auto_center_of_mass = false
-	elif entry.has("group_update"):
-		creatures.undo_update(entry, true)
 	elif entry.has("pasted"):
 		_undelete({"deleted": entry.pasted, "unloaded": []})
 	if entry.has("sel_after"):
@@ -2499,7 +2721,7 @@ func _update_physics_gun(p_delta: float) -> void:
 		gun_body = null
 		return
 	network.use(gun_body)  # (multiplayer: stays with us while held)
-	var target := camera.global_position - camera.global_basis.z * gun_distance
+	var target := camera.global_position + aim_dir() * gun_distance
 	if gun_body.freeze:
 		if gun_turned:
 			gun_body.global_basis = gun_basis * Basis.from_scale(gun_body.global_basis.get_scale())
@@ -2522,38 +2744,101 @@ func _update_physics_gun(p_delta: float) -> void:
 ## (handmade_feature.gd) are kept there.
 const FEATURE_SHAPES_DIR := "res://assets/features/"
 
-## Ctrl+P: saves the selection (shape, colours and materials) as a
-## DensityShape file, which a body's `shape` can use (a frog's, say), or a
-## handmade feature (scripts/features/handmade/).
+## Ctrl+P: saves the selected object (or the selected ground) as a file,
+## asking which kind first:
+##   - a density shape (.res): what a plain object, a handmade feature
+##     (scripts/features/handmade/) or Ctrl+O uses;
+##   - a model (.glb), for Blender: an entity's model as it is now (its
+##     sculpting and paint, skeleton and animations), or a density shape's
+##     surface with its colours (its parts as bones, its animations baked
+##     onto them: model_export.gd). An entity's model can only be a .glb.
 func _export_selection() -> void:
-	var shape: DensityShape = null
-	if not selected_bodies.is_empty() and is_instance_valid(selected_bodies[0]):
-		shape = selected_bodies[0].shape.duplicate_shape()  # a physics object's model (its keys too)
-	elif terrain.has_selection():
-		shape = terrain.selection_to_shape(false)
+	var body: DensityBody3D = selected_bodies[0] if not selected_bodies.is_empty() and is_instance_valid(selected_bodies[0]) else null
+	if body == null and not terrain.has_selection():
+		return
+	if body != null and body.is_mesh_model():
+		_export_glb(body, null)
+		return
+	var shape: DensityShape = body.shape.duplicate_shape() if body != null else terrain.selection_to_shape(false)
 	if shape == null:
 		return
-	_open_file_dialog(FileDialog.FILE_MODE_SAVE_FILE, func(path: String) -> void:
-		var error := ResourceSaver.save(shape, path)
-		if error != OK:
-			push_error("Couldn't save %s: %s" % [path, error_string(error)]))
+	_ask_export_kind(func(p_glb: bool) -> void:
+		if p_glb:
+			_export_glb(body, shape)
+			return
+		_open_file_dialog(FileDialog.FILE_MODE_SAVE_FILE, func(path: String) -> void:
+			var error := ResourceSaver.save(shape, path)
+			if error != OK:
+				push_error("Couldn't save %s: %s" % [path, error_string(error)])
+			else:
+				_notify("Saved %s" % path.get_file()), ["*.res, *.tres ; Density shapes"]))
 
-## Ctrl+O: drops a saved shape in front of you as a physics object.
+## Asks whether to save as a density shape or a .glb model; p_chosen(glb).
+func _ask_export_kind(p_chosen: Callable) -> void:
+	var dialog := ConfirmationDialog.new()
+	dialog.title = "Export as"
+	dialog.dialog_text = "Save it as a model for Blender (.glb), or as a density shape (.res)?"
+	dialog.ok_button_text = "Model (.glb)"
+	dialog.add_button("Density shape (.res)", true, "res")
+	dialog.confirmed.connect(func() -> void:
+		dialog.queue_free()
+		p_chosen.call(true))
+	dialog.custom_action.connect(func(_action: StringName) -> void:
+		dialog.hide()
+		dialog.queue_free()
+		p_chosen.call(false))
+	dialog.canceled.connect(dialog.queue_free)
+	hud.add_child(dialog)
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	dialog.popup_centered()
+
+## Saves a .glb: p_body's model (an entity), or p_shape's surface (with
+## p_body's animations, if it's an old density creature that has them).
+func _export_glb(p_body: DensityBody3D, p_shape: DensityShape) -> void:
+	var root: Node3D
+	if p_body != null and p_body.is_mesh_model():
+		root = ModelExport.scene_from_model(p_body.model_root, p_body.model_scale)
+	else:
+		var animator: AnimationPlayer = p_body.get_node_or_null("AnimationPlayer") if p_body != null else null
+		root = ModelExport.scene_from_shape(p_shape, animator)
+	if root == null:
+		_notify("Nothing to save: it has no surface")
+		return
+	_open_file_dialog(FileDialog.FILE_MODE_SAVE_FILE, func(path: String) -> void:
+		if path.get_extension().to_lower() != "glb":
+			path += ".glb"
+		var error := ModelExport.save_glb(root, path)
+		root.queue_free()
+		if error != OK:
+			push_error("Couldn't save %s: %s" % [path, error_string(error)])
+		else:
+			_notify("Saved %s" % path.get_file()), ["*.glb ; Models (glTF)"])
+
+## Ctrl+O: drops a saved shape (.res: a plain object) or a model (.glb: an
+## entity of it, sculpted as a mesh) in front of you.
 func _import_shape() -> void:
 	_open_file_dialog(FileDialog.FILE_MODE_OPEN_FILE, func(path: String) -> void:
+		var at := camera.global_position + aim_dir() * 30.0
+		if path.get_extension().to_lower() in ["glb", "gltf"]:
+			var body := objects.add_model(path)
+			if body == null:
+				push_error("Couldn't read the model %s" % path)
+				return
+			body.global_position = at
+			return
 		var shape := load(path) as DensityShape
 		if shape == null:
 			push_error("%s isn't a density shape" % path)
 			return
-		objects.add_shape_body(shape.duplicate_shape(), camera.global_position - camera.global_basis.z * 30.0))
+		objects.add_shape_body(shape.duplicate_shape(), at), ["*.res, *.tres, *.glb, *.gltf ; Shapes and models"])
 
-func _open_file_dialog(p_mode: FileDialog.FileMode, p_chosen: Callable) -> void:
+func _open_file_dialog(p_mode: FileDialog.FileMode, p_chosen: Callable, p_filters := ["*.res, *.tres ; Density shapes"]) -> void:
 	if file_dialog != null:
 		file_dialog.queue_free()
 	file_dialog = FileDialog.new()
 	file_dialog.file_mode = p_mode
 	file_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	file_dialog.filters = PackedStringArray(["*.res, *.tres ; Density shapes"])
+	file_dialog.filters = PackedStringArray(p_filters)
 	file_dialog.current_dir = ProjectSettings.globalize_path(FEATURE_SHAPES_DIR)
 	file_dialog.use_native_dialog = true
 	file_dialog.file_selected.connect(p_chosen)
@@ -2720,13 +3005,13 @@ func _copy_selection() -> void:
 		return
 	var bodies: Array = selected_bodies.duplicate()
 	if bodies.is_empty():
-		var aimed := DensityBody3D.raycast_bodies(camera.global_position, -camera.global_basis.z, reach)
+		var aimed := DensityBody3D.raycast_bodies(camera.global_position, aim_dir(), reach)
 		if not aimed.is_empty() and not aimed.body is DensityCharacter3D:
 			bodies = [aimed.body]
 	var copied: Array = []
 	var center := Vector3.ZERO
 	for b in bodies:
-		if is_instance_valid(b) and b.shape != null and b != floating:
+		if is_instance_valid(b) and (b.shape != null or b.is_mesh_model()) and b != floating:
 			copied.append(_body_copy(b))
 			center += b.global_position
 	if copied.is_empty():
@@ -2744,16 +3029,12 @@ func _copy_selection() -> void:
 func _body_copy(p_body: DensityBody3D) -> Dictionary:
 	var c := {"position": p_body.global_position, "basis": p_body.global_basis, "frozen": p_body.freeze,
 			"pose": p_body.get_part_pose()}
-	var extent := Vector3(p_body.shape.get_size()) * p_body.shape.get_voxel_size() * p_body.global_basis.get_scale()
-	c["size"] = maxf(extent.x, maxf(extent.y, extent.z))
+	c["size"] = p_body.get_bound_radius() * 2.0
 	if p_body.scene_file_path != "":
 		c["scene"] = p_body.scene_file_path
 		c["own"] = creatures.own_entry(p_body)
-		if p_body.has_meta("editing"):
-			c.frozen = editor.was_frozen
 	else:
 		var entry: Dictionary = objects.entry_of(p_body)
-		entry.shape = p_body.shape.to_dict()  # (a ball's too: as it is)
 		entry.velocity = Vector3.ZERO
 		entry.spin = Vector3.ZERO
 		entry.sleeping = false
@@ -2763,7 +3044,7 @@ func _body_copy(p_body: DensityBody3D) -> Dictionary:
 ## Ctrl+V with objects copied: copies of them at the crosshair (laid out as
 ## they were), selected; one undo step takes them away again.
 func _paste_bodies() -> void:
-	var look := -camera.global_basis.z
+	var look := aim_dir()
 	var hit = terrain.raycast(camera.global_position, look, reach)
 	var at: Vector3 = (hit + Vector3.UP * (clipboard_lift + 1.0)) if hit != null else camera.global_position + look * maxf(30.0, clipboard_lift * 3.0)
 	_clear_body_selection()
@@ -2898,7 +3179,7 @@ func _transform_press() -> void:
 	if _gizmo_target() != null and _gizmo_pick() >= 0:
 		_gizmo_press()
 		return
-	var aimed := DensityBody3D.raycast_bodies(camera.global_position, -camera.global_basis.z, reach)
+	var aimed := DensityBody3D.raycast_bodies(camera.global_position, aim_dir(), reach)
 	var body: DensityBody3D = aimed.get("body") as DensityBody3D if not aimed.is_empty() else null
 	if body == null or not body.pickable or body is DensityCharacter3D or body.has_meta("net_avatar"):
 		_drop_gizmo_body()
@@ -2956,7 +3237,7 @@ func _gizmo_axes() -> Array[Vector3]:
 ## The handle under the crosshair, or -1.
 func _gizmo_pick() -> int:
 	var from := camera.global_position
-	var dir := -camera.global_basis.z
+	var dir := aim_dir()
 	if _gizmo_target() == null:
 		return -1
 	var origin := _gizmo_target().global_position
@@ -3007,7 +3288,7 @@ func _gizmo_press() -> void:
 		gizmo_body_frozen = gizmo_body.freeze
 		gizmo_body.freeze = true
 	var from := camera.global_position
-	var dir := -camera.global_basis.z
+	var dir := aim_dir()
 	var origin := target.global_position
 	var axes := _gizmo_axes()
 	if gizmo_axis == 3 or gizmo_mode == Gizmo.ROTATE:
@@ -3024,7 +3305,7 @@ func _gizmo_press() -> void:
 func _gizmo_drag() -> void:
 	var floating := _gizmo_target()
 	var from := camera.global_position
-	var dir := -camera.global_basis.z
+	var dir := aim_dir()
 	var origin := gizmo_start.origin
 	var axes := _gizmo_axes()
 	if gizmo_mode == Gizmo.SCALE:
@@ -3072,7 +3353,7 @@ func _extrude(p_hit, p_held: bool) -> void:
 			extruding = false
 		return
 	var from := camera.global_position
-	var dir := -camera.global_basis.z
+	var dir := aim_dir()
 	if not extruding:
 		if p_hit == null or target_body != null or not terrain.has_selection():
 			return
@@ -3107,7 +3388,7 @@ func _geometry_click(p_left: bool) -> void:
 ## The placed point under the crosshair (a little generous), or -1.
 func _aimed_geo_point() -> int:
 	var from := camera.global_position
-	var dir := -camera.global_basis.z
+	var dir := aim_dir()
 	var best := -1
 	var best_angle := 0.03  # radians
 	for i in geo_points.size():
@@ -3133,7 +3414,7 @@ func _update_geometry() -> void:
 		if not on or not _button(MOUSE_BUTTON_LEFT) or geo_drag >= geo_points.size():
 			geo_drag = -1
 		else:
-			var to := camera.global_position - camera.global_basis.z * geo_drag_distance
+			var to := camera.global_position + aim_dir() * geo_drag_distance
 			if to.distance_to(geo_points[geo_drag]) > 0.05:
 				geo_points[geo_drag] = to
 				_rebuild_geometry()
@@ -3185,7 +3466,7 @@ func _rebuild_geometry() -> void:
 ## Where a new geometry point goes: on the ground under the crosshair, or
 ## geo_distance ahead if there's none.
 func _geo_place() -> Vector3:
-	var look := -camera.global_basis.z
+	var look := aim_dir()
 	var hit = terrain.raycast(camera.global_position, look, reach)
 	return hit if hit != null else camera.global_position + look * geo_distance
 
@@ -3193,7 +3474,7 @@ func _geo_place() -> Vector3:
 ## one ended to the ground under the crosshair (or as far ahead), and the
 ## next starts there.
 func _snake_line() -> void:
-	var look := -camera.global_basis.z
+	var look := aim_dir()
 	var hit = terrain.raycast(camera.global_position, look, reach)
 	var from: Vector3 = snake_last
 	var to: Vector3 = hit if hit != null else camera.global_position + look * camera.global_position.distance_to(from)
@@ -3221,7 +3502,7 @@ func _import_to_paste() -> void:
 			return
 		clipboard = shape
 		clipboard_bodies = []
-		var look := -camera.global_basis.z
+		var look := aim_dir()
 		var hit = terrain.raycast(camera.global_position, look, reach)
 		clipboard_center = hit if hit != null else camera.global_position + look * 30.0
 		_paste())
@@ -3239,8 +3520,8 @@ func _box_press(p_left: bool) -> void:
 	elif not p_left:
 		box_dragging = false  # (RMB: give up)
 		return
-	var hit = terrain.raycast(camera.global_position, -camera.global_basis.z, reach)
-	box_a = hit if hit != null else camera.global_position - camera.global_basis.z * geo_distance
+	var hit = terrain.raycast(camera.global_position, aim_dir(), reach)
+	box_a = hit if hit != null else camera.global_position + aim_dir() * geo_distance
 	box_distance = -1.0
 	box_dragging = true
 
@@ -3248,7 +3529,7 @@ func _box_press(p_left: bool) -> void:
 ## wheel has moved it) that far along it.
 func _box_far_corner() -> Vector3:
 	var from := camera.global_position
-	var look := -camera.global_basis.z
+	var look := aim_dir()
 	if box_distance < 0.0:
 		var hit = terrain.raycast(from, look, reach)
 		return hit if hit != null else from + look * from.distance_to(box_a)

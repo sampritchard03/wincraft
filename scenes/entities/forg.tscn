@@ -1,112 +1,15 @@
 [gd_scene format=3]
 
-[ext_resource type="DensityShape" path="res://assets/entities/frog/forg_parts.res" id="1_vp4l2"]
-[ext_resource type="Script" path="res://scripts/objects/entities/forg.gd" id="2_5crkg"]
+[ext_resource type="PackedScene" uid="uid://xrq5si71306s" path="res://assets/entities/frog/forg.glb" id="1_model"]
+[ext_resource type="Script" uid="uid://1ql53yemushh" path="res://scripts/objects/entities/forg.gd" id="2_5crkg"]
 
-[sub_resource type="Animation" id="Animation_6he6j"]
-length = 4.0
-loop_mode = 1
-tracks/0/type = "rotation_3d"
-tracks/0/imported = false
-tracks/0/enabled = true
-tracks/0/path = NodePath("Parts/body")
-tracks/0/interp = 1
-tracks/0/loop_wrap = true
-tracks/0/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 2, 1, 0, 0, 0, 1, 4, 1, 0, 0, 0, 1)
-tracks/1/type = "position_3d"
-tracks/1/imported = false
-tracks/1/enabled = true
-tracks/1/path = NodePath("Parts/body")
-tracks/1/interp = 1
-tracks/1/loop_wrap = true
-tracks/1/keys = PackedFloat32Array(0, 1, 0, 0, 0, 2, 1, 0.054804206, 0.29225016, 0.057602048, 4, 1, 0, 0, 0)
-tracks/2/type = "scale_3d"
-tracks/2/imported = false
-tracks/2/enabled = true
-tracks/2/path = NodePath("Parts/body")
-tracks/2/interp = 1
-tracks/2/loop_wrap = true
-tracks/2/keys = PackedFloat32Array(0, 1, 1, 1, 1, 2, 1, 1.04, 1.07, 1.04, 4, 1, 1, 1, 1)
-
-[sub_resource type="Animation" id="Animation_ln31x"]
-length = 0.3
-tracks/0/type = "rotation_3d"
-tracks/0/imported = false
-tracks/0/enabled = true
-tracks/0/path = NodePath("Parts/body")
-tracks/0/interp = 1
-tracks/0/loop_wrap = true
-tracks/0/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 0.15, 1, -0.102208234, 0, -0.06637481, 0.99254614, 0.3, 1, -0.102208234, 0, -0.06637481, 0.99254614)
-tracks/1/type = "position_3d"
-tracks/1/imported = false
-tracks/1/enabled = true
-tracks/1/path = NodePath("Parts/body")
-tracks/1/interp = 1
-tracks/1/loop_wrap = true
-tracks/1/keys = PackedFloat32Array(0, 1, 0, 0, 0, 0.15, 1, 0.18863666, 0.070807695, -0.2904749, 0.3, 1, 0.18863666, 0.070807695, -0.2904749)
-tracks/2/type = "rotation_3d"
-tracks/2/imported = false
-tracks/2/enabled = true
-tracks/2/path = NodePath("Parts/leg_l")
-tracks/2/interp = 1
-tracks/2/loop_wrap = true
-tracks/2/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 0.15, 1, 0.38725495, 0, 0.25148633, 0.8870108, 0.3, 1, 0.38725495, 0, 0.25148633, 0.8870108)
-tracks/3/type = "rotation_3d"
-tracks/3/imported = false
-tracks/3/enabled = true
-tracks/3/path = NodePath("Parts/leg_r")
-tracks/3/interp = 1
-tracks/3/loop_wrap = true
-tracks/3/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 0.15, 1, 0.38725495, 0, 0.25148633, 0.8870108, 0.3, 1, 0.38725495, 0, 0.25148633, 0.8870108)
-
-[sub_resource type="Animation" id="Animation_c72q5"]
-tracks/0/type = "rotation_3d"
-tracks/0/imported = false
-tracks/0/enabled = true
-tracks/0/path = NodePath("Parts/body")
-tracks/0/interp = 1
-tracks/0/loop_wrap = true
-tracks/0/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 1, 1, -0.07309495, 0, -0.047468416, 0.9961947)
-tracks/1/type = "position_3d"
-tracks/1/imported = false
-tracks/1/enabled = true
-tracks/1/path = NodePath("Parts/body")
-tracks/1/interp = 1
-tracks/1/loop_wrap = true
-tracks/1/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 1, 0.13385999, -0.44074786, -0.20612645)
-tracks/2/type = "rotation_3d"
-tracks/2/imported = false
-tracks/2/enabled = true
-tracks/2/path = NodePath("Parts/leg_l")
-tracks/2/interp = 1
-tracks/2/loop_wrap = true
-tracks/2/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 1, 1, -0.18152153, 0, -0.11788147, 0.976296)
-tracks/3/type = "rotation_3d"
-tracks/3/imported = false
-tracks/3/enabled = true
-tracks/3/path = NodePath("Parts/leg_r")
-tracks/3/interp = 1
-tracks/3/loop_wrap = true
-tracks/3/keys = PackedFloat32Array(0, 1, 0, 0, 0, 1, 1, 1, -0.18152153, 0, -0.11788147, 0.976296)
-
-[sub_resource type="AnimationLibrary" id="AnimationLibrary_gfhjo"]
-_data = {
-&"idle": SubResource("Animation_6he6j"),
-&"jump": SubResource("Animation_ln31x"),
-&"jump_start": SubResource("Animation_c72q5")
-}
-
-[node name="Forg" type="DensityBody3D" unique_id=620801818]
-shape = ExtResource("1_vp4l2")
+[node name="Forg" type="DensityBody3D"]
 bounce = 0.29
 gravity_scale = 0.212
 angular_damp = 0.0
 auto_material_properties = false
 auto_center_of_mass = false
 center_of_mass = Vector3(0, -3, 0)
-drawn = true
 script = ExtResource("2_5crkg")
-facing_offset = -33.0
-
-[node name="AnimationPlayer" type="AnimationPlayer" parent="." unique_id=733800626]
-libraries/ = SubResource("AnimationLibrary_gfhjo")
+model = ExtResource("1_model")
+model_scale = 12.0

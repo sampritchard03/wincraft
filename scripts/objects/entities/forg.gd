@@ -4,13 +4,13 @@ extends "res://scripts/objects/entities/creature.gd"
 ## jump while it's in the air. A good shove knocks it over: it flails a
 ## while, then rolls itself upright (creature.gd, as the chiggin does).
 ##
-## Its animations (the AnimationPlayer's: edit them with the object editor,
-## M) move its parts' joints (body, head, legs):
+## Its animations come with its model (assets/entities/frog/forg.glb, made
+## in Blender) and move its skeleton's bones (body, head, legs):
 ##   idle        sitting, breathing
 ##   jump_start  crouching for a jump (sped up for a little hop)
 ##   jump        in the air (and knocked over)
-##   head_turn   (optional, made in the editor) played on top; without it,
-##               its head looks about by itself
+##   head_turn   (optional) played on top; without it, its head bone looks
+##               about by itself
 ##
 ## It faces along its +z.
 

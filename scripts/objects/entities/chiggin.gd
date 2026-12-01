@@ -3,9 +3,10 @@ extends "res://scripts/objects/entities/creature.gd"
 ## good shove knocks it over: it flaps a while, then rolls itself upright
 ## (creature.gd).
 ##
-## Its animations are in its AnimationPlayer, one file each in res://assets/entities/chiggin/animations/
-## (edit one on a chiggin with the object editor, M; every chiggin shares
-## them, and they're saved with the world):
+## It's still an old density creature (a shape of parts on joints, no .glb
+## yet: Ctrl+P on one saves it as a .glb, skeleton and animations too, to
+## carry on in Blender). Its animations are in its AnimationPlayer, one file
+## each in res://assets/entities/chiggin/animations/:
 ##   chiggin_idle       standing about
 ##   chiggin_walk       walking
 ##   chiggin_flap       in the air, or knocked over
