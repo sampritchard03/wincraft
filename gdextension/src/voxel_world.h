@@ -325,6 +325,10 @@ public:
 	// The highest anything solid can be generated in a chunk column (x and
 	// z wrapped chunk coordinates), edits aside: above it is open air.
 	float generated_column_top(int p_cx, int p_cz) const;
+	// A chunk's points as the generator makes them (as if never edited):
+	// into r_density (CHUNK_POINTS), or false with r_uniform if all alike.
+	// (Generating takes a millisecond or a few.)
+	bool generated_densities(const Vector3i &p_chunk, std::vector<int8_t> &r_density, int8_t &r_uniform) const;
 	// Whether chunk_densities() would have to load or generate it first.
 	bool chunk_needs_loading(const Vector3i &p_chunk) const {
 		const Chunk *chunk = chunk_at(p_chunk);

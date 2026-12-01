@@ -701,7 +701,9 @@ private:
 		std::vector<std::pair<Vector3i, Vector3i>> boxes; // each dab's box, in order
 		PackedByteArray data;
 		bool arrived = false;
+		int waited = 0; // frames at the front of the queue without arriving
 	};
+	int64_t gpu_late_reads = 0; // (get_stats(): batches read back by waiting)
 	bool gpu_brushes = true;
 	bool gpu_generation = true;
 	int64_t gpu_dab_count = 0, cpu_dab_count = 0; // (get_stats())

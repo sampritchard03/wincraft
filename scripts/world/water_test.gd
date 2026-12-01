@@ -13,6 +13,7 @@ var world: Node
 var terrain: SculptTerrain
 var sea := 0.0
 var report: PackedStringArray = []
+var start_point := Vector3.ZERO
 
 func _ready() -> void:
 	terrain = world.terrain
@@ -131,7 +132,12 @@ func _run() -> void:
 	# A spot near the coast: low land (a few voxels above the sea) with sea
 	# floor 40-90 voxels away and nothing high in between.
 	var start: Vector3 = world.camera.global_position
+	start_point = start
 	_sea_probes(start, 600.0)
+	if "--water-bowl" in OS.get_cmdline_user_args():
+		await _bowl_test(start, sea)
+		_finish()
+		return
 	if "--water-tool" in OS.get_cmdline_user_args():
 		await _tool_test(start, sea)
 		_finish()
@@ -190,6 +196,10 @@ func _run() -> void:
 		_finish()
 		return
 	_log("basin at %s (ground %.1f), sea floor at %s (%.1f)" % [land, land.y, shore, shore.y])
+	if "--water-reopen" in OS.get_cmdline_user_args():
+		await _reopen_test(land, shore)
+		_finish()
+		return
 	var to_sea := Vector3(shore.x - land.x, 0.0, shore.z - land.z).normalized()
 	var view := land - to_sea * 55.0 + Vector3.UP * 40.0
 	_look(view, land + to_sea * 20.0 + Vector3.DOWN * 8.0)
@@ -480,6 +490,131 @@ func _stress_test(land: Vector3, p_sea: float) -> void:
 				shot += 1
 				await _shot("s%d" % shot)
 
+## A cup built on flat land (a ring wall drawn up from the ground): water
+## poured in must stay in it.
+func _bowl_test(land: Vector3, p_sea: float) -> void:
+	var flat := Vector3.INF
+	for r in range(240, 1500, 16):
+		for k in maxi(1, r / 10):
+			var a := TAU * k / maxf(1.0, r / 10.0)
+			var x := land.x + cos(a) * r
+			var z := land.z + sin(a) * r
+			var h := _ground(x, z)
+			if is_nan(h) or h < p_sea + 6.0 or h > p_sea + 50.0:
+				continue
+			if terrain.get_normal(Vector3(x, h, z), 6.0).y < 0.98:
+				continue
+			flat = Vector3(x, h, z)
+			break
+		if flat != Vector3.INF:
+			break
+	_look(flat + Vector3(-16.0, 22.0, -16.0), flat + Vector3(0.0, 2.0, 0.0))
+	await _seconds(1.0)
+	for col in [Vector2i(0, 0), Vector2i(7, 0)]:
+		var line := ""
+		for yy in range(roundi(flat.y) - 4, roundi(flat.y) + 5):
+			line += "%d:%.1f " % [yy, terrain.get_density(Vector3(roundi(flat.x) + col.x, yy, roundi(flat.z) + col.y))]
+		_log("before, column +%s (ground by raycast %.2f): %s" % [col, _ground(roundi(flat.x) + col.x, roundi(flat.z) + col.y), line])
+	var wall_probe := flat + Vector3(7.0, 3.0, 0.0)
+	var d0: float = terrain.get_density(wall_probe)
+	# A solid base (overlapping spheres over a disc), then a ring wall on it.
+	var dabs: Array = []
+	for y in [-1.0, 1.0]:
+		for dz in range(-10, 11, 2):
+			for dx in range(-10, 11, 2):
+				if Vector2(dx, dz).length() <= 10.0:
+					dabs.append(flat + Vector3(dx, y, dz))
+	for y in [3.0, 5.0, 7.0, 9.0]:
+		for k in 36:
+			var a := TAU * k / 36.0
+			dabs.append(flat + Vector3(cos(a) * 7.5, y, sin(a) * 7.5))
+	if "--cpu-brushes" in OS.get_cmdline_user_args():
+		terrain.gpu_brushes = false
+	if "--dab-check" in OS.get_cmdline_user_args():
+		# Do brush dabs reach the world (what physics and the water read)?
+		for series in [[1, 30, false], [2, 40, false], [1, 30, true]]:
+			var per_frame: int = series[0]
+			var base := flat + Vector3(24.0 + per_frame * 7.0 + (14.0 if series[2] else 0.0), 1.0, 0.0)
+			var spots: Array = []
+			for k in series[1]:
+				spots.append(base + Vector3(0.0, 0.0, (k - series[1] / 2) * 2.0))
+			if series[2]:
+				spots.reverse()
+			terrain.begin_stroke()
+			var m := 0
+			for p in spots:
+				terrain.apply_brush(p, 2.5, 2.5, 0)
+				m += 1
+				if m % per_frame == 0:
+					await get_tree().process_frame
+			terrain.end_stroke()
+			await _frames(30)
+			var bad: PackedStringArray = []
+			for p in spots:
+				var d: float = terrain.get_density(p)
+				if d < 1.0:
+					bad.append("#%d:%.2f" % [spots.find(p), d])
+			_log("dab check, %d a frame: %d of %d centres not solid %s (batches waited for so far: %d)" % [per_frame, bad.size(), spots.size(), str(bad), terrain.get_stats().get("gpu_late_reads", -1)])
+	terrain.begin_stroke()
+	var n := 0
+	for p in dabs:
+		terrain.apply_brush(p, 2.5, 2.5, 0)
+		n += 1
+		if n % 14 == 0:
+			await get_tree().process_frame
+	terrain.end_stroke()
+	await _seconds(1.0)
+	_log("cup at %s: wall density %.2f -> %.2f; inside floor density %.2f" % [flat, d0, terrain.get_density(wall_probe), terrain.get_density(flat + Vector3(0.0, -0.6, 0.0))])
+	await _shot("b1_cup")
+	var cx := roundi(flat.x)
+	var cz := roundi(flat.z)
+	for col in [Vector2i(0, 0), Vector2i(4, 0), Vector2i(7, 0), Vector2i(10, 0)]:
+		var line := ""
+		for yy in range(roundi(flat.y) - 8, roundi(flat.y) + 9):
+			line += "%d:%.1f " % [yy, terrain.get_density(Vector3(cx + col.x, yy, cz + col.y))]
+		_log("column +%s: %s" % [col, line])
+	var t0 := Time.get_ticks_msec()
+	var last := t0
+	var shots := {3: "b2_pouring", 8: "b3_after", 15: "b4_later"}
+	while Time.get_ticks_msec() - t0 < 16000:
+		var t := (Time.get_ticks_msec() - t0) / 1000.0
+		if t < 3.0:
+			terrain.pour_water(flat + Vector3(0.0, 6.0, 0.0), 3.5, clampf(8.0 * get_process_delta_time() * 0.25, 0.0, 1.0))
+		await get_tree().process_frame
+		if Time.get_ticks_msec() - last >= 1000:
+			last = Time.get_ticks_msec()
+			var st: Dictionary = terrain.get_water_stats()
+			var outside := 0
+			for k in 24:
+				var a := TAU * k / 24.0
+				for rr in [11.0, 14.0]:
+					var q := flat + Vector3(cos(a) * rr, 0.0, sin(a) * rr)
+					var g := _ground(q.x, q.z)
+					if not is_inf(terrain.get_water_level(Vector3(q.x, g + 0.6, q.z))):
+						outside += 1
+			var sec := int(round((last - t0) / 1000.0))
+			_log("cup t=%ds: inside level %s | outside wet probes %d/48 | flow %d (vol %.0f, y %d..%d) awake %d | bodies %s" % [sec,
+				str(snappedf(terrain.get_water_level(flat + Vector3(0.0, 0.6, 0.0)), 0.01)), outside, st.flow_points, st.flow_volume, st.flow_min_y, st.flow_max_y, st.flow_awake, _bodies_line(st)])
+			if shots.has(sec):
+				await _shot(shots[sec])
+			if sec in [1, 3, 8]:
+				# Where the water is: inside the cup, in its wall, outside.
+				var zones := {"in": [], "wall": [], "out": []}
+				for yy in range(roundi(flat.y) - 8, roundi(flat.y) + 10):
+					for zz in range(-14, 15):
+						for xx in range(-14, 15):
+							var q := Vector3(roundi(flat.x) + xx, yy, roundi(flat.z) + zz)
+							if is_inf(terrain.get_water_level(q)):
+								continue
+							var r := Vector2(q.x - flat.x, q.z - flat.z).length()
+							zones["in" if r < 4.5 else ("wall" if r < 9.5 else "out")].append(q)
+				for zname in zones:
+					var list: Array = zones[zname]
+					var ys := {}
+					for q in list:
+						ys[int(q.y)] = ys.get(int(q.y), 0) + 1
+					_log("  t=%d %s: %d wet points by height %s%s" % [sec, zname, list.size(), str(ys), "" if list.is_empty() else " e.g. %s (density %.2f)" % [list[0], terrain.get_density(list[0])]])
+
 func _mouse(p_button: MouseButton, p_pressed: bool) -> void:
 	var event := InputEventMouseButton.new()
 	event.button_index = p_button
@@ -528,6 +663,107 @@ func _tool_test(land: Vector3, p_sea: float) -> void:
 	st = terrain.get_water_stats()
 	_log("after 3 s of RMB: flow %d points (volume %.0f), bodies %s" % [st.flow_points, st.flow_volume, _bodies_line(st)])
 	await _shot("t3_drained")
+
+## A world dug before the water saw it (saved, then opened again, which
+## forgets the water): a pit below sea level must still be dry, a canal
+## from the sea wet; a part of the canal dammed off from the sea can be
+## drained with the water tool, the open sea can't.
+func _reopen_test(land: Vector3, shore: Vector3) -> void:
+	var to_sea := Vector3(shore.x - land.x, 0.0, shore.z - land.z).normalized()
+	var side := Vector3(-to_sea.z, 0.0, to_sea.x)
+	_look(land - to_sea * 30.0 + Vector3.UP * 45.0, land + to_sea * 25.0 + Vector3.DOWN * 8.0)
+	await _seconds(1.0)
+	var pit: Array = []
+	var y := land.y + 2.0
+	while y >= sea - 4.0:
+		for dx in range(-6, 7, 4):
+			for dz in range(-6, 7, 4):
+				if Vector2(dx, dz).length() <= 7.0:
+					pit.append(Vector3(land.x + dx, y, land.z + dz))
+		y -= 3.0
+	await _dig(pit, 5.0, 8)
+	var from := land + to_sea * 17.0
+	var canal: Array = []
+	var length := Vector2(shore.x - from.x, shore.z - from.z).length() + 6.0
+	var s := 0.0
+	while s <= length:
+		var c := from + to_sea * s
+		for ly in [sea - 3.0, sea + 1.5, sea + 6.0, sea + 10.5]:
+			canal.append(Vector3(c.x, ly, c.z))
+		s += 3.0
+	await _dig(canal, 3.5, 8)
+	await _seconds(6.0)
+	var pit_bottom := Vector3(land.x, sea - 6.0, land.z)
+	var canal_end := from + to_sea * 3.0 + Vector3(0.0, sea - 2.0 - from.y, 0.0)
+	var canal_mid := from + to_sea * 12.0 + Vector3(0.0, sea - 2.0 - from.y, 0.0)
+	_log("dug this session: pit bottom (density %.2f) water %s, canal end %s, canal middle %s" % [
+		terrain.get_density(pit_bottom), str(terrain.get_water_level(pit_bottom)), str(terrain.get_water_level(canal_end)), str(terrain.get_water_level(canal_mid))])
+	await _shot("r0_dug")
+	terrain.save_world()
+	terrain.open_world()
+	await _seconds(4.0)
+	var st: Dictionary = terrain.get_water_stats()
+	_log("opened again: pit bottom water %s (must be dry), canal end %s, canal middle %s (must be wet) | tracked %d" % [
+		str(terrain.get_water_level(pit_bottom)), str(terrain.get_water_level(canal_end)), str(terrain.get_water_level(canal_mid)), st.tracked_chunks])
+	await _shot("r1_reopened")
+	# A dam across the canal near its land end: that end is cut off.
+	var dam: Array = []
+	var at := from + to_sea * 8.0
+	var dy := sea - 5.0
+	while dy <= sea + 4.0:
+		for k in range(-8, 9, 2):
+			dam.append(Vector3(at.x, dy, at.z) + side * k)
+		dy += 2.0
+	terrain.begin_stroke()
+	for p in dam:
+		terrain.apply_brush(p, 2.5, 2.5, 0)
+	terrain.end_stroke()
+	await _seconds(1.0)
+	_log("dammed: canal end %s, canal middle %s" % [str(terrain.get_water_level(canal_end)), str(terrain.get_water_level(canal_mid))])
+	var line := ""
+	for k in range(-8, 9, 2):
+		var q := Vector3(at.x, sea - 3.0, at.z) + side * k
+		line += "%.1f " % terrain.get_density(q)
+	var along := ""
+	for k in range(0, 16, 1):
+		var q := from + to_sea * k + Vector3(0.0, sea - 3.0 - from.y, 0.0)
+		along += "%d:%.1f/%s " % [k, terrain.get_density(q), "w" if not is_inf(terrain.get_water_level(q)) else "-"]
+	_log("dam densities across at sea-3: %s | along the canal from its end: %s" % [line, along])
+	for sec in 4:
+		var t_end := Time.get_ticks_msec() + 1000
+		while Time.get_ticks_msec() < t_end:
+			terrain.drain_water(canal_end, 4.0, clampf(16.0 * get_process_delta_time() * 0.25, 0.0, 1.0))
+			terrain.drain_water(canal_mid, 4.0, clampf(16.0 * get_process_delta_time() * 0.25, 0.0, 1.0))
+			await get_tree().process_frame
+		st = terrain.get_water_stats()
+		_log("draining %ds: canal end %s (cut off: must go down), canal middle %s (the open sea: stays) | bodies %s" % [
+			sec + 1, str(terrain.get_water_level(canal_end)), str(terrain.get_water_level(canal_mid)), _bodies_line(st)])
+	await _shot("r2_drained")
+	# Out at sea: the open sea doesn't drain.
+	var out := Vector3.INF
+	for r in range(0, 2000, 32):
+		for k in maxi(1, r / 16):
+			var a := TAU * k / maxf(1.0, r / 16.0)
+			var x := start_point.x + cos(a) * r
+			var z := start_point.z + sin(a) * r
+			var h := _ground(x, z)
+			if not is_nan(h) and h < sea - 12.0:
+				out = Vector3(x, sea - 2.0, z)
+				break
+		if out != Vector3.INF:
+			break
+	if out == Vector3.INF:
+		_log("no deep water found")
+		return
+	_look(out + Vector3(-20.0, 30.0, -20.0), out)
+	await _seconds(1.0)
+	var before: float = terrain.get_water_level(out)
+	var t_out := Time.get_ticks_msec() + 3000
+	while Time.get_ticks_msec() < t_out:
+		terrain.drain_water(out, 6.0, clampf(16.0 * get_process_delta_time() * 0.25, 0.0, 1.0))
+		await get_tree().process_frame
+	st = terrain.get_water_stats()
+	_log("out at sea %s: level %s before 3 s of draining, %s after (the open sea: must stay) | bodies %s" % [out, str(before), str(terrain.get_water_level(out)), _bodies_line(st)])
 
 ## The bodies' state, short.
 func _bodies_line(p_stats: Dictionary) -> String:

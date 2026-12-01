@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace godot {
@@ -186,6 +187,7 @@ private:
 		std::unordered_map<int, std::vector<Vector3i>> contacts; // tag -> region points next to it
 		Vector3i origin; // the first seed (a fill keeps within reach of it)
 		int reach = 0;
+		bool instant = false; // all at once, joining its source (however big)
 		Body region; // its points per height, and box, as found
 		int target = -1; // once found: the tag its points get (a slice a frame)
 		size_t tagged = 0;
@@ -295,6 +297,33 @@ private:
 	// chunk, the deadline has passed (false).
 	bool sky_step(const Vector3i &p_key, std::chrono::steady_clock::time_point p_deadline);
 	const std::vector<int16_t> &sky_tops(const Vector3i &p_key);
+	std::vector<int8_t> sky_buffer, track_buffer; // (generated points)
+	// The ground as generated: an unedited chunk's own points, else made
+	// afresh into r_buffer (nullptr: all r_uniform).
+	const int8_t *generated_at(const Vector3i &p_chunk, std::vector<int8_t> &r_buffer, int8_t &r_uniform) const;
+	// An edited chunk just tracked: its dug-out air next to the sea fills.
+	void seed_dug(const Vector3i &p_key, WChunk &r_chunk);
+	// Edited chunks below sea level near the view are tracked (nearest
+	// first, a little a frame): untracked ones are drawn by the open-sky
+	// rule, which knows nothing of what was dug.
+	void track_edited_near(std::chrono::steady_clock::time_point p_deadline);
+	std::vector<Vector3i> edited_queue;
+	double edited_scan_clock = 0.0;
+	Vector3 view_point, scanned_at;
+	bool has_view = false;
+	double clock = 0.0;
+	// Draining the sea: a flood through its water from where it's drained
+	// finds whether that part is cut off from the open sea (then it becomes
+	// a lake) or not (then it isn't drained; remembered a while).
+	struct Pocket {
+		Vector3i origin;
+		std::vector<Vector3i> queue;
+		size_t head = 0;
+		std::unordered_set<int64_t> seen;
+	};
+	std::deque<Pocket> pockets;
+	std::unordered_map<Vector3i, double, Vector3iHash> ocean_until; // chunk -> until when
+	void run_pockets(std::chrono::steady_clock::time_point p_deadline);
 	void mark_dirty(const Vector3i &p_key);
 	uint8_t tag_at(const Vector3i &p); // (tracks)
 	int8_t density_at(const Vector3i &p) const;

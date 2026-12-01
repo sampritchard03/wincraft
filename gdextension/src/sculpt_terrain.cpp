@@ -1359,6 +1359,7 @@ Dictionary SculptTerrain::get_stats() const {
 	stats["region_files"] = world.get_region_file_count();
 	stats["last_error"] = world.get_last_error();
 	stats["gpu_dabs"] = gpu_dab_count; // brush dabs done on the GPU
+	stats["gpu_late_reads"] = gpu_late_reads; // brush batches whose async read never came: waited for
 	stats["cpu_dabs"] = cpu_dab_count; // and here
 	return stats;
 }
@@ -2470,6 +2471,10 @@ void SculptTerrain::gpu_results(const PackedByteArray &p_data, int64_t p_batch) 
 	}
 }
 
+// Frames a brush batch's results may take to come back before they're
+// waited for (see take_gpu_results()).
+static constexpr int GPU_RESULT_FRAMES = 8;
+
 void SculptTerrain::take_gpu_results(bool p_wait) {
 	if (p_wait && !gpu_queued.empty()) {
 		flush_gpu();
@@ -2477,8 +2482,16 @@ void SculptTerrain::take_gpu_results(bool p_wait) {
 	while (!gpu_batches.empty()) {
 		GpuBatch &batch = gpu_batches.front();
 		if (!batch.arrived) {
-			if (!p_wait) {
+			// The async read's callback normally comes a few frames later;
+			// sometimes it never does (seen with one dab a frame: a stroke's
+			// last dabs never reached the world, so the water and physics
+			// didn't see them until the next stroke). Past a few frames,
+			// wait for it instead.
+			if (!p_wait && ++batch.waited <= GPU_RESULT_FRAMES) {
 				break;
+			}
+			if (!p_wait) {
+				gpu_late_reads++;
 			}
 			batch.data = clip_gpu.read_results_now(batch.buffer);
 			batch.arrived = true;
@@ -2508,6 +2521,19 @@ void SculptTerrain::commit_gpu_dab(const Vector3i &p_lo, const Vector3i &p_hi, c
 	const Vector3i n = p_hi - p_lo + Vector3i(1, 1, 1);
 	auto at = [&](int x, int y, int z) { return p_data[((size_t)(z - p_lo.z) * n.y + (y - p_lo.y)) * n.x + (x - p_lo.x)]; };
 	const uint32_t CHANGED = 1u << 24;
+	// What it reports changed, and also where the world here (the CPU's)
+	// is on the other side of the surface from what the GPU has: the GPU's
+	// level 0 can differ from the world (generated there, not here), and a
+	// dab that leaves such a point as the GPU had it reports no change, so
+	// the world kept ground the screen didn't show, or lacked ground it did
+	// (water ran through sculpted walls; physics fell through them).
+	auto take = [&](int x, int y, int z, uint32_t v) {
+		if (v & CHANGED) {
+			return true;
+		}
+		const int q = (int)(v & 0xFF) - 128;
+		return (q > 0) != (world.point(x, y, z) > 0);
+	};
 	const Vector3i c0 = VoxelWorld::chunk_of(p_lo.x, p_lo.y, p_lo.z), c1 = VoxelWorld::chunk_of(p_hi.x, p_hi.y, p_hi.z);
 	Vector3i changed_lo = p_hi, changed_hi = p_lo;
 	std::vector<Vector3i> created, mip_chunks;
@@ -2524,7 +2550,7 @@ void SculptTerrain::commit_gpu_dab(const Vector3i &p_lo, const Vector3i &p_hi, c
 				for (int z = a.z; z <= b.z && !any; z++) {
 					for (int y = a.y; y <= b.y && !any; y++) {
 						for (int x = a.x; x <= b.x && !any; x++) {
-							any = (at(x, y, z) & CHANGED) != 0;
+							any = take(x, y, z, at(x, y, z));
 						}
 					}
 				}
@@ -2544,7 +2570,7 @@ void SculptTerrain::commit_gpu_dab(const Vector3i &p_lo, const Vector3i &p_hi, c
 					for (int y = a.y; y <= b.y; y++) {
 						for (int x = a.x; x <= b.x; x++) {
 							const uint32_t v = at(x, y, z);
-							if (!(v & CHANGED)) {
+							if (!take(x, y, z, v)) {
 								continue;
 							}
 							const size_t i = ((size_t)(z - c.z * CH) * CH + (y - c.y * CH)) * CH + (x - c.x * CH);

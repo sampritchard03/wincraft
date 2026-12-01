@@ -1207,6 +1207,22 @@ void VoxelWorld::load_chunk(const Vector3i &p_chunk, Chunk &r_chunk) const {
 	note_loaded(p_chunk);
 }
 
+bool VoxelWorld::generated_densities(const Vector3i &p_chunk, std::vector<int8_t> &r_density, int8_t &r_uniform) const {
+	Chunk made;
+	if (settings.world_type == WORLD_TERRAIN) {
+		const Vector3i w = wrap_chunk(p_chunk);
+		generate_terrain_chunk(p_chunk, cached_column_info(w.x, w.z), made);
+	} else {
+		generate_chunk(p_chunk, made);
+	}
+	if (made.uniform()) {
+		r_uniform = made.uniform_density;
+		return false;
+	}
+	r_density = std::move(made.full);
+	return true;
+}
+
 void VoxelWorld::note_loaded(const Vector3i &p_chunk) const {
 	std::lock_guard<std::mutex> lock(loaded_lock);
 	loaded_set.insert(wrap_chunk(p_chunk));

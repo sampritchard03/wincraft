@@ -26,6 +26,15 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Ground for the water: a little more than the density's zero. Drawn
+// surfaces close up seams and slits narrower than a pixel (where a brush
+// stroke meets the ground, a thin wall) that the points either side see as
+// air: water ran through them, out of any bowl.
+constexpr int8_t SOLID_ABOVE = -6; // (in 1/16 voxel: within 0.375 of the surface)
+bool solid(int8_t p_density) {
+	return p_density > SOLID_ABOVE;
+}
+
 double ms_since(Clock::time_point p_start) {
 	return std::chrono::duration<double, std::milli>(Clock::now() - p_start).count();
 }
@@ -67,6 +76,9 @@ constexpr double MIN_POOL = 12.0;
 constexpr int MAX_POOL_REACH = 128;
 constexpr size_t MAX_POOL_POINTS = 400000;
 constexpr double POOL_BUDGET_MS = 1.0; // a frame's pool flooding, at most
+constexpr int EDITED_REACH = 320; // edited chunks this near the view are tracked (see track_edited_near())
+constexpr int MAX_POCKET_REACH = 192; // sea a drain reaches this far through is the open sea
+constexpr size_t MAX_POCKET_POINTS = 600000;
 constexpr size_t MAX_SPILLS = 16; // places a full body spills over its rim from
 constexpr double MAX_EXCESS = 400.0; // water a full body keeps waiting to spill, at most
 constexpr int PAGE_UPLOAD_BUDGET = 16; // pages a frame (32 KB each)
@@ -190,6 +202,11 @@ void Water::close() {
 	drying.clear();
 	pool_candidates.clear();
 	pools.clear();
+	pockets.clear();
+	ocean_until.clear();
+	edited_queue.clear();
+	edited_scan_clock = 0.0;
+	has_view = false;
 	cached_track = nullptr;
 	cached_flow = nullptr;
 	forget_densities();
@@ -221,17 +238,17 @@ Water::WChunk &Water::track(const Vector3i &p_key) {
 		int8_t u;
 		const int8_t *d = world->chunk_densities(p_key, u);
 		if (d == nullptr) {
-			std::fill(w.solid.begin(), w.solid.end(), u > 0 ? ~0ull : 0ull);
+			std::fill(w.solid.begin(), w.solid.end(), solid(u) ? ~0ull : 0ull);
 		} else {
 			for (int i = 0; i < POINTS; i++) {
-				if (d[i] > 0) {
+				if (solid(d[i])) {
 					w.solid[i >> 6] |= 1ull << (i & 63);
 				}
 			}
 		}
 	}
-	// The sea as the renderer had it: open air below sea level with nothing
-	// solid straight above.
+	// The sea: air below sea level under open sky as generated. (Dug out
+	// since, it's dry: see seed_dug().)
 	if (has_sea && (float)(p_key.y * C) - 0.5f < sea_level) {
 		const std::vector<int16_t> &tops = sky_tops(p_key);
 		int8_t u;
@@ -248,12 +265,15 @@ Water::WChunk &Water::track(const Vector3i &p_key) {
 						continue;
 					}
 					const int i = (z * C + y) * C + x;
-					if ((d != nullptr ? d[i] : u) <= 0) {
+					if (!solid(d != nullptr ? d[i] : u)) {
 						w.tag[i] = TAG_SEA;
 					}
 				}
 			}
 		}
+	}
+	if (has_sea && (float)(p_key.y * C) - 0.5f < sea_level && world->chunk_edited(p_key)) {
+		seed_dug(p_key, w);
 	}
 	mark_dirty(p_key);
 	track_ms_frame += ms_since(track_start);
@@ -267,26 +287,21 @@ bool Water::sky_step(const Vector3i &p_key, Clock::time_point p_deadline) {
 	if (sky.next == INT32_MAX) {
 		sky.tops.assign(C * C, INT16_MIN);
 		sky.left = C * C;
-		// From the highest chunk anything can be in: the generator's top
-		// there, or an edited chunk above it (above both is air).
+		// From the highest chunk the generator puts anything in (the sea
+		// is the generator's: under open sky as generated, whatever has
+		// been built over it or dug since).
 		const int top_chunk = floor_div(y_max - 1, C);
 		sky.next = std::min(top_chunk, floor_div((int)std::ceil(world->generated_column_top(p_key.x, p_key.z)), C));
-		for (int cy = top_chunk; cy > sky.next; cy--) {
-			if (world->chunk_edited(Vector3i(p_key.x, cy, p_key.z))) {
-				sky.next = cy;
-				break;
-			}
-		}
 	}
 	while (sky.next >= chunk_y0 && sky.left > 0) {
 		const Vector3i chunk(p_key.x, sky.next, p_key.z);
-		if (world->chunk_needs_loading(chunk) && Clock::now() >= p_deadline) {
+		if ((world->chunk_needs_loading(chunk) || world->chunk_edited(chunk)) && Clock::now() >= p_deadline) {
 			return false;
 		}
 		int8_t u;
-		const int8_t *d = world->chunk_densities(chunk, u);
+		const int8_t *d = generated_at(chunk, sky_buffer, u);
 		sky.next--;
-		if (d == nullptr && u <= 0) {
+		if (d == nullptr && !solid(u)) {
 			continue; // all air
 		}
 		for (int z = 0; z < C; z++) {
@@ -296,7 +311,7 @@ bool Water::sky_step(const Vector3i &p_key, Clock::time_point p_deadline) {
 					continue;
 				}
 				for (int y = C - 1; y >= 0; y--) {
-					if ((d != nullptr ? d[(z * C + y) * C + x] : u) > 0) {
+					if (solid(d != nullptr ? d[(z * C + y) * C + x] : u)) {
 						top = (int16_t)(chunk.y * C + y);
 						sky.left--;
 						break;
@@ -308,6 +323,167 @@ bool Water::sky_step(const Vector3i &p_key, Clock::time_point p_deadline) {
 	sky.left = 0;
 	sky.next = chunk_y0 - 1;
 	return true;
+}
+
+const int8_t *Water::generated_at(const Vector3i &p_chunk, std::vector<int8_t> &r_buffer, int8_t &r_uniform) const {
+	if (!world->chunk_edited(p_chunk)) {
+		return world->chunk_densities(p_chunk, r_uniform); // (the same)
+	}
+	return world->generated_densities(p_chunk, r_buffer, r_uniform) ? r_buffer.data() : nullptr;
+}
+
+void Water::seed_dug(const Vector3i &p_key, WChunk &r_chunk) {
+	// Air dug out of ground that was there (in a save from before this
+	// session, so nothing saw it dug) next to the sea: the sea flows in, at
+	// once (as it would have when it was dug). Within the chunk, and from
+	// neighbours already tracked.
+	int8_t gu;
+	const int8_t *g = generated_at(p_key, track_buffer, gu);
+	int8_t u;
+	const int8_t *d = world->chunk_densities(p_key, u);
+	const Vector3i base(p_key.x * C, p_key.y * C, p_key.z * C);
+	std::vector<Vector3i> seeds;
+	for (int z = 0; z < C; z++) {
+		for (int y = 0; y < C; y++) {
+			const int wy = base.y + y;
+			if ((float)wy - 0.5f >= sea_level) {
+				break;
+			}
+			for (int x = 0; x < C; x++) {
+				const int i = (z * C + y) * C + x;
+				if (r_chunk.tag[i] != TAG_DRY || solid(d != nullptr ? d[i] : u) || !solid(g != nullptr ? g[i] : gu)) {
+					continue; // (only dug-out air)
+				}
+				const Vector3i p = base + Vector3i(x, y, z);
+				for (const Vector3i &s : SIDES) {
+					const Vector3i n = p + s;
+					if (!in_world_y(n.y)) {
+						continue;
+					}
+					const Vector3i nk = key_of(n);
+					uint8_t t;
+					if (nk == p_key) {
+						t = r_chunk.tag[local_of(n)];
+					} else {
+						auto it = chunks.find(nk);
+						if (it == chunks.end()) {
+							continue;
+						}
+						t = it->second.tag[local_of(n)];
+					}
+					if (resolve(t) == TAG_SEA) {
+						seeds.push_back(p);
+						break;
+					}
+				}
+			}
+		}
+	}
+	if (!seeds.empty()) {
+		Fill fill;
+		fill.source = TAG_SEA;
+		fill.seeds = std::move(seeds);
+		fill.instant = true;
+		fills.push_back(std::move(fill));
+	}
+}
+
+void Water::track_edited_near(Clock::time_point p_deadline) {
+	// Every so often (or having moved): edited chunks below sea level near
+	// the view not tracked yet, nearest last (taken from the back).
+	if (has_view && (edited_scan_clock <= 0.0 || view_point.distance_to(scanned_at) > 64.0f)) {
+		edited_scan_clock = 2.0;
+		scanned_at = view_point;
+		const Vector3i v((int)view_point.x, (int)view_point.y, (int)view_point.z);
+		std::vector<Vector3i> found;
+		world->edited_chunks_in(Vector3i(v.x - EDITED_REACH, y_min, v.z - EDITED_REACH), Vector3i(v.x + EDITED_REACH, (int)std::ceil(sea_level), v.z + EDITED_REACH), found);
+		edited_queue.clear();
+		for (const Vector3i &c : found) {
+			if (c.y < chunk_y0 || c.y >= chunk_y0 + table_size.y || (float)(c.y * C) - 0.5f >= sea_level) {
+				continue;
+			}
+			if (chunks.find(key_of(c * C)) == chunks.end()) {
+				edited_queue.push_back(c);
+			}
+		}
+		const Vector3 at = view_point;
+		std::sort(edited_queue.begin(), edited_queue.end(), [&](const Vector3i &a, const Vector3i &b) {
+			return (Vector3(a * C) - at).length_squared() > (Vector3(b * C) - at).length_squared();
+		});
+	}
+	bool first = true;
+	while (!edited_queue.empty() && (first || Clock::now() < p_deadline)) {
+		const Vector3i c = edited_queue.back();
+		edited_queue.pop_back();
+		const Vector3i key = key_of(c * C);
+		if (chunks.find(key) != chunks.end()) {
+			continue;
+		}
+		track(key);
+		first = false;
+	}
+}
+
+void Water::run_pockets(Clock::time_point p_deadline) {
+	int steps = 0;
+	while (!pockets.empty()) {
+		Pocket &pk = pockets.front();
+		bool ocean = false;
+		while (pk.head < pk.queue.size() && !ocean) {
+			if ((++steps & 63) == 0 && Clock::now() >= p_deadline) {
+				return;
+			}
+			const Vector3i c = pk.queue[pk.head++];
+			for (const Vector3i &s : SIDES) {
+				const Vector3i m = c + s;
+				if (!in_world_y(m.y)) {
+					continue;
+				}
+				const Vector3i k = key_of(m);
+				if (chunks.find(k) == chunks.end() && Clock::now() >= p_deadline) {
+					pk.head--; // (tracking it can take a while: next frame)
+					return;
+				}
+				WChunk &w = track(k);
+				const int i = local_of(m);
+				if (w.is_solid(i) || resolve(w.tag[i]) != TAG_SEA) {
+					continue;
+				}
+				const int64_t id = ((int64_t)(m.y - y_min) << 40) ^ ((int64_t)(m.z & 0xFFFFF) << 20) ^ (int64_t)(m.x & 0xFFFFF);
+				if (!pk.seen.insert(id).second) {
+					continue;
+				}
+				const Vector3i off = (m - pk.origin).abs();
+				if (std::max(off.x, off.z) > MAX_POCKET_REACH || pk.queue.size() >= MAX_POCKET_POINTS) {
+					ocean = true; // (the open sea: it isn't drained)
+					break;
+				}
+				pk.queue.push_back(m);
+			}
+		}
+		if (ocean) {
+			ocean_until[key_of(pk.origin)] = clock + 10.0;
+		} else {
+			// Cut off from the open sea: a lake of its own now, which can be
+			// drained like any other.
+			const int t = new_body();
+			if (t >= 0) {
+				Body &b = bodies[t];
+				b.pool = true;
+				for (const Vector3i &p : pk.queue) {
+					const Vector3i k = key_of(p);
+					track(k).tag[local_of(p)] = (uint8_t)t;
+					mark_dirty(k);
+					b.grow_box(p);
+					b.add(p.y, 1);
+				}
+				b.cap = sea_level;
+				b.volume = b.volume_below(sea_level);
+				b.level = sea_level;
+			}
+		}
+		pockets.pop_front();
+	}
 }
 
 const std::vector<int16_t> &Water::sky_tops(const Vector3i &p_key) {
@@ -372,7 +548,6 @@ void Water::after_edit(const Vector3i &p_min, const Vector3i &p_max) {
 			for (int cx = lo.x >> 5; cx <= hi.x >> 5; cx++) {
 				const Vector3i base(cx * C, cy * C, cz * C);
 				const Vector3i key = key_of(base);
-				sky_cache.erase(Vector3i(key.x, 0, key.z)); // (the ground there changed)
 				WChunk &w = track(key); // (if nothing tracked it before the edit: from now on)
 				int8_t u;
 				const int8_t *d = world->chunk_densities(key, u);
@@ -385,7 +560,7 @@ void Water::after_edit(const Vector3i &p_min, const Vector3i &p_max) {
 							const Vector3i p(x, y, z);
 							const int i = local_of(p);
 							uint8_t &t = w.tag[i];
-							const bool now_solid = (d != nullptr ? d[i] : u) > 0;
+							const bool now_solid = solid(d != nullptr ? d[i] : u);
 							w.set_solid(i, now_solid);
 							if (now_solid) {
 								// Filled in: a body's region shrinks (its water
@@ -622,7 +797,7 @@ void Water::finish_fill(Fill &r_fill) {
 	// Water it would take to bring it up to the source's level now.
 	const double wanted = region.volume_below(level_of(source));
 	int target = source;
-	if (wanted > INSTANT_POINTS) {
+	if (wanted > INSTANT_POINTS && !r_fill.instant) {
 		const int t = new_body();
 		if (t >= 0) {
 			target = t;
@@ -839,7 +1014,7 @@ void Water::run_links(double p_delta) {
 					break;
 				}
 				const float bottom = (float)p.y - 0.5f;
-				if (bottom < ll || bottom >= lh || density_at(p) > 0) {
+				if (bottom < ll || bottom >= lh || solid(density_at(p))) {
 					continue;
 				}
 				const Vector3i w = wrap(p);
@@ -1010,7 +1185,7 @@ void Water::flow_step(const Vector3i &p, int p_turn) {
 	// Falls, as much as there's room for below.
 	bool resting = true; // (on ground, or on water that's full)
 	const Vector3i below(p.x, p.y - 1, p.z);
-	if (in_world_y(below.y) && density_at(below) <= 0) {
+	if (in_world_y(below.y) && !solid(density_at(below))) {
 		const int tb = tag_at(below);
 		if (wet(tb, below.y)) {
 			absorb(tb, a);
@@ -1037,7 +1212,7 @@ void Water::flow_step(const Vector3i &p, int p_turn) {
 		int edges = 0, lowers = 0;
 		for (int s = 0; s < 4; s++) {
 			const Vector3i n = p + ACROSS[(s + p_turn) & 3];
-			if (density_at(n) > 0) {
+			if (solid(density_at(n))) {
 				continue;
 			}
 			if (wet(tag_at(n), n.y)) {
@@ -1045,7 +1220,7 @@ void Water::flow_step(const Vector3i &p, int p_turn) {
 				continue;
 			}
 			const Vector3i under(n.x, n.y - 1, n.z);
-			if (in_world_y(under.y) && density_at(under) <= 0 && (wet(tag_at(under), under.y) || flow_get(under) < 0.99f)) {
+			if (in_world_y(under.y) && !solid(density_at(under)) && (wet(tag_at(under), under.y) || flow_get(under) < 0.99f)) {
 				edge[edges++] = n;
 				continue;
 			}
@@ -1165,7 +1340,7 @@ int Water::pour(const Vector3 &p_center, float p_radius, float p_amount) {
 					continue;
 				}
 				const Vector3i p(x, y, z);
-				if (density_at(p) > 0) {
+				if (solid(density_at(p))) {
 					continue;
 				}
 				const int t = tag_at(p);
@@ -1202,7 +1377,7 @@ int Water::drain(const Vector3 &p_center, float p_radius, float p_amount) {
 					continue;
 				}
 				const Vector3i p(x, y, z);
-				if (density_at(p) > 0) {
+				if (solid(density_at(p))) {
 					continue;
 				}
 				const float a = flow_get(p);
@@ -1216,6 +1391,16 @@ int Water::drain(const Vector3 &p_center, float p_radius, float p_amount) {
 				if (wet(t, y) && resolve(t) != TAG_SEA) {
 					absorb(t, -p_amount);
 					count++;
+				} else if (wet(t, y) && pockets.empty()) {
+					// The sea: if this part is cut off from the open sea, it
+					// becomes a lake (run_pockets()), then drains.
+					auto it = ocean_until.find(key_of(p));
+					if (it == ocean_until.end() || it->second < clock) {
+						Pocket pk;
+						pk.origin = p;
+						pk.queue.push_back(p);
+						pockets.push_back(std::move(pk));
+					}
 				}
 			}
 		}
@@ -1236,7 +1421,7 @@ void Water::start_pool(const Vector3i &p_seed) {
 	Vector3i s = p_seed;
 	while (true) {
 		const Vector3i b(s.x, s.y - 1, s.z);
-		if (!in_world_y(b.y) || density_at(b) > 0) {
+		if (!in_world_y(b.y) || solid(density_at(b))) {
 			break;
 		}
 		if (flow_get(b) < 0.99f) {
@@ -1571,7 +1756,7 @@ void Water::run_overflow() {
 			// (Ways down the ground has since closed are dropped.)
 			std::vector<Vector3i> open;
 			for (const Vector3i &sp : b.spills) {
-				if (density_at(sp) <= 0 && resolve(tag_at(sp)) != t) {
+				if (!solid(density_at(sp)) && resolve(tag_at(sp)) != t) {
 					open.push_back(sp);
 				}
 			}
@@ -1588,7 +1773,7 @@ void Water::run_overflow() {
 						if (excess <= 0.02) {
 							break;
 						}
-						if (density_at(n) > 0 || resolve(tag_at(n)) == t) {
+						if (solid(density_at(n)) || resolve(tag_at(n)) == t) {
 							continue;
 						}
 						const float m = (float)std::min(excess, (double)(1.0f - flow_get(n)));
@@ -1622,7 +1807,7 @@ float Water::water_level_at(const Vector3 &p_position) {
 		return none;
 	}
 	const Vector3i p((int)std::floor(p_position.x + 0.5f), (int)std::floor(p_position.y + 0.5f), (int)std::floor(p_position.z + 0.5f));
-	if (!in_world_y(p.y) || density_at(p) > 0) {
+	if (!in_world_y(p.y) || solid(density_at(p))) {
 		return none;
 	}
 	const float a = flow_get(wrap(p));
@@ -1641,6 +1826,11 @@ void Water::update(double p_delta) {
 	forget_densities();
 	track_ms_frame = 0.0;
 	p_delta = std::min(p_delta, 0.1);
+	clock += p_delta;
+	edited_scan_clock -= p_delta;
+	if (has_sea) {
+		track_edited_near(Clock::now() + std::chrono::microseconds(1500));
+	}
 	run_fills(start + std::chrono::microseconds((int64_t)(FILL_BUDGET_MS * 1000.0)));
 	fill_ms_max = std::max(fill_ms_max, ms_since(start));
 	run_links(p_delta);
@@ -1663,6 +1853,7 @@ void Water::update(double p_delta) {
 	flow_ms_max = std::max(flow_ms_max, ms_since(flow_start));
 	const Clock::time_point pool_start = Clock::now();
 	run_pools(pool_start + std::chrono::microseconds((int64_t)(POOL_BUDGET_MS * 1000.0)));
+	run_pockets(Clock::now() + std::chrono::microseconds(1000));
 	pool_ms_max = std::max(pool_ms_max, ms_since(pool_start));
 	update_ms_max = std::max(update_ms_max, ms_since(start));
 	track_ms_max = std::max(track_ms_max, track_ms_frame);
@@ -2074,6 +2265,8 @@ void Water::bind(const Ref<ShaderMaterial> &p_material, const Vector3 &p_camera,
 	if (p_material.is_null()) {
 		return;
 	}
+	view_point = p_camera;
+	has_view = true;
 	const bool on = world != nullptr && rd != nullptr && table_texture.is_valid();
 	if (p_all || !on) {
 		p_material->set_shader_parameter("water_on", on);
