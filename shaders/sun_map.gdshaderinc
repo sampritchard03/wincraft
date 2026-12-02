@@ -3,7 +3,8 @@
 
 // Sun shadow maps (sun_shadows.gd, terrain_sun_map.gdshader): for each texel
 // of a square facing the sun, how far its ray from sun_map_origin went before
-// meeting the ground (/ sun_map_depth). Map 0 is fine and near the camera, map
+// meeting the ground (/ sun_map_depth), and past a sky ceiling under that,
+// where the light is let in again and how far it then goes. Map 0 is fine and near the camera, map
 // 1 coarse and wide. Off (sun_map_on false) until both have been drawn.
 uniform bool sun_map_on = false;
 uniform sampler2D sun_map0 : filter_nearest;
@@ -22,6 +23,16 @@ uniform float sun_map_size = 512.0;
 // red and the low in green (terrain_sun_map.gdshader).
 float sun_map_depth(vec4 p_texel) {
 	return (floor(p_texel.r * 255.0 + 0.5) * 256.0 + floor(p_texel.g * 255.0 + 0.5)) / 65535.0;
+}
+
+// Whether a point t along a texel's ray (with p_bias of slack) is lit: before
+// its first hit, or past a sky ceiling (blue: where the light comes in again,
+// alpha: where it next meets the ground; terrain_sun_map.gdshader).
+bool sun_map_lit(vec4 p_texel, float p_depth, float t, float p_bias) {
+	if (t - p_bias <= sun_map_depth(p_texel) * p_depth) {
+		return true;
+	}
+	return t + p_bias >= p_texel.b * p_depth && t - p_bias <= p_texel.a * p_depth;
 }
 
 // One map's verdict at p (1 lit, 0 shadow, between at an edge): four texels
@@ -47,7 +58,7 @@ float sun_map_lookup(int p_map, vec3 p_origin, float p_extent, float p_depth, ve
 	for (int k = 0; k < 4; k++) {
 		ivec2 q = clamp(c + ivec2(k & 1, k >> 1), ivec2(0), ivec2(last));
 		vec4 texel = p_map == 0 ? texelFetch(sun_map0, q, 0) : texelFetch(sun_map1, q, 0);
-		lit[k] = t - p_bias <= sun_map_depth(texel) * p_depth ? 1.0 : 0.0;
+		lit[k] = sun_map_lit(texel, p_depth, t, p_bias) ? 1.0 : 0.0;
 	}
 	return mix(mix(lit[0], lit[1], f.x), mix(lit[2], lit[3], f.x), f.y);
 }

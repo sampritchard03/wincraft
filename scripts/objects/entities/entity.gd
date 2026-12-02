@@ -7,14 +7,18 @@ extends "res://scripts/objects/physics_object.gd"
 ## with it (creature.gd plays them). It's drawn as a mesh, lit as the ground
 ## is (entity.gdshader). Brushes sculpt it the way Blender sculpts without
 ## dynamic topology: its vertices move, none are added (DensityBody3D mesh
-## models, SculptMesh); paint goes on its vertex colours. It collides
-## through a convex hull round the model at rest (DensityBody3D).
+## models, SculptMesh); paint goes on its faces, a colour or a block each.
+## It collides through a convex hull round the model at rest (DensityBody3D).
 ##
-## Edits are its own, saved with it (get_model_edits()).
+## Edits are its own, saved with it (get_model_edits()). Paint can also come
+## with the model: a <name>_paint.res beside its .glb (model_paint.gd) is
+## put on as it loads.
 ##
 ## An entity with no `model` is the old kind, a density shape of its own
 ## (parts on joints, finer voxels): kept for creatures that have no .glb
 ## yet. Ctrl+P on one exports it as a .glb to carry on in Blender.
+
+const ModelPaint := preload("res://scripts/objects/entities/model_paint.gd")
 
 ## The voxel size an old kind's shapes are made at (half the terrain's).
 const ENTITY_VOXEL_SIZE := 0.5
@@ -27,6 +31,8 @@ const ENTITY_VOXEL_SIZE := 0.5
 var model_root: Node3D = null
 
 static var _material: ShaderMaterial = null
+## Paint files read so far, by path (null: none there).
+static var _paints := {}
 var _highlight_shown := false
 
 
@@ -67,6 +73,63 @@ func load_model(p_root: Node3D) -> void:
 		mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	drawn = false
 	set_mesh_instances(meshes)
+	_apply_model_paint()
+
+
+## The .glb its model came from ("" if it isn't known).
+func model_path() -> String:
+	if model != null and model.resource_path != "":
+		return model.resource_path
+	return get_meta("glb", "")
+
+
+## The paint file beside a .glb (model_paint.gd), read once (null: none).
+static func model_paint(p_glb: String) -> ModelPaint:
+	var path := ModelPaint.path_for(p_glb)
+	if not _paints.has(path):
+		var paint: ModelPaint = null
+		if ResourceLoader.exists(path) or FileAccess.file_exists(path):
+			paint = ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE) as ModelPaint
+		_paints[path] = paint
+	return _paints[path]
+
+
+## Forgets a paint file read before (it's been saved again).
+static func forget_model_paint(p_glb: String) -> void:
+	_paints.erase(ModelPaint.path_for(p_glb))
+
+
+## Puts on the paint its model comes with (model_paint.gd), if any: each
+## mesh's by its name (or, a model of one mesh, the file's only one).
+func _apply_model_paint() -> void:
+	var path := model_path()
+	if path == "" or not is_mesh_model():
+		return
+	var paint := model_paint(path)
+	if paint == null or paint.meshes.is_empty():
+		return
+	var instances: Array = get_mesh_instances()
+	var models: Array = get_mesh_models()
+	for k in mini(instances.size(), models.size()):
+		var instance: MeshInstance3D = instances[k]
+		var data = paint.meshes.get(String(instance.name))
+		if data == null and instances.size() == 1 and paint.meshes.size() == 1:
+			data = paint.meshes.values()[0]
+		if data is Dictionary and models[k].set_face_paint(data) > 0:
+			models[k].commit()
+			instance.mesh = models[k].get_output_mesh()
+
+
+## Its paint, for a paint file beside a .glb of its model (null: none).
+func make_model_paint() -> ModelPaint:
+	var paint := ModelPaint.new()
+	var instances: Array = get_mesh_instances()
+	var models: Array = get_mesh_models()
+	for k in mini(instances.size(), models.size()):
+		var data: Dictionary = models[k].get_face_paint()
+		if not data.is_empty():
+			paint.meshes[String(instances[k].name)] = data
+	return paint if not paint.meshes.is_empty() else null
 
 
 ## Its model's meshes.

@@ -196,6 +196,9 @@ public:
 	// A convex solid round some points (the hull of them, at least a voxel
 	// or so thick), in their own space, of p_material.
 	static Ref<DensityShape> make_hull(const PackedVector3Array &p_points, int p_material, double p_voxel_size = 1.0);
+	// The shape tool's solid (primitive.h; SculptTerrain.stamp_primitive()),
+	// p_size across, centred on the shape's origin; p_thickness > 0: hollow.
+	static Ref<DensityShape> make_primitive(int p_kind, const Vector3 &p_size, double p_thickness, int p_material);
 	// A shape of simple solids unioned (the most solid wins, with its
 	// material), for shapes built by scripts (ShapeBuilder). Each a
 	// Dictionary: {"type": 0, "a": centre, "r": Vector3 half-sizes,
@@ -205,6 +208,9 @@ public:
 	static Ref<DensityShape> make_solids(const Array &p_solids, double p_voxel_size = 1.0);
 	// Changes with every edit of this grid (the drawing atlas re-uploads).
 	int64_t get_version() const { return version; }
+	// Its star (MAT_STAR) as one lump, in this shape's space (cached for the
+	// version; weight: its volume, in cubic world units).
+	const GlowPatch &glow_patch() const;
 
 	// --- For DensityBody3D and SculptTerrain --------------------------------
 	// Collision probes of this grid: points just inside the surface, each a
@@ -289,6 +295,8 @@ private:
 	// The snake hook's, kept from step to step while nothing else changes.
 	std::vector<Vector3> snake_centers;
 	int64_t snake_version = -1;
+	mutable GlowPatch glow_cache;
+	mutable int64_t glow_version = -1;
 	uint32_t paint_serial = 0; // varies paint_color()'s rounding dither between calls
 	mutable Vector4 sphere_cache;
 	mutable int64_t sphere_version = -1;

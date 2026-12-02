@@ -40,6 +40,19 @@ var scale_range := Vector2(1.0, 1.0)
 var world_types: Array[int] = []
 ## Kept at least this far (voxels) from other features of its region.
 var spacing := 0.0
+## Where it goes: 0 on the ground (open to the sky), 1 on cave floors (with
+## something over them), 2 hanging from ceilings, 3 floating in the air.
+var placement := 0
+## Only where it stands between these heights (y, voxels).
+var min_height := -1.0e9
+var max_height := 1.0e9
+## Floating: how far over the ground (voxels).
+var float_min := 8.0
+var float_max := 40.0
+## 0: spread evenly; 1: only in patches (a noise over the world), none
+## between. patch_size: voxels across the patches.
+var patchiness := 0.0
+var patch_size := 256.0
 
 
 ## Its shapes (one is picked for each placement): their local origin is
@@ -71,4 +84,11 @@ func to_dict() -> Dictionary:
 		"scale_max": scale_range.y,
 		"spacing": spacing,
 		"world_types": PackedInt32Array(world_types),
+		"placement": placement,
+		"min_height": min_height,
+		"max_height": max_height,
+		"float_min": float_min,
+		"float_max": float_max,
+		"patchiness": patchiness,
+		"patch_size": patch_size,
 	}

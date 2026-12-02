@@ -8,12 +8,15 @@
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
+#include <godot_cpp/variant/packed_float64_array.hpp>
+#include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <tuple>
 #include <unordered_map>
 
 using namespace godot;
@@ -21,7 +24,7 @@ using namespace godot;
 namespace {
 
 // SculptTerrain::BrushMode.
-enum { ADD = 0, SUBTRACT = 1, SMOOTH = 2, FLATTEN = 3, PAINT = 4, INFLATE = 5, PINCH = 6, LAYER = 7, CLAY = 8, CLONE = 9 };
+enum { ADD = 0, SUBTRACT = 1, SMOOTH = 2, FLATTEN = 3, PAINT = 4, INFLATE = 5, PINCH = 6, LAYER = 7, CLAY = 8, CLONE = 9, SCRAPE = 10, FILL = 11, CLAY_ROUND = 12 };
 
 // A vertex's own random number in [0, 1) for a paint seed (scatter).
 float scatter_hash(int p_vertex, int p_seed) {
@@ -32,20 +35,6 @@ float scatter_hash(int p_vertex, int p_seed) {
 	h *= 0x297A2D39u;
 	h ^= h >> 15;
 	return (float)(h & 0xffffff) / 16777216.0f;
-}
-
-// Paint's weight at t = distance / radius: full inside p_hardness of the
-// radius, easing to nothing at the edge.
-float paint_weight(float t, float p_hardness) {
-	if (t >= 1.0f) {
-		return 0.0f;
-	}
-	const float hard = std::clamp(p_hardness, 0.0f, 0.999f);
-	if (t <= hard) {
-		return 1.0f;
-	}
-	const float u = (t - hard) / (1.0f - hard);
-	return 1.0f - u * u * (3.0f - 2.0f * u);
 }
 
 } // namespace
@@ -124,6 +113,7 @@ bool SculptMesh::set_mesh(const Ref<Mesh> &p_mesh) {
 			}
 		}
 		const PackedInt32Array index = arrays[Mesh::ARRAY_INDEX];
+		surface.first_triangle = (int)triangles.size() / 3;
 		if (index.is_empty()) {
 			for (int i = 0; i + 2 < (int)v.size(); i += 3) {
 				for (int k = 0; k < 3; k++) {
@@ -137,12 +127,14 @@ bool SculptMesh::set_mesh(const Ref<Mesh> &p_mesh) {
 				}
 			}
 		}
+		surface.triangle_count = (int)triangles.size() / 3 - surface.first_triangle;
 		surfaces.push_back(surface);
 	}
 	if (rest.empty()) {
 		return false;
 	}
 	build_topology();
+	reset_faces();
 	return true;
 }
 
@@ -218,6 +210,67 @@ void SculptMesh::build_topology() {
 		l.erase(std::unique(l.begin(), l.end()), l.end());
 	}
 	csr(lists, neighbour_start, neighbour_list);
+	// Smoothing: a point's vertices with the same normal in the file (split
+	// only for a UV or colour seam) are smoothed together; ones that differ
+	// (a hard edge) keep apart.
+	vertex_group.assign(n, 0);
+	for (int p = 0; p < points; p++) {
+		for (int k = point_vertex_start[p]; k < point_vertex_start[p + 1]; k++) {
+			const int v = point_vertex_list[k];
+			vertex_group[v] = v;
+			for (int j = point_vertex_start[p]; j < k; j++) {
+				const int u = point_vertex_list[j];
+				if (vertex_group[u] == u && rest_normals[u].dot(rest_normals[v]) > 0.999f) {
+					vertex_group[v] = u;
+					break;
+				}
+			}
+		}
+	}
+	// Faces sharing an edge (filling).
+	{
+		std::vector<std::pair<uint64_t, int>> edges;
+		edges.reserve(tris * 3);
+		for (int t = 0; t < tris; t++) {
+			for (int k = 0; k < 3; k++) {
+				const int a = point_of[triangles[t * 3 + k]], b = point_of[triangles[t * 3 + (k + 1) % 3]];
+				if (a != b) {
+					edges.push_back({ ((uint64_t)std::min(a, b) << 32) | (uint64_t)std::max(a, b), t });
+				}
+			}
+		}
+		std::sort(edges.begin(), edges.end());
+		std::vector<std::vector<int>> faces(tris);
+		for (size_t i = 0; i < edges.size();) {
+			size_t j = i;
+			while (j < edges.size() && edges[j].first == edges[i].first) {
+				j++;
+			}
+			for (size_t a = i; a < j; a++) {
+				for (size_t b = i; b < j; b++) {
+					if (edges[a].second != edges[b].second) {
+						faces[edges[a].second].push_back(edges[b].second);
+					}
+				}
+			}
+			i = j;
+		}
+		face_neighbour_start.assign(tris + 1, 0);
+		face_neighbour_list.clear();
+		for (int t = 0; t < tris; t++) {
+			face_neighbour_start[t] = (int)face_neighbour_list.size();
+			face_neighbour_list.insert(face_neighbour_list.end(), faces[t].begin(), faces[t].end());
+		}
+		face_neighbour_start[tris] = (int)face_neighbour_list.size();
+	}
+	point_normals.assign(points, Vector3(0, 1, 0));
+	for (int p = 0; p < points; p++) {
+		Vector3 sum;
+		for (int k = point_tri_start[p]; k < point_tri_start[p + 1]; k++) {
+			sum += face_normal(point_tri_list[k]);
+		}
+		point_normals[p] = sum.length_squared() > 1e-20f ? sum.normalized() : rest_normals[point_first[p]];
+	}
 	posed.assign(points, Vector3());
 	point_skin.assign(points, Basis());
 	posed_valid = false;
@@ -326,8 +379,63 @@ Vector3 SculptMesh::to_rest(int p, const Vector3 &p_move) const {
 	return std::abs(det) > 1e-8f ? b.inverse().xform(p_move) : p_move;
 }
 
+Vector3 SculptMesh::face_normal(int t) const {
+	const Vector3 &a = point_rest[point_of[triangles[t * 3]]];
+	const Vector3 &b = point_rest[point_of[triangles[t * 3 + 1]]];
+	const Vector3 &c = point_rest[point_of[triangles[t * 3 + 2]]];
+	// Godot's front faces wind clockwise: this way out (as Plane(a, b, c)).
+	return (c - a).cross(b - a);
+}
+
+Vector3 SculptMesh::face_nearest(int t, const Vector3 &p) const {
+	// (Real-Time Collision Detection, 5.1.5.)
+	const Vector3 &a = posed[point_of[triangles[t * 3]]];
+	const Vector3 &b = posed[point_of[triangles[t * 3 + 1]]];
+	const Vector3 &c = posed[point_of[triangles[t * 3 + 2]]];
+	const Vector3 ab = b - a, ac = c - a, ap = p - a;
+	const float d1 = ab.dot(ap), d2 = ac.dot(ap);
+	if (d1 <= 0.0f && d2 <= 0.0f) {
+		return a;
+	}
+	const Vector3 bp = p - b;
+	const float d3 = ab.dot(bp), d4 = ac.dot(bp);
+	if (d3 >= 0.0f && d4 <= d3) {
+		return b;
+	}
+	const float vc = d1 * d4 - d3 * d2;
+	if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+		return a + ab * (d1 / (d1 - d3));
+	}
+	const Vector3 cp = p - c;
+	const float d5 = ab.dot(cp), d6 = ac.dot(cp);
+	if (d6 >= 0.0f && d5 <= d6) {
+		return c;
+	}
+	const float vb = d5 * d2 - d1 * d6;
+	if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+		return a + ac * (d2 / (d2 - d6));
+	}
+	const float va = d3 * d6 - d5 * d4;
+	if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+		return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+	}
+	const float denom = 1.0f / (va + vb + vc);
+	return a + ab * (vb * denom) + ac * (vc * denom);
+}
+
+void SculptMesh::reset_faces() {
+	const int tris = (int)triangles.size() / 3;
+	face_blocks.assign(tris, (int8_t)FACE_UNPAINTED);
+	face_colors.resize(tris);
+	for (int t = 0; t < tris; t++) {
+		Color c = (colors[triangles[t * 3]] + colors[triangles[t * 3 + 1]] + colors[triangles[t * 3 + 2]]) / 3.0f;
+		c.a = 1.0f;
+		face_colors[t] = c;
+	}
+}
+
 Vector3 SculptMesh::posed_normal(int p) const {
-	const Vector3 n = rest_normals[point_first[p]];
+	const Vector3 n = point_normals[p];
 	if (!is_skinned() || skin.empty()) {
 		return n;
 	}
@@ -437,21 +545,44 @@ void SculptMesh::renormal(const std::vector<int> &p_points) {
 			touched.push_back(p);
 		}
 	}
+	std::vector<int> groups;
+	std::vector<Vector3> sums;
 	for (int p : touched) {
-		Vector3 sum;
+		// Each smoothing group's faces (area weighted), and all of them.
+		groups.clear();
+		sums.clear();
+		Vector3 all;
 		for (int k = point_tri_start[p]; k < point_tri_start[p + 1]; k++) {
 			const int t = point_tri_list[k];
-			const Vector3 &a = point_rest[point_of[triangles[t * 3]]];
-			const Vector3 &b = point_rest[point_of[triangles[t * 3 + 1]]];
-			const Vector3 &c = point_rest[point_of[triangles[t * 3 + 2]]];
-			sum += (b - a).cross(c - a); // (area weighted)
+			const Vector3 fn = face_normal(t);
+			all += fn;
+			int corner = -1;
+			for (int c = 0; c < 3 && corner < 0; c++) {
+				if (point_of[triangles[t * 3 + c]] == p) {
+					corner = triangles[t * 3 + c];
+				}
+			}
+			const int g = vertex_group[corner];
+			size_t i = 0;
+			while (i < groups.size() && groups[i] != g) {
+				i++;
+			}
+			if (i == groups.size()) {
+				groups.push_back(g);
+				sums.push_back(Vector3());
+			}
+			sums[i] += fn;
 		}
-		if (sum.length_squared() < 1e-20f) {
-			continue;
+		if (all.length_squared() > 1e-20f) {
+			point_normals[p] = all.normalized();
 		}
-		const Vector3 n = sum.normalized();
 		for (int k = point_vertex_start[p]; k < point_vertex_start[p + 1]; k++) {
-			rest_normals[point_vertex_list[k]] = n;
+			const int v = point_vertex_list[k];
+			for (size_t i = 0; i < groups.size(); i++) {
+				if (groups[i] == vertex_group[v] && sums[i].length_squared() > 1e-20f) {
+					rest_normals[v] = sums[i].normalized();
+				}
+			}
 		}
 	}
 }
@@ -530,17 +661,26 @@ bool SculptMesh::brush(const Vector3 &p_center, double p_radius, double p_streng
 			}
 		} break;
 		case FLATTEN:
-		case CLAY: {
+		case CLAY:
+		case CLAY_ROUND:
+		case SCRAPE:
+		case FILL: {
+			// Scrape and fill: to the plane through the surface's average
+			// under the brush (as Blender's), only down / only up.
 			Vector3 point = area_center, normal = area_normal;
 			if (p_plane_set && p_mode == FLATTEN) {
 				point = p_plane_point;
 				normal = p_plane_normal.normalized();
 			}
-			if (p_mode == CLAY) {
-				point += normal * (r * 0.15f * (strength >= 0.0f ? 1.0f : -1.0f));
+			const bool clay = p_mode == CLAY || p_mode == CLAY_ROUND;
+			if (clay) {
+				point += normal * (r * (p_mode == CLAY ? 0.15f : 0.1f) * (strength >= 0.0f ? 1.0f : -1.0f));
 			}
 			const float k = std::clamp(std::abs(strength) * 0.5f, 0.0f, 1.0f);
-			const int mode = p_mode == CLAY ? (strength >= 0.0f ? FLATTEN_FILL : FLATTEN_SCRAPE) : brush_options().flatten_mode;
+			int mode = clay ? (strength >= 0.0f ? FLATTEN_FILL : FLATTEN_SCRAPE) : brush_options().flatten_mode;
+			if (p_mode == SCRAPE || p_mode == FILL) {
+				mode = (p_mode == SCRAPE) == (strength >= 0.0f) ? FLATTEN_SCRAPE : FLATTEN_FILL;
+			}
 			for (size_t i = 0; i < in.size(); i++) {
 				const float height = (posed[in[i]] - point).dot(normal);
 				if ((mode == FLATTEN_FILL && height >= 0.0f) || (mode == FLATTEN_SCRAPE && height <= 0.0f)) {
@@ -599,23 +739,18 @@ bool SculptMesh::paint(const Vector3 &p_center, double p_radius, const Color &p_
 	const float r = (float)p_radius;
 	const float opacity = std::clamp((float)p_opacity, 0.0f, 1.0f);
 	bool any = false;
-	for (int p = 0; p < (int)posed.size(); p++) {
-		const float t = brush_distance(posed[p] - p_center) / r;
-		const float wt = paint_weight(t, (float)p_hardness) * opacity;
-		if (wt <= 0.0f) {
+	const int tris = (int)triangles.size() / 3;
+	for (int t = 0; t < tris; t++) {
+		const float d = brush_distance(face_nearest(t, p_center) - p_center) / r;
+		const float wt = paint_weight(d, (float)p_hardness) * opacity;
+		if (wt <= 0.0f || (p_scatter > 0.0 && scatter_hash(t, p_seed) < p_scatter)) {
 			continue;
 		}
-		for (int k = point_vertex_start[p]; k < point_vertex_start[p + 1]; k++) {
-			const int v = point_vertex_list[k];
-			if (p_scatter > 0.0 && scatter_hash(v, p_seed) < p_scatter) {
-				continue;
-			}
-			const Color before = colors[v];
-			Color after = before.lerp(p_color, wt);
-			after.a = before.a;
-			colors[v] = after;
-			any = true;
-		}
+		Color after = face_colors[t].lerp(p_color, wt);
+		after.a = 1.0f;
+		face_colors[t] = after;
+		face_blocks[t] = (int8_t)FACE_COLOR;
+		any = true;
 	}
 	if (any) {
 		edited = true;
@@ -625,62 +760,93 @@ bool SculptMesh::paint(const Vector3 &p_center, double p_radius, const Color &p_
 	return any;
 }
 
-int SculptMesh::fill(const Vector3 &p_center, double p_threshold, const Color &p_color, double p_opacity, double p_scatter, int p_seed) {
+bool SculptMesh::paint_block(const Vector3 &p_center, double p_radius, int p_layer, const Color &p_color) {
+	if (point_rest.empty() || p_radius <= 0.0 || p_layer < 0 || p_layer > 127) {
+		return false;
+	}
+	begin_edit();
+	const float r = (float)p_radius;
+	bool any = false;
+	const int tris = (int)triangles.size() / 3;
+	for (int t = 0; t < tris; t++) {
+		if (face_blocks[t] == p_layer || brush_distance(face_nearest(t, p_center) - p_center) >= r) {
+			continue;
+		}
+		face_blocks[t] = (int8_t)p_layer;
+		face_colors[t] = Color(p_color.r, p_color.g, p_color.b, 1.0f);
+		any = true;
+	}
+	if (any) {
+		edited = true;
+		dirty = true;
+		version++;
+	}
+	return any;
+}
+
+int SculptMesh::fill(const Vector3 &p_center, double p_threshold, const Color &p_color, double p_opacity, double p_scatter, int p_seed, int p_layer) {
 	if (point_rest.empty()) {
 		return 0;
 	}
 	begin_edit();
-	// The point nearest the centre starts it.
+	// The face nearest the centre starts it.
 	int start = -1;
 	float nearest = 1e30f;
-	for (int p = 0; p < (int)posed.size(); p++) {
-		const float d = posed[p].distance_squared_to(p_center);
+	const int tris = (int)triangles.size() / 3;
+	for (int t = 0; t < tris; t++) {
+		const float d = face_nearest(t, p_center).distance_squared_to(p_center);
 		if (d < nearest) {
 			nearest = d;
-			start = p;
+			start = t;
 		}
 	}
 	if (start < 0) {
 		return 0;
 	}
-	const Color from = colors[point_first[start]];
+	const Color from = face_colors[start];
+	const int from_block = face_blocks[start];
 	const float threshold = (float)std::max(p_threshold, 0.0);
-	auto close = [&](const Color &c) {
+	auto like = [&](int t) {
+		if (from_block >= 0 || face_blocks[t] >= 0) {
+			return face_blocks[t] == from_block; // the same block
+		}
+		const Color &c = face_colors[t];
 		return std::abs(c.r - from.r) <= threshold && std::abs(c.g - from.g) <= threshold && std::abs(c.b - from.b) <= threshold;
 	};
 	const float opacity = std::clamp((float)p_opacity, 0.0f, 1.0f);
-	std::vector<char> seen(point_rest.size(), 0);
+	std::vector<char> seen(tris, 0);
 	std::vector<int> stack{ start };
 	seen[start] = 1;
 	int count = 0;
 	while (!stack.empty()) {
-		const int p = stack.back();
+		const int t = stack.back();
 		stack.pop_back();
-		bool matched = false;
-		for (int k = point_vertex_start[p]; k < point_vertex_start[p + 1]; k++) {
-			const int v = point_vertex_list[k];
-			if (!close(colors[v])) {
-				continue;
-			}
-			matched = true;
-			if (p_scatter > 0.0 && scatter_hash(v, p_seed) < p_scatter) {
-				continue;
-			}
-			Color after = colors[v].lerp(p_color, opacity);
-			after.a = colors[v].a;
-			colors[v] = after;
-			count++;
-		}
-		if (!matched) {
+		if (!like(t)) {
 			continue;
 		}
-		for (int k = neighbour_start[p]; k < neighbour_start[p + 1]; k++) {
-			const int q = neighbour_list[k];
+		for (int k = face_neighbour_start[t]; k < face_neighbour_start[t + 1]; k++) {
+			const int q = face_neighbour_list[k];
 			if (!seen[q]) {
 				seen[q] = 1;
 				stack.push_back(q);
 			}
 		}
+		if (p_scatter > 0.0 && scatter_hash(t, p_seed) < p_scatter) {
+			continue;
+		}
+		if (p_layer >= 0 && p_layer <= 127) {
+			if (face_blocks[t] == p_layer) {
+				continue; // (already)
+			}
+			face_blocks[t] = (int8_t)p_layer;
+			face_colors[t] = Color(p_color.r, p_color.g, p_color.b, 1.0f);
+		} else {
+			Color after = face_colors[t].lerp(p_color, opacity);
+			after.a = 1.0f;
+			face_colors[t] = after;
+			face_blocks[t] = (int8_t)FACE_COLOR;
+		}
+		count++;
 	}
 	if (count > 0) {
 		edited = true;
@@ -773,6 +939,46 @@ void SculptMesh::end_grab() {
 	grab_rest.clear();
 }
 
+namespace {
+
+// p_src's elements (per vertex: its size / p_count each) for the vertices
+// p_map lists, in that order.
+template <typename P>
+P gather_packed(const P &p_src, int p_count, const std::vector<int> &p_map) {
+	P out;
+	const int64_t per = p_count > 0 ? p_src.size() / p_count : 0;
+	out.resize((int64_t)p_map.size() * per);
+	for (size_t i = 0; i < p_map.size(); i++) {
+		for (int64_t k = 0; k < per; k++) {
+			out.set((int64_t)i * per + k, p_src[(int64_t)p_map[i] * per + k]);
+		}
+	}
+	return out;
+}
+
+Variant gather(const Variant &p_src, int p_count, const std::vector<int> &p_map) {
+	switch (p_src.get_type()) {
+		case Variant::PACKED_VECTOR3_ARRAY:
+			return gather_packed(PackedVector3Array(p_src), p_count, p_map);
+		case Variant::PACKED_VECTOR2_ARRAY:
+			return gather_packed(PackedVector2Array(p_src), p_count, p_map);
+		case Variant::PACKED_COLOR_ARRAY:
+			return gather_packed(PackedColorArray(p_src), p_count, p_map);
+		case Variant::PACKED_FLOAT32_ARRAY:
+			return gather_packed(PackedFloat32Array(p_src), p_count, p_map);
+		case Variant::PACKED_FLOAT64_ARRAY:
+			return gather_packed(PackedFloat64Array(p_src), p_count, p_map);
+		case Variant::PACKED_INT32_ARRAY:
+			return gather_packed(PackedInt32Array(p_src), p_count, p_map);
+		case Variant::PACKED_BYTE_ARRAY:
+			return gather_packed(PackedByteArray(p_src), p_count, p_map);
+		default:
+			return Variant();
+	}
+}
+
+} // namespace
+
 bool SculptMesh::commit() {
 	if (!dirty || surfaces.empty()) {
 		return false;
@@ -783,6 +989,99 @@ bool SculptMesh::commit() {
 	} else {
 		output->clear_surfaces();
 	}
+	for (const Surface &s : surfaces) {
+		// The file's vertices, shared between faces as it has them. A face's
+		// paint is on its lead corner (first: the one the GPU takes a flat
+		// value from), a vertex no other face leads with; a face whose
+		// corners all lead others gets a copy of one. Each face turned
+		// (keeping its winding) so its lead comes first.
+		std::vector<int> map(s.vertex_count); // output vertex -> the file's
+		for (int i = 0; i < s.vertex_count; i++) {
+			map[i] = i;
+		}
+		std::vector<int> lead_face(s.vertex_count, -1); // the face it leads
+		PackedInt32Array index;
+		index.resize((int64_t)s.triangle_count * 3);
+		for (int f = 0; f < s.triangle_count; f++) {
+			const int t = s.first_triangle + f;
+			int corner[3];
+			for (int k = 0; k < 3; k++) {
+				corner[k] = triangles[t * 3 + k] - s.first_vertex;
+			}
+			int first = -1;
+			for (int k = 0; k < 3 && first < 0; k++) {
+				if (lead_face[corner[k]] < 0) {
+					first = k;
+				}
+			}
+			if (first < 0) {
+				map.push_back(corner[0]);
+				lead_face.push_back(-1);
+				corner[0] = (int)map.size() - 1;
+				first = 0;
+			}
+			lead_face[corner[first]] = t;
+			for (int k = 0; k < 3; k++) {
+				index.set((int64_t)f * 3 + k, corner[(first + k) % 3]);
+			}
+		}
+		const int count = (int)map.size();
+		Array arrays;
+		arrays.resize(Mesh::ARRAY_MAX);
+		for (int a = 0; a < Mesh::ARRAY_MAX && a < s.arrays.size(); a++) {
+			if (a == Mesh::ARRAY_INDEX || a == Mesh::ARRAY_TANGENT || (a >= Mesh::ARRAY_CUSTOM0 && a <= Mesh::ARRAY_CUSTOM3)) {
+				continue; // (tangents no longer match the normals; customs: ours)
+			}
+			arrays[a] = count == s.vertex_count ? s.arrays[a] : gather(s.arrays[a], s.vertex_count, map);
+		}
+		PackedVector3Array v, n;
+		PackedColorArray c;
+		PackedFloat32Array paint; // CUSTOM0 (flat): the face's colour, and 0 unpainted, 1 a colour, the block + 2
+		PackedFloat32Array at_rest; // CUSTOM1: rest position (block textures)
+		v.resize(count);
+		n.resize(count);
+		c.resize(count);
+		paint.resize((int64_t)count * 4);
+		at_rest.resize((int64_t)count * 3);
+		for (int i = 0; i < count; i++) {
+			const int vertex = s.first_vertex + map[i];
+			v.set(i, rest[vertex]);
+			n.set(i, rest_normals[vertex]);
+			c.set(i, colors[vertex]);
+			at_rest.set(i * 3, rest[vertex].x);
+			at_rest.set(i * 3 + 1, rest[vertex].y);
+			at_rest.set(i * 3 + 2, rest[vertex].z);
+			const int t = lead_face[i];
+			const int kind = t < 0 ? FACE_UNPAINTED : face_blocks[t];
+			const Color fc = t < 0 ? Color() : face_colors[t];
+			paint.set(i * 4, fc.r);
+			paint.set(i * 4 + 1, fc.g);
+			paint.set(i * 4 + 2, fc.b);
+			paint.set(i * 4 + 3, kind == FACE_UNPAINTED ? 0.0f : kind == FACE_COLOR ? 1.0f : (float)kind + 2.0f);
+		}
+		arrays[Mesh::ARRAY_VERTEX] = v;
+		arrays[Mesh::ARRAY_NORMAL] = n;
+		arrays[Mesh::ARRAY_COLOR] = c;
+		arrays[Mesh::ARRAY_CUSTOM0] = paint;
+		arrays[Mesh::ARRAY_CUSTOM1] = at_rest;
+		arrays[Mesh::ARRAY_INDEX] = index;
+		const uint64_t flags = s.flags | ((uint64_t)Mesh::ARRAY_CUSTOM_RGBA_FLOAT << Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT) |
+				((uint64_t)Mesh::ARRAY_CUSTOM_RGB_FLOAT << Mesh::ARRAY_FORMAT_CUSTOM1_SHIFT);
+		output->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays, Array(), Dictionary(), (BitField<Mesh::ArrayFormat>)flags);
+		const int surface_index = output->get_surface_count() - 1;
+		if (s.material.is_valid()) {
+			output->surface_set_material(surface_index, s.material);
+		}
+		if (!s.name.is_empty()) {
+			output->surface_set_name(surface_index, s.name);
+		}
+	}
+	return true;
+}
+
+Ref<ArrayMesh> SculptMesh::make_export_mesh() const {
+	Ref<ArrayMesh> mesh;
+	mesh.instantiate();
 	for (const Surface &s : surfaces) {
 		Array arrays = s.arrays.duplicate(false);
 		PackedVector3Array v, n;
@@ -798,17 +1097,122 @@ bool SculptMesh::commit() {
 		arrays[Mesh::ARRAY_VERTEX] = v;
 		arrays[Mesh::ARRAY_NORMAL] = n;
 		arrays[Mesh::ARRAY_COLOR] = c;
-		arrays[Mesh::ARRAY_TANGENT] = Variant(); // (no longer matches the normals)
-		output->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays, Array(), Dictionary(), (BitField<Mesh::ArrayFormat>)s.flags);
-		const int index = output->get_surface_count() - 1;
+		arrays[Mesh::ARRAY_TANGENT] = Variant();
+		for (int a = Mesh::ARRAY_CUSTOM0; a <= Mesh::ARRAY_CUSTOM3 && a < arrays.size(); a++) {
+			arrays[a] = Variant();
+		}
+		mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays, Array(), Dictionary(), (BitField<Mesh::ArrayFormat>)s.flags);
+		const int surface_index = mesh->get_surface_count() - 1;
 		if (s.material.is_valid()) {
-			output->surface_set_material(index, s.material);
+			mesh->surface_set_material(surface_index, s.material);
 		}
 		if (!s.name.is_empty()) {
-			output->surface_set_name(index, s.name);
+			mesh->surface_set_name(surface_index, s.name);
 		}
 	}
-	return true;
+	return mesh;
+}
+
+// --- Face paint for a .glb (entity.gd: <name>_paint.res) ----------------------------------
+
+Dictionary SculptMesh::get_face_paint() const {
+	const int tris = (int)face_blocks.size();
+	PackedVector3Array centers;
+	PackedByteArray paint;
+	centers.resize(tris);
+	paint.resize((int64_t)tris * 4);
+	bool any = false;
+	for (int t = 0; t < tris; t++) {
+		centers.set(t, (rest[triangles[t * 3]] + rest[triangles[t * 3 + 1]] + rest[triangles[t * 3 + 2]]) / 3.0f);
+		const Color &c = face_colors[t];
+		paint.set((int64_t)t * 4, (uint8_t)std::lround(std::clamp(c.r, 0.0f, 1.0f) * 255.0f));
+		paint.set((int64_t)t * 4 + 1, (uint8_t)std::lround(std::clamp(c.g, 0.0f, 1.0f) * 255.0f));
+		paint.set((int64_t)t * 4 + 2, (uint8_t)std::lround(std::clamp(c.b, 0.0f, 1.0f) * 255.0f));
+		paint.set((int64_t)t * 4 + 3, face_blocks[t] == FACE_UNPAINTED ? 255 : face_blocks[t] == FACE_COLOR ? 254 : (uint8_t)face_blocks[t]);
+		any |= face_blocks[t] != FACE_UNPAINTED;
+	}
+	Dictionary out;
+	if (any) {
+		out["centers"] = centers;
+		out["paint"] = paint;
+	}
+	return out;
+}
+
+int SculptMesh::set_face_paint(const Dictionary &p_paint) {
+	const PackedVector3Array centers = p_paint.get("centers", PackedVector3Array());
+	const PackedByteArray paint = p_paint.get("paint", PackedByteArray());
+	const int saved = (int)centers.size();
+	const int tris = (int)face_blocks.size();
+	if (saved == 0 || paint.size() != (int64_t)saved * 4 || tris == 0) {
+		return 0;
+	}
+	// Each face takes the paint of the saved face whose middle is nearest
+	// its own (within about an edge's length): the same mesh matches face
+	// for face, and one changed in Blender since keeps its paint where it's
+	// much as it was.
+	float edge = 0.0f;
+	for (int t = 0; t < tris; t++) {
+		edge += rest[triangles[t * 3]].distance_to(rest[triangles[t * 3 + 1]]);
+	}
+	edge = std::max(edge / tris, 1e-5f);
+	const float reach = edge;
+	const float cell = edge;
+	auto key = [cell](const Vector3 &p) {
+		return std::make_tuple((int)std::floor(p.x / cell), (int)std::floor(p.y / cell), (int)std::floor(p.z / cell));
+	};
+	auto hash = [](int x, int y, int z) {
+		return ((uint64_t)(uint32_t)x * 73856093u) ^ ((uint64_t)(uint32_t)y * 19349663u << 20) ^ ((uint64_t)(uint32_t)z * 83492791u << 40);
+	};
+	std::unordered_multimap<uint64_t, int> grid;
+	grid.reserve(saved * 2);
+	for (int i = 0; i < saved; i++) {
+		const auto [x, y, z] = key(centers[i]);
+		grid.emplace(hash(x, y, z), i);
+	}
+	const uint8_t *p = paint.ptr();
+	int matched = 0;
+	for (int t = 0; t < tris; t++) {
+		const Vector3 c = (rest[triangles[t * 3]] + rest[triangles[t * 3 + 1]] + rest[triangles[t * 3 + 2]]) / 3.0f;
+		int best = -1;
+		float nearest = reach * reach;
+		if (t < saved && centers[t].distance_squared_to(c) < 1e-10f) {
+			best = t; // (the same face, as it was)
+		} else {
+			const auto [x0, y0, z0] = key(c);
+			for (int dz = -1; dz <= 1; dz++) {
+				for (int dy = -1; dy <= 1; dy++) {
+					for (int dx = -1; dx <= 1; dx++) {
+						auto range = grid.equal_range(hash(x0 + dx, y0 + dy, z0 + dz));
+						for (auto it = range.first; it != range.second; ++it) {
+							const float d = centers[it->second].distance_squared_to(c);
+							if (d < nearest) {
+								nearest = d;
+								best = it->second;
+							}
+						}
+					}
+				}
+			}
+		}
+		if (best < 0) {
+			continue;
+		}
+		const uint8_t kind = p[best * 4 + 3];
+		if (kind == 255) {
+			continue;
+		}
+		face_colors[t] = Color(p[best * 4] / 255.0f, p[best * 4 + 1] / 255.0f, p[best * 4 + 2] / 255.0f, 1.0f);
+		face_blocks[t] = kind == 254 ? (int8_t)FACE_COLOR : (int8_t)std::min<int>(kind, 127);
+		matched++;
+	}
+	if (matched > 0) {
+		// Drawn with it, but not an edit of its own (the version stays: an
+		// entity isn't saved for the paint its model comes with).
+		edited = true;
+		dirty = true;
+	}
+	return matched;
 }
 
 // --- Data -----------------------------------------------------------------------------------
@@ -831,6 +1235,22 @@ Dictionary SculptMesh::get_edits() const {
 	out["count"] = n;
 	out["size"] = raw.size();
 	out["data"] = raw.compress(FileAccess::COMPRESSION_ZSTD);
+	// Faces: colour (linear, 8 bits a channel) and paint (255 unpainted, 254
+	// a colour, else the block).
+	const int tris = (int)face_blocks.size();
+	PackedByteArray faces;
+	faces.resize((int64_t)tris * 4);
+	uint8_t *f = faces.ptrw();
+	for (int t = 0; t < tris; t++) {
+		const Color &c = face_colors[t];
+		f[t * 4] = (uint8_t)std::lround(std::clamp(c.r, 0.0f, 1.0f) * 255.0f);
+		f[t * 4 + 1] = (uint8_t)std::lround(std::clamp(c.g, 0.0f, 1.0f) * 255.0f);
+		f[t * 4 + 2] = (uint8_t)std::lround(std::clamp(c.b, 0.0f, 1.0f) * 255.0f);
+		f[t * 4 + 3] = face_blocks[t] == FACE_UNPAINTED ? 255 : face_blocks[t] == FACE_COLOR ? 254 : (uint8_t)face_blocks[t];
+	}
+	out["face_count"] = tris;
+	out["face_size"] = faces.size();
+	out["faces"] = faces.compress(FileAccess::COMPRESSION_ZSTD);
 	return out;
 }
 
@@ -851,6 +1271,17 @@ bool SculptMesh::set_edits(const Dictionary &p_edits) {
 		std::memcpy(xyz, r + i * 16, 12);
 		rest[i] = Vector3(xyz[0], xyz[1], xyz[2]);
 		colors[i] = Color(r[i * 16 + 12] / 255.0f, r[i * 16 + 13] / 255.0f, r[i * 16 + 14] / 255.0f, r[i * 16 + 15] / 255.0f);
+	}
+	const int tris = (int)face_blocks.size();
+	if ((int)p_edits.get("face_count", -1) == tris) { // (saves from before face paint have none)
+		const PackedByteArray faces = PackedByteArray(p_edits.get("faces", PackedByteArray())).decompress((int64_t)p_edits.get("face_size", 0), FileAccess::COMPRESSION_ZSTD);
+		if (faces.size() == (int64_t)tris * 4) {
+			const uint8_t *f = faces.ptr();
+			for (int t = 0; t < tris; t++) {
+				face_colors[t] = Color(f[t * 4] / 255.0f, f[t * 4 + 1] / 255.0f, f[t * 4 + 2] / 255.0f, 1.0f);
+				face_blocks[t] = f[t * 4 + 3] == 255 ? (int8_t)FACE_UNPAINTED : f[t * 4 + 3] == 254 ? (int8_t)FACE_COLOR : (int8_t)std::min<int>(f[t * 4 + 3], 127);
+			}
+		}
 	}
 	std::vector<int> all(point_rest.size());
 	for (int p = 0; p < (int)point_rest.size(); p++) {
@@ -875,6 +1306,12 @@ Ref<SculptMesh> SculptMesh::duplicate_mesh() const {
 	copy->rest_normals = rest_normals;
 	copy->colors = colors;
 	copy->point_of = point_of;
+	copy->vertex_group = vertex_group;
+	copy->point_normals = point_normals;
+	copy->face_neighbour_start = face_neighbour_start;
+	copy->face_neighbour_list = face_neighbour_list;
+	copy->face_blocks = face_blocks;
+	copy->face_colors = face_colors;
 	copy->bones = bones;
 	copy->weights = weights;
 	copy->bones_per_vertex = bones_per_vertex;
@@ -905,6 +1342,11 @@ void SculptMesh::copy_state_from(const Ref<SculptMesh> &p_from) {
 	rest_normals = p_from->rest_normals;
 	colors = p_from->colors;
 	point_rest = p_from->point_rest;
+	point_normals = p_from->point_normals;
+	if (p_from->face_blocks.size() == face_blocks.size()) {
+		face_blocks = p_from->face_blocks;
+		face_colors = p_from->face_colors;
+	}
 	posed_valid = false;
 	update_posed();
 	edited = p_from->edited;
@@ -924,4 +1366,7 @@ void SculptMesh::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("duplicate_mesh"), &SculptMesh::duplicate_mesh);
 	ClassDB::bind_method(D_METHOD("copy_state_from", "from"), &SculptMesh::copy_state_from);
 	ClassDB::bind_method(D_METHOD("commit"), &SculptMesh::commit);
+	ClassDB::bind_method(D_METHOD("make_export_mesh"), &SculptMesh::make_export_mesh);
+	ClassDB::bind_method(D_METHOD("get_face_paint"), &SculptMesh::get_face_paint);
+	ClassDB::bind_method(D_METHOD("set_face_paint", "paint"), &SculptMesh::set_face_paint);
 }

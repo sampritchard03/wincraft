@@ -1,4 +1,5 @@
 #include "density_shape.h"
+#include "primitive.h"
 
 #include "parallel.h"
 #include "sculpt_terrain.h"
@@ -21,10 +22,6 @@ using namespace godot;
 namespace {
 
 constexpr int ZSTD = 2; // FileAccess.COMPRESSION_ZSTD
-
-float falloff(float t) {
-	return t >= 1.0f ? 0.0f : 1.0f - t * t * (3.0f - 2.0f * t);
-}
 
 // A repeatable pseudo-random number in [0, 1) per point and call (as the
 // terrain's brushes use): added before rounding, small changes add up on
@@ -109,6 +106,12 @@ MaterialPhysics material_physics(MaterialId p_material) {
 			return { 0.4f, 0.15f, 0.9f };
 		case MAT_SPONGE:
 			return { 0.25f, 0.95f, 0.8f };
+		case MAT_STAR:
+			return { 0.8f, 0.4f, 0.5f };
+		case MAT_SKY:
+			return { 0.3f, 0.3f, 0.4f };
+		case MAT_CHIGGIN:
+			return { 0.5f, 0.5f, 0.7f };
 		default:
 			return { 1.0f, 0.4f, 0.6f };
 	}
@@ -626,6 +629,31 @@ void DensityShape::join(const DensityShape &p_from, const Transform3D &p_from_to
 	repair(rest, before, glo, ghi);
 	edited = true;
 	changed();
+}
+
+const GlowPatch &DensityShape::glow_patch() const {
+	if (glow_version == version) {
+		return glow_cache;
+	}
+	glow_version = version;
+	GlowSum sum;
+	if (!rest.empty() && materials.size() == rest.size()) {
+		const float vs = (float)voxel_size;
+		for (int z = 0; z < size.z; z++) {
+			for (int y = 0; y < size.y; y++) {
+				for (int x = 0; x < size.x; x++) {
+					const size_t i = index(x, y, z);
+					if (materials[i] == MAT_STAR && rest[i] > 0.0f) {
+						sum.add(origin + Vector3((float)x, (float)y, (float)z) * vs, Vector3(), 1.0f);
+					}
+				}
+			}
+		}
+		glow_cache = sum.patch(vs * vs * vs);
+	} else {
+		glow_cache = GlowPatch();
+	}
+	return glow_cache;
 }
 
 Ref<DensityShape> DensityShape::merged() const {
@@ -1405,7 +1433,7 @@ void DensityShape::repair(std::vector<float> &r_after, const std::vector<float> 
 }
 
 bool DensityShape::brush_grid(std::vector<float> &r_values, std::vector<MaterialId> &r_materials, const Vector3 &c, float r, float s, int p_mode, int p_material, Vector3i &lo, Vector3i &hi) {
-	enum { ADD, SUBTRACT, SMOOTH, FLATTEN, PAINT, INFLATE, PINCH, LAYER, CLAY, CLONE };
+	enum { ADD, SUBTRACT, SMOOTH, FLATTEN, PAINT, INFLATE, PINCH, LAYER, CLAY, CLONE, SCRAPE, FILL, CLAY_ROUND };
 	const float C = DENSITY_CLAMP;
 	const bool sphere_mode = p_mode == ADD || p_mode == SUBTRACT;
 	const float reach = sphere_mode ? r + C : (p_mode == CLAY ? r * 1.42f + 1.0f : r + 1.0f);
@@ -1429,14 +1457,37 @@ bool DensityShape::brush_grid(std::vector<float> &r_values, std::vector<Material
 	if (p_mode == FLATTEN && brush_local.plane_set) {
 		plane_point = brush_local.plane_point;
 		plane_normal = brush_local.plane_normal;
-	} else if (p_mode == FLATTEN || p_mode == PINCH || p_mode == CLAY) {
+	} else if (p_mode == FLATTEN || p_mode == PINCH || p_mode == CLAY || p_mode == CLAY_ROUND || p_mode == SCRAPE || p_mode == FILL) {
 		const float h = 0.5f;
 		const Vector3 grad(sample_grid(before, c + Vector3(h, 0, 0)) - sample_grid(before, c - Vector3(h, 0, 0)),
 				sample_grid(before, c + Vector3(0, h, 0)) - sample_grid(before, c - Vector3(0, h, 0)),
 				sample_grid(before, c + Vector3(0, 0, h)) - sample_grid(before, c - Vector3(0, 0, h)));
 		plane_normal = grad.length_squared() > 1e-12f ? -grad.normalized() : Vector3(0, 1, 0);
 	}
-	const float clay_depth = r * 0.2f * (s < 0.0f ? -1.0f : 1.0f);
+	if (p_mode == SCRAPE || p_mode == FILL) {
+		// Scrape / fill: to the plane through the surface's average under
+		// the brush (Blender's), not through the brush's middle.
+		Vector3 sum;
+		float weight = 0.0f;
+		for (int z = lo.z; z <= hi.z; z++) {
+			for (int y = lo.y; y <= hi.y; y++) {
+				for (int x = lo.x; x <= hi.x; x++) {
+					const Vector3 p((float)x, (float)y, (float)z);
+					const float w = brush_falloff(brush_distance(p - c) / r);
+					if (w > 0.0f && std::abs(before[index(x, y, z)]) < 1.0f) {
+						sum += p * w;
+						weight += w;
+					}
+				}
+			}
+		}
+		if (weight > 0.0f) {
+			plane_point = sum / weight;
+		}
+	}
+	const float clay_depth = r * (p_mode == CLAY_ROUND ? 0.1f : 0.2f) * (s < 0.0f ? -1.0f : 1.0f);
+	const int scrape_mode = (p_mode == SCRAPE) == (s >= 0.0f) ? FLATTEN_SCRAPE : FLATTEN_FILL;
+	const int spread = smooth_spread(r);
 	const float layer = brush_options().layer_height / (float)voxel_size * (s < 0.0f ? -1.0f : 1.0f);
 	const Vector3 last_point = Vector3(size - Vector3i(1, 1, 1));
 	bool any = false;
@@ -1458,12 +1509,34 @@ bool DensityShape::brush_grid(std::vector<float> &r_values, std::vector<Material
 						after[i] = v + (std::min(v, std::max(dist - r, -C)) - v) * blend * sphere_brush_weight(dist / r);
 						break;
 					case SMOOTH: {
-						const float avg = (v + at(x - 1, y, z) + at(x + 1, y, z) + at(x, y - 1, z) + at(x, y + 1, z) + at(x, y, z - 1) + at(x, y, z + 1)) / 7.0f;
+						const int h = spread, g = smooth_near(spread);
+						const float avg = (v + at(x - h, y, z) + at(x + h, y, z) + at(x, y - h, z) + at(x, y + h, z) + at(x, y, z - h) + at(x, y, z + h) +
+												  at(x - g, y, z) + at(x + g, y, z) + at(x, y - g, z) + at(x, y + g, z) + at(x, y, z - g) + at(x, y, z + g)) /
+								13.0f;
 						after[i] = std::clamp(v + (avg - v) * std::clamp(s * brush_falloff(dist / r), -0.5f, 1.0f), -C, C);
 					} break;
 					case FLATTEN: {
 						const float target = std::clamp(-(p - plane_point).dot(plane_normal), -C, C);
 						after[i] = flatten_limit(v, std::clamp(v + (target - v) * std::clamp(s * brush_falloff(dist / r), -0.5f, 1.0f), -C, C));
+					} break;
+					case SCRAPE:
+					case FILL: {
+						const float target = std::clamp(-(p - plane_point).dot(plane_normal), -C, C);
+						const float moved = std::clamp(v + (target - v) * std::clamp(std::abs(s) * brush_falloff(dist / r), 0.0f, 1.0f), -C, C);
+						after[i] = scrape_mode == FLATTEN_SCRAPE ? std::min(v, moved) : std::max(v, moved);
+					} break;
+					case CLAY_ROUND: {
+						// Clay (Blender's): round, up to a plane a little out
+						// from the surface here (in, negative: scraping).
+						const float f = brush_falloff(dist / r);
+						if (f > 0.0f) {
+							const float target = std::clamp(clay_depth - (p - c).dot(plane_normal), -C, C);
+							const float moved = v + (target - v) * std::min(std::abs(s) * f, 1.0f);
+							after[i] = s >= 0.0f ? std::max(v, moved) : std::min(v, moved);
+							if (p_material >= 0 && after[i] > v + 1e-4f && after[i] > -2.0f) {
+								r_materials[i] = (MaterialId)p_material;
+							}
+						}
 					} break;
 					case INFLATE:
 						if (std::abs(v) < C) {
@@ -1524,7 +1597,9 @@ bool DensityShape::brush_grid(std::vector<float> &r_values, std::vector<Material
 						}
 					} break;
 				}
-				if ((p_mode == SMOOTH || p_mode == FLATTEN || p_mode == INFLATE || p_mode == LAYER || (p_mode == CLAY && p_material < 0)) && v <= 0.0f && after[i] > 0.0f) {
+				if ((p_mode == SMOOTH || p_mode == FLATTEN || p_mode == FILL || p_mode == SCRAPE || p_mode == INFLATE || p_mode == LAYER ||
+							((p_mode == CLAY || p_mode == CLAY_ROUND) && p_material < 0)) &&
+						v <= 0.0f && after[i] > 0.0f) {
 					// Raised from air: the material of the solid neighbour
 					// nearest the surface (the top coat, not what's under
 					// it), or with none, of the nearest ground it grew from.
@@ -1552,7 +1627,7 @@ bool DensityShape::brush_grid(std::vector<float> &r_values, std::vector<Material
 	if (!needs_material.empty()) {
 		density_spread_materials(size, after, needs_material, r_materials);
 	}
-	if (p_mode != PAINT && p_mode != SMOOTH && p_mode != LAYER && p_mode != CLAY) {
+	if (p_mode != PAINT && p_mode != SMOOTH && p_mode != LAYER && p_mode != CLAY && p_mode != CLAY_ROUND) {
 		// Repair the distances as the terrain does (commit_edit()), around
 		// the brush only. (Not after smoothing: an average of distances is
 		// still a safe one, and the repair's own error, every frame, would
@@ -1564,12 +1639,12 @@ bool DensityShape::brush_grid(std::vector<float> &r_values, std::vector<Material
 }
 
 bool DensityShape::apply_brush(const Vector3 &p_center, double p_radius, double p_strength, int p_mode, int p_material) {
-	if (rest.empty() || p_radius <= 0.0 || p_mode < 0 || p_mode > 9 || (p_mode == 4 && p_material < 0)) {
+	if (rest.empty() || p_radius <= 0.0 || p_mode < 0 || p_mode > 12 || (p_mode == 4 && p_material < 0)) {
 		return false;
 	}
 	enum { ADD = 0, LAYER = 7 };
-	// (Inflate, layer and clay strips build out too, unless carving.)
-	if (p_mode == ADD || ((p_mode == 5 || p_mode == LAYER || p_mode == 8) && p_strength > 0.0)) {
+	// (Inflate, layer, clay and fill build out too, unless carving.)
+	if (p_mode == ADD || ((p_mode == 5 || p_mode == LAYER || p_mode == 8 || p_mode == 11 || p_mode == 12) && p_strength > 0.0) || (p_mode == 10 && p_strength < 0.0)) {
 		// Room for what it builds, plus a little air: past MAX_SIZE points a
 		// side, coarser voxels rather than a wall it can't build past.
 		const Vector3 room = Vector3(1, 1, 1) * (float)(p_radius + 2.0 * voxel_size);
@@ -1630,7 +1705,7 @@ bool DensityShape::paint_color(const Vector3 &p_center, double p_radius, const C
 	for (int z = lo.z; z <= hi.z; z++) {
 		for (int y = lo.y; y <= hi.y; y++) {
 			for (int x = lo.x; x <= hi.x; x++) {
-				const float dist = (Vector3((float)x, (float)y, (float)z) - c).length();
+				const float dist = brush_distance(Vector3((float)x, (float)y, (float)z) - c);
 				if (dist > r) {
 					continue;
 				}
@@ -1640,7 +1715,7 @@ bool DensityShape::paint_color(const Vector3 &p_center, double p_radius, const C
 				if (nearest > 2.5f) {
 					continue;
 				}
-				const float cover = dist <= hard * r ? 1.0f : 1.0f - (dist - hard * r) / (r - hard * r);
+				const float cover = paint_weight(dist / r, hard);
 				const float t = opacity * cover;
 				if (t <= 0.0f) {
 					continue;
@@ -1648,7 +1723,7 @@ bool DensityShape::paint_color(const Vector3 &p_center, double p_radius, const C
 				const MaterialId m = materials[i];
 				// A block starts from its texture's average colour, as on the terrain.
 				const Color base = terrain != nullptr ? terrain->get_material_color(m)
-													  : (is_color_material(m) ? Color(((m >> 10) & 31) / 31.0f, ((m >> 5) & 31) / 31.0f, (m & 31) / 31.0f) : Color(0.5f, 0.5f, 0.5f));
+													  : SculptTerrain::plain_material_color(m);
 				const float from[3] = { base.r * 31.0f, base.g * 31.0f, base.b * 31.0f };
 				// Brushing blends a little every frame. Rounded plainly to 5
 				// bits, a small step rounds away every time and the colour stops
@@ -1686,7 +1761,7 @@ int DensityShape::paint_fill(const Vector3 &p_center, double p_threshold, int p_
 	const SculptTerrain *terrain = SculptTerrain::get_singleton();
 	auto color_of = [&](MaterialId m) {
 		return terrain != nullptr ? terrain->get_material_color(m)
-								  : (is_color_material(m) ? Color(((m >> 10) & 31) / 31.0f, ((m >> 5) & 31) / 31.0f, (m & 31) / 31.0f) : Color(0.5f, 0.5f, 0.5f));
+								  : SculptTerrain::plain_material_color(m);
 	};
 	// How near the surface a point is.
 	auto nearest = [&](size_t i) { return std::abs(rest[i]); };
@@ -2026,10 +2101,11 @@ bool DensityShape::warp(const std::vector<Vector3> &p_centers, const std::vector
 			// otherwise s = 0 is the only root.
 			const float dd = delta.length_squared();
 			const float tt = dd > 0.0f ? std::clamp((p - c).dot(delta) / dd, 0.0f, 1.0f) : 0.0f;
-			if ((p - c - delta * tt).length_squared() >= r * r) {
+			const float cull = brush_options().shape == BRUSH_SHAPE_CUBE ? r * 1.7321f : r;
+			if ((p - c - delta * tt).length_squared() >= cull * cull) {
 				continue;
 			}
-			auto h = [&](float s) { return falloff((p - delta * s - c).length() / r) - s; };
+			auto h = [&](float s) { return brush_falloff(brush_distance(p - delta * s - c) / r) - s; };
 			const int SCAN = 12;
 			float s0 = 0.0f, h0 = h(0.0f);
 			bool copy_moves = false;
@@ -2065,7 +2141,7 @@ bool DensityShape::warp(const std::vector<Vector3> &p_centers, const std::vector
 	auto snake_displacement = [&](const Vector3 &p) {
 		Vector3 displacement;
 		for (int cc = 0; cc < count; cc++) {
-			displacement += deltas[cc] * falloff((p - centers[cc]).length() / r);
+			displacement += deltas[cc] * brush_falloff(brush_distance(p - centers[cc]) / r);
 		}
 		return displacement;
 	};
@@ -2157,7 +2233,7 @@ bool DensityShape::twist(const std::vector<Vector3> &p_centers, const std::vecto
 		cp.reach = R;
 		for (int j = 0; j <= 48; j++) {
 			const float u = R * (float)j / 48.0f;
-			cp.reach = std::max(cp.reach, u * (1.0f + (cp.k - 1.0f) * falloff(u / R)));
+			cp.reach = std::max(cp.reach, u * (1.0f + (cp.k - 1.0f) * brush_falloff(u / R)));
 		}
 		lo_l = lo_l.min(cp.centre - Vector3(1, 1, 1) * cp.reach);
 		hi_l = hi_l.max(cp.centre + Vector3(1, 1, 1) * cp.reach);
@@ -2215,9 +2291,9 @@ bool DensityShape::twist(const std::vector<Vector3> &p_centers, const std::vecto
 				take(cp.centre);
 				continue;
 			}
-			auto land = [&](float u) { return u * (1.0f + (cp.k - 1.0f) * falloff(u / r)) - rho; };
+			auto land = [&](float u) { return u * (1.0f + (cp.k - 1.0f) * brush_falloff(u / r)) - rho; };
 			auto source_of = [&](float u) {
-				const float sv = falloff(u / r);
+				const float sv = brush_falloff(u / r);
 				const Quaternion turn = Quaternion().slerp(cp.q, sv);
 				return cp.centre + turn.inverse().xform(d) / (1.0f + (cp.k - 1.0f) * sv);
 			};
@@ -2549,6 +2625,33 @@ Ref<DensityShape> DensityShape::make_hull(const PackedVector3Array &p_points, in
 	return shape;
 }
 
+Ref<DensityShape> DensityShape::make_primitive(int p_kind, const Vector3 &p_size, double p_thickness, int p_material) {
+	const Vector3 half = p_size.abs() * 0.5f;
+	const float pad = std::ceil(DENSITY_CLAMP) + 1.0f;
+	const Vector3 lo = -half - Vector3(pad, pad, pad), extent = (half + Vector3(pad, pad, pad)) * 2.0f;
+	Ref<DensityShape> shape;
+	shape.instantiate();
+	const double vs = std::max(1.0, (double)std::max({ extent.x, extent.y, extent.z }) / (MAX_SIZE - 1));
+	shape->voxel_size = vs;
+	shape->origin = lo;
+	shape->size = Vector3i((int)std::ceil(extent.x / vs) + 1, (int)std::ceil(extent.y / vs) + 1, (int)std::ceil(extent.z / vs) + 1).min(Vector3i(MAX_SIZE, MAX_SIZE, MAX_SIZE));
+	shape->rest.assign(shape->count(), 0.0f);
+	shape->materials.assign(shape->count(), (MaterialId)std::max(p_material, 0));
+	// (A shell thinner than the voxels would vanish: at least one thick.)
+	const float thickness = p_thickness > 0.0 ? std::max((float)p_thickness, (float)vs) : 0.0f;
+	for (int z = 0; z < shape->size.z; z++) {
+		for (int y = 0; y < shape->size.y; y++) {
+			for (int x = 0; x < shape->size.x; x++) {
+				const Vector3 p = lo + Vector3((float)x, (float)y, (float)z) * (float)vs;
+				shape->rest[shape->index(x, y, z)] = std::clamp(primitive_shell(p_kind, p, half, thickness) / (float)vs, -DENSITY_CLAMP, DENSITY_CLAMP);
+			}
+		}
+	}
+	shape->edited = true;
+	shape->changed();
+	return shape;
+}
+
 // --- Solids (scripts' shapes) ------------------------------------------------------
 
 Ref<DensityShape> DensityShape::make_solids(const Array &p_solids, double p_voxel_size) {
@@ -2830,6 +2933,7 @@ void DensityShape::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("split_parts", "min_voxels"), &DensityShape::split_parts, DEFVAL(4));
 	ClassDB::bind_static_method("DensityShape", D_METHOD("make_hull", "points", "material", "voxel_size"), &DensityShape::make_hull, DEFVAL(1.0));
 	ClassDB::bind_static_method("DensityShape", D_METHOD("make_solids", "solids", "voxel_size"), &DensityShape::make_solids, DEFVAL(1.0));
+	ClassDB::bind_static_method("DensityShape", D_METHOD("make_primitive", "kind", "size", "thickness", "material"), &DensityShape::make_primitive);
 
 	// Saved: size first (it sizes the rest), the parts after the root's grid.
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3I, "size", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_STORAGE), "set_size", "get_size");

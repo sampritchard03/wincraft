@@ -37,14 +37,14 @@ var body_camera: Camera3D
 @export var mouse_sensitivity := 0.005
 ## Flying speed in voxels per second (sprint is 4x).
 @export var move_speed := 30.0
-@export_range(1.0, 48.0) var brush_radius := 6.0
+@export_range(0.1, 48.0) var brush_radius := 16.0
 ## Draw / carve: how fast the surface moves at the brush centre, in voxels per
 ## second. Smooth / flatten: how fast it blends towards the target.
 @export_range(0.5, 64.0) var brush_strength := 8.0
 ## How far away you can sculpt, in voxels.
 @export var reach := 300.0
 ## Player height in voxels (the camera is at the top).
-@export var player_height := 16.0
+@export var player_height := 42.0
 ## Player width: the radius of its capsule, in voxels.
 @export var player_radius := 3.0
 ## Voxels per second squared.
@@ -65,6 +65,9 @@ var objects: PhysicsObjects
 ## of a kind shares its shape and animations.
 const Creatures := preload("res://scripts/objects/entities/creatures.gd")
 var creatures: Creatures
+## Creatures turning up around you (spawner.gd: the world's Entities tab).
+const Spawner := preload("res://scripts/objects/entities/spawner.gd")
+var spawner: Spawner
 ## World features (features.gd): trees, mushrooms... given to the terrain's
 ## generator before the world opens.
 const Features := preload("res://scripts/features/features.gd")
@@ -90,26 +93,30 @@ var touch: TouchControls
 ## res://assets/ui/.
 const Hud := preload("res://scripts/ui/hud.gd")
 const BrushPanel := preload("res://scripts/ui/brush_panel.gd")
+## Graphics settings (graphics.gd: N, the Graphics tab), this computer's.
+const Graphics := preload("res://scripts/ui/graphics.gd")
+var graphics := {}
 var hud: Hud
 ## The tool wheel's ring, from the top clockwise, with each tool's key (the
 ## number of presses for a key with several).
-const WHEEL_TOOLS := [Tool.DRAW, Tool.INFLATE, Tool.CLAY_STRIPS, Tool.LAYER, Tool.SMOOTH, Tool.PINCH, Tool.FLATTEN, Tool.GRAB, Tool.ROTATE,
+const WHEEL_TOOLS := [Tool.DRAW, Tool.INFLATE, Tool.CLAY_STRIPS, Tool.CLAY, Tool.LAYER, Tool.SMOOTH, Tool.PINCH, Tool.FLATTEN, Tool.SCRAPE, Tool.FILL,
+		Tool.GRAB, Tool.ROTATE,
 		Tool.SCALE, Tool.SNAKE_HOOK, Tool.PAINT, Tool.CLONE, Tool.PAINT_FILL, Tool.SELECT_PAINT, Tool.SELECT_FILL, Tool.SELECT_GEOMETRY, Tool.SELECT_BOX,
-		Tool.EXTRUDE, Tool.TRANSFORM, Tool.PHYSICS_GUN, Tool.GEOMETRY, Tool.BOX]
+		Tool.EXTRUDE, Tool.TRANSFORM, Tool.PHYSICS_GUN, Tool.GEOMETRY, Tool.SHAPE]
 ## The number keys: each picks its first tool, then the next on each press.
 ## (The wheel's key hints are worked out from these, so they can't fall out
 ## of step with it.)
 const KEY_TOOLS := {
-	KEY_1: [Tool.DRAW, Tool.INFLATE, Tool.CLAY_STRIPS, Tool.LAYER],
+	KEY_1: [Tool.DRAW, Tool.INFLATE, Tool.CLAY_STRIPS, Tool.CLAY, Tool.LAYER],
 	KEY_2: [Tool.SMOOTH, Tool.PINCH],
-	KEY_3: [Tool.FLATTEN],
+	KEY_3: [Tool.FLATTEN, Tool.SCRAPE, Tool.FILL],
 	KEY_4: [Tool.GRAB, Tool.ROTATE, Tool.SCALE],
 	KEY_5: [Tool.SNAKE_HOOK],
 	KEY_6: [Tool.PAINT, Tool.CLONE, Tool.PAINT_FILL],
 	KEY_7: [Tool.SELECT_PAINT, Tool.SELECT_FILL, Tool.SELECT_GEOMETRY, Tool.SELECT_BOX],
 	KEY_8: [Tool.EXTRUDE, Tool.TRANSFORM],
 	KEY_9: [Tool.PHYSICS_GUN],
-	KEY_0: [Tool.GEOMETRY, Tool.BOX],
+	KEY_0: [Tool.GEOMETRY, Tool.SHAPE],
 }
 
 
@@ -270,11 +277,21 @@ var geo_distance := 40.0
 var geo_drag := -1
 var geo_drag_distance := 0.0
 
-## Box (0, twice): press on the ground where one corner goes and drag to
-## the opposite one; letting go builds it (upright, square to the world, of
-## the current material), or cuts it out with Shift held. The far corner
+## Shape (0, twice): press on the ground where one corner goes and drag to
+## the opposite one; letting go builds the shape filling that box (of the
+## current material), or cuts it out with Shift held. The far corner
 ## follows the ground under the crosshair until the wheel moves it nearer or
 ## farther along it. Right click (or Backspace) while dragging gives up.
+## Which shape, how it's turned (the box is too: its corners are dragged in
+## the turned frame) and whether it's hollow are in N (shape_*). A box
+## dragged flat on the ground (no height) is as tall as it is narrow, on
+## top of the ground. (Select box drags a box the same way, unturned.)
+const SHAPE_KINDS := ["Cube", "Sphere", "Cylinder", "Cone", "Pyramid"]
+var shape_kind := 0
+var shape_rotation := Vector3.ZERO  # degrees about x, y, z
+var shape_hollow := false
+var shape_thickness := 2.0  # the hollow shell, voxels
+var shape_shown := ""  # what the preview was made for
 var box_dragging := false
 var box_a := Vector3.ZERO
 var box_distance := -1.0  # the far corner's distance along the crosshair (-1: on the ground)
@@ -283,20 +300,20 @@ var box_preview_cut := false
 var box_shown := PackedVector3Array()  # the corners the preview was made from
 
 enum Tool { DRAW, SMOOTH, FLATTEN, GRAB, SNAKE_HOOK, PAINT, SELECT_PAINT, SELECT_FILL, PHYSICS_GUN, SELECT_GEOMETRY, EXTRUDE, TRANSFORM, GEOMETRY,
-		INFLATE, PINCH, BOX, ROTATE, SCALE, LAYER, CLAY_STRIPS, CLONE, SELECT_BOX, PAINT_FILL }
+		INFLATE, PINCH, SHAPE, ROTATE, SCALE, LAYER, CLAY_STRIPS, CLONE, SELECT_BOX, PAINT_FILL, SCRAPE, FILL, CLAY }
 const TOOL_NAMES := ["Draw", "Smooth", "Flatten", "Grab", "Snake hook", "Paint", "Select paint", "Select fill", "Physics gun",
-		"Select geometry", "Extrude", "Transform", "Geometry", "Inflate", "Pinch", "Box", "Rotate", "Scale", "Layer", "Clay strips",
-		"Clone", "Select box", "Paint fill"]
+		"Select geometry", "Extrude", "Transform", "Geometry", "Inflate", "Pinch", "Shape", "Rotate", "Scale", "Layer", "Clay strips",
+		"Clone", "Select box", "Paint fill", "Scrape", "Fill", "Clay"]
 ## Tools that never sculpt with the mouse buttons.
 const NON_SCULPT_TOOLS := [Tool.SELECT_PAINT, Tool.SELECT_FILL, Tool.PHYSICS_GUN, Tool.SELECT_GEOMETRY, Tool.EXTRUDE, Tool.TRANSFORM, Tool.GEOMETRY,
-		Tool.BOX, Tool.SELECT_BOX, Tool.PAINT_FILL]
+		Tool.SHAPE, Tool.SELECT_BOX, Tool.PAINT_FILL]
 ## Brushes whose right button does the opposite (deflate, spread, lower,
 ## scrape) rather than carve. (Alt does the opposite with any brush.)
-const INVERTIBLE_TOOLS := [Tool.INFLATE, Tool.PINCH, Tool.LAYER, Tool.CLAY_STRIPS]
+const INVERTIBLE_TOOLS := [Tool.INFLATE, Tool.PINCH, Tool.LAYER, Tool.CLAY_STRIPS, Tool.CLAY, Tool.SCRAPE, Tool.FILL]
 ## The brush each tool applies while held (-1: grab and snake hook drag instead).
 const TOOL_MODES := [SculptTerrain.BRUSH_ADD, SculptTerrain.BRUSH_SMOOTH, SculptTerrain.BRUSH_FLATTEN, -1, -1, SculptTerrain.BRUSH_PAINT, -1, -1, -1, -1, -1, -1, -1,
 		SculptTerrain.BRUSH_INFLATE, SculptTerrain.BRUSH_PINCH, -1, -1, -1, SculptTerrain.BRUSH_LAYER, SculptTerrain.BRUSH_CLAY,
-		SculptTerrain.BRUSH_CLONE, -1, -1]
+		SculptTerrain.BRUSH_CLONE, -1, -1, SculptTerrain.BRUSH_SCRAPE, SculptTerrain.BRUSH_FILL, SculptTerrain.BRUSH_CLAY_ROUND]
 ## Flatten flattens to (brush settings, N): the face under the brush, one
 ## facing the view, or one square to an axis (floors, walls).
 enum FlattenPlane { FACE, VIEW, AXIS_X, AXIS_Y, AXIS_Z }
@@ -327,7 +344,7 @@ var box_select_add := true  # Select box: dragged with the left button (adds) or
 const SETTINGS_PATH := "user://brush_settings.cfg"
 ## The player's size the speeds above are for: shift + wheel scales the
 ## player, and its width, speed, jump and step with it.
-const BASE_PLAYER_HEIGHT := 40.0
+const BASE_PLAYER_HEIGHT := 42.0
 ## How high a ledge the player steps up onto, at BASE_PLAYER_HEIGHT.
 const STEP_HEIGHT := 3.0
 ## Select fill reaches this many brush radii from where you click (at most
@@ -344,12 +361,11 @@ var block := 2  # stone; material_names.size() is "Color": paint_color, below
 
 ## Colors: after the blocks, [ / ] reach "Color", which Draw builds with and
 ## Paint paints, like a paint program's brush: paint_color laid over what was
-## there with paint_opacity, solid within paint_hardness of the radius and
+## there with paint_opacity, solid within _paint_hardness() of the radius (the brush strength) and
 ## fading out beyond (one stroke doesn't build up over itself). C opens
 ## the picker; middle click on a colored surface picks its color.
 var paint_color := Color(0.85, 0.25, 0.2)
 var paint_opacity := 1.0
-var paint_hardness := 0.5
 ## Scatter (0..1): each voxel's paint varied a little at random, lighter or
 ## darker (a new pattern each stroke), for speckled stone, grass, skin.
 var paint_scatter := 0.0
@@ -362,7 +378,6 @@ var color_panel: PanelContainer
 var scatter_slider: HSlider
 var color_picker: ColorPicker
 var opacity_slider: HSlider
-var hardness_slider: HSlider
 
 ## Grab / snake hook drag: the brush stays this far from the camera while the
 ## button is held, so it follows the crosshair.
@@ -446,6 +461,9 @@ func _ready() -> void:
 	hud.radial.setup(WHEEL_TOOLS, names, _wheel_keys())
 	hud.color_pressed.connect(toggle_color_panel)
 	hud.help_pressed.connect(hud.toggle_help)
+	graphics = Graphics.load_settings()
+	terrain.clip_size = int(graphics.lod_detail)  # (the clipmap's made as the world opens)
+	terrain.clip_levels = int(graphics.lod_levels)
 	network = Network.new()
 	network.name = "Network"
 	network.world = self
@@ -475,6 +493,8 @@ func _ready() -> void:
 	camera.get_parent().add_child(objects)
 	creatures = Creatures.new(self)
 	add_child(creatures)
+	spawner = Spawner.new(self, world_extras.get("entities", []))
+	add_child(spawner)
 	if not terrain.save_path.is_empty():
 		objects.load_from(_objects_path())
 		var saved := ConfigFile.new()
@@ -545,6 +565,7 @@ func _finish_ready(p_start: int) -> void:
 
 	get_viewport().size_changed.connect(_fit_screen)
 	_fit_screen()
+	apply_graphics()
 	_make_symmetry_visuals()
 	if VR.requested():
 		vr = VR.new(self)
@@ -678,7 +699,7 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_APPLICATION_FOCUS_OUT and vr == null:  # (in VR the window is in the background)
 		Engine.max_fps = BACKGROUND_FPS
 	elif what == NOTIFICATION_APPLICATION_FOCUS_IN:
-		Engine.max_fps = 0
+		Engine.max_fps = int(graphics.get("max_fps", 0))
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_save_player()
 		_save_objects()
@@ -827,7 +848,7 @@ func _input(event: InputEvent) -> void:
 					gun_turned = false
 					gun_distance = aimed.distance
 					gun_point = body.to_local(aimed.position)
-		elif tool in [Tool.BOX, Tool.SELECT_BOX] and event.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT]:
+		elif tool in [Tool.SHAPE, Tool.SELECT_BOX] and event.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT]:
 			_box_press(event.button_index == MOUSE_BUTTON_LEFT)
 		elif tool in [Tool.GEOMETRY, Tool.SELECT_GEOMETRY] and event.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT]:
 			_geometry_click(event.button_index == MOUSE_BUTTON_LEFT)
@@ -868,7 +889,7 @@ func _input(event: InputEvent) -> void:
 				if not smooth_wheel:
 					brush_strength = strength_target
 			else:
-				radius_target = clampf((radius_target if radius_target > 0.0 else brush_radius) * step, 1.0, 48.0)
+				radius_target = clampf((radius_target if radius_target > 0.0 else brush_radius) * step, 0.1, 48.0)
 				if not smooth_wheel:
 					brush_radius = radius_target
 	elif event is InputEventKey and event.pressed and not event.echo and event.ctrl_pressed and event.physical_keycode in [KEY_P, KEY_O, KEY_C, KEY_V]:
@@ -1419,7 +1440,8 @@ func _process(delta: float) -> void:
 		vr.head_camera()
 	terrain.update_view(camera.global_position)  # also sends the drawn bodies to the shader
 	t = _time_step("terrain.update_view", t)
-	sun_shadows.update(camera.global_position)
+	if graphics.get("sun_shadows", true):
+		sun_shadows.update(camera.global_position)
 	t = _time_step("sun_shadows", t)
 
 	if PRINT_FRAME_TIMES:
@@ -1614,7 +1636,8 @@ func _wrap_player() -> void:
 	hoist_anchor += offset
 	orbit_pivot += offset
 
-## The color picker (C): an RGB picker with opacity and hardness sliders.
+## The color picker (C): an RGB picker with an opacity slider (the brush's
+## strength sets how hard Paint's edge is).
 func _make_color_panel() -> void:
 	color_panel = PanelContainer.new()
 	color_panel.visible = false
@@ -1632,7 +1655,6 @@ func _make_color_panel() -> void:
 		block = material_names.size())
 	box.add_child(color_picker)
 	opacity_slider = _add_slider(box, "Opacity", paint_opacity, func(v: float) -> void: paint_opacity = v)
-	hardness_slider = _add_slider(box, "Hardness", paint_hardness, func(v: float) -> void: paint_hardness = v)
 	scatter_slider = _add_slider(box, "Scatter", paint_scatter, func(v: float) -> void: paint_scatter = v)
 	hud.add_child(color_panel)
 
@@ -1685,9 +1707,10 @@ func apply_extras(p_extras: Dictionary) -> void:
 ## The terrain's lighting (sun, sky, its sun shadow maps) copied into the
 ## material entities' meshes are drawn with (entity.gd, entity.gdshader),
 ## so they're lit as the ground is.
-const MODEL_LIGHTING := ["sun_direction", "sun_color", "sky_color", "horizon_color", "ambient_strength", "shadows_on",
+const MODEL_LIGHTING := ["sun_direction", "sun_color", "sky_color", "horizon_color", "ambient_strength", "shadows_on", "sun_shadows_on",
 		"sun_map_on", "sun_map0", "sun_map1", "sun_map_origin0", "sun_map_origin1", "sun_map_extent0", "sun_map_extent1",
-		"sun_map_depth0", "sun_map_depth1", "sun_map_right", "sun_map_up", "sun_map_size"]
+		"sun_map_depth0", "sun_map_depth1", "sun_map_right", "sun_map_up", "sun_map_size",
+		"glow_light_count", "glow_lights", "glow_light_colors", "block_textures", "texture_size"]
 func _sync_model_material() -> void:
 	var from: ShaderMaterial = terrain.material
 	var to: ShaderMaterial = Entity.model_material()
@@ -1726,6 +1749,29 @@ func set_gui_hidden(p_hidden: bool) -> void:
 	(hud.get_parent() as CanvasLayer).visible = not p_hidden
 	if p_hidden:
 		brush_preview.visible = false
+
+## The graphics settings (graphics.gd) as they are now: all but the
+## clipmap's size, which _ready() set before the world opened.
+func apply_graphics() -> void:
+	var g := graphics
+	max_view_distance = float(g.render_distance)
+	view_step = 0
+	terrain.view_distance = max_view_distance
+	var material: ShaderMaterial = terrain.material
+	material.set_shader_parameter("sun_shadows_on", bool(g.sun_shadows))
+	material.set_shader_parameter("star_shadows_on", bool(g.star_shadows))
+	material.set_shader_parameter("ao_on", bool(g.ambient_occlusion))
+	material.set_shader_parameter("texture_size", float(g.texture_scale))
+	_sync_model_material()
+	var sub := camera.get_viewport()
+	sub.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA if g.fxaa else Viewport.SCREEN_SPACE_AA_DISABLED
+	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if g.vsync else DisplayServer.VSYNC_DISABLED)
+	Engine.max_fps = int(g.max_fps)
+	if vr == null:
+		camera.fov = float(g.fov)
+		if _view_height != int(g.resolution):
+			_view_height = int(g.resolution)
+			_fit_screen()
 
 ## The next render distance (F2): the full one, then half, a quarter, an
 ## eighth, then the full one again.
@@ -1787,7 +1833,7 @@ func _sculpt(delta: float) -> void:
 	var sculpting := _captured() and not capture_click and not hud.radial.visible and not hoisting
 	var held := sculpting and _button(MOUSE_BUTTON_LEFT)
 	var pressing := held or (sculpting and _button(MOUSE_BUTTON_RIGHT))
-	if tool in [Tool.PHYSICS_GUN, Tool.TRANSFORM, Tool.GEOMETRY, Tool.SELECT_GEOMETRY, Tool.BOX]:
+	if tool in [Tool.PHYSICS_GUN, Tool.TRANSFORM, Tool.GEOMETRY, Tool.SELECT_GEOMETRY, Tool.SHAPE]:
 		pressing = false  # these don't sculpt
 	if pressing and not stroking:
 		terrain.begin_stroke()
@@ -1908,12 +1954,12 @@ func _dab(p_hit: Vector3, p_body: DensityBody3D, p_strength: float, p_mode: int)
 			if planed and flatten_plane != FlattenPlane.FACE:
 				p_body.set_flatten_plane(copies[i] * flatten_point, copies[i].basis * flatten_normal)
 			if p_mode == SculptTerrain.BRUSH_PAINT and coloring:
-				p_body.paint_color(at, brush_radius * k, paint_color, paint_opacity, paint_hardness, paint_scatter, paint_seed)
+				p_body.paint_color(at, brush_radius * k, paint_color, paint_opacity, _paint_hardness(), paint_scatter, paint_seed)
 			else:
 				p_body.apply_brush(at, brush_radius * k, p_strength * k, p_mode, material)
 			p_body.clear_flatten_plane()
 		elif p_mode == SculptTerrain.BRUSH_PAINT and coloring:
-			terrain.paint_color(at, brush_radius, paint_color, paint_opacity, paint_hardness, paint_scatter, paint_seed)
+			terrain.paint_color(at, brush_radius, paint_color, paint_opacity, _paint_hardness(), paint_scatter, paint_seed)
 		else:
 			if planed:
 				terrain.set_flatten_plane(copies[i] * flatten_point, copies[i].basis * flatten_normal)
@@ -1947,7 +1993,7 @@ func _pick_flatten_plane(p_hit: Vector3, p_body: DensityBody3D) -> void:
 ## the brush): the terrain's, or a body's.
 func _surface_normal(p_point: Vector3, p_body: DensityBody3D) -> Vector3:
 	if p_body == null:
-		return terrain.get_normal(p_point, brush_radius * 0.5)
+		return terrain.area_normal(p_point, brush_radius)
 	var h := maxf(_radius_on(p_body) * 0.5, 0.5 * _voxel_scale(p_body))
 	var gradient := Vector3(
 			p_body.get_density_at(p_point + Vector3(h, 0, 0)) - p_body.get_density_at(p_point - Vector3(h, 0, 0)),
@@ -2201,6 +2247,10 @@ func save_brush_settings() -> void:
 	config.set_value("brush", "lazy_mouse", lazy_mouse)
 	config.set_value("brush", "smooth_wheel", smooth_wheel)
 	config.set_value("brush", "fly_collides", fly_collides)
+	config.set_value("shape", "kind", shape_kind)
+	config.set_value("shape", "rotation", shape_rotation)
+	config.set_value("shape", "hollow", shape_hollow)
+	config.set_value("shape", "thickness", shape_thickness)
 	config.save(SETTINGS_PATH)
 
 func load_brush_settings() -> void:
@@ -2217,6 +2267,10 @@ func load_brush_settings() -> void:
 	lazy_mouse = config.get_value("brush", "lazy_mouse", 0.0)
 	smooth_wheel = config.get_value("brush", "smooth_wheel", true)
 	set_fly_collides(config.get_value("brush", "fly_collides", false))
+	shape_kind = config.get_value("shape", "kind", 0)
+	shape_rotation = config.get_value("shape", "rotation", Vector3.ZERO)
+	shape_hollow = config.get_value("shape", "hollow", false)
+	shape_thickness = config.get_value("shape", "thickness", 2.0)
 	update_brush_preview_shape()
 
 func _begin_drag(p_hit: Vector3) -> void:
@@ -2749,7 +2803,8 @@ const FEATURE_SHAPES_DIR := "res://assets/features/"
 ##   - a density shape (.res): what a plain object, a handmade feature
 ##     (scripts/features/handmade/) or Ctrl+O uses;
 ##   - a model (.glb), for Blender: an entity's model as it is now (its
-##     sculpting and paint, skeleton and animations), or a density shape's
+##     sculpting, skeleton and animations; its paint in a <name>_paint.res
+##     beside it, model_paint.gd), or a density shape's
 ##     surface with its colours (its parts as bones, its animations baked
 ##     onto them: model_export.gd). An entity's model can only be a .glb.
 func _export_selection() -> void:
@@ -2797,7 +2852,7 @@ func _ask_export_kind(p_chosen: Callable) -> void:
 func _export_glb(p_body: DensityBody3D, p_shape: DensityShape) -> void:
 	var root: Node3D
 	if p_body != null and p_body.is_mesh_model():
-		root = ModelExport.scene_from_model(p_body.model_root, p_body.model_scale)
+		root = ModelExport.scene_from_model(p_body)
 	else:
 		var animator: AnimationPlayer = p_body.get_node_or_null("AnimationPlayer") if p_body != null else null
 		root = ModelExport.scene_from_shape(p_shape, animator)
@@ -2811,8 +2866,20 @@ func _export_glb(p_body: DensityBody3D, p_shape: DensityShape) -> void:
 		root.queue_free()
 		if error != OK:
 			push_error("Couldn't save %s: %s" % [path, error_string(error)])
-		else:
-			_notify("Saved %s" % path.get_file()), ["*.glb ; Models (glTF)"])
+			return
+		# An entity's paint beside it (none: any paint file there goes, so
+		# old paint doesn't come back on it).
+		var paint_path := Entity.ModelPaint.path_for(path)
+		var paint = p_body.make_model_paint() if p_body != null and p_body.is_mesh_model() else null
+		if paint != null:
+			error = ResourceSaver.save(paint, paint_path)
+			if error != OK:
+				push_error("Couldn't save %s: %s" % [paint_path, error_string(error)])
+		elif FileAccess.file_exists(paint_path):
+			DirAccess.remove_absolute(paint_path)
+		Entity.forget_model_paint(path)
+		Entity.forget_model_paint(ProjectSettings.localize_path(path))
+		_notify("Saved %s" % path.get_file() + (" and its paint" if paint != null else "")), ["*.glb ; Models (glTF)"])
 
 ## Ctrl+O: drops a saved shape (.res: a plain object) or a model (.glb: an
 ## entity of it, sculpted as a mesh) in front of you.
@@ -2865,7 +2932,9 @@ func _key_hint() -> String:
 		return notice
 	match tool:
 		Tool.EXTRUDE:
-			return "Extrude: drag on the selection, out or back in (within the brush radius; Shift: all of it)"
+			if terrain.has_selection():
+				return "Extrude: drag on the selection, out or back in (within the brush radius; Shift: all of it; strength %.0f: how straight-sided)" % brush_strength
+			return "Extrude: drag the ground under the brush out (a column; low strength: a cone) or back in (strength %.0f)" % brush_strength
 		Tool.SNAKE_HOOK:
 			return "Snake hook: Shift + click pulls a straight one from where the last ended"
 		Tool.FLATTEN:
@@ -2881,12 +2950,15 @@ func _key_hint() -> String:
 			return "Inflate: swells everything under the brush evenly, each part out along its own normal (thin parts get fatter all round; RMB: shrinks)"
 		Tool.PINCH:
 			return "Pinch: pulls the surface into a crease (RMB: spreads it)"
-		Tool.BOX:
+		Tool.SHAPE:
+			var what := "%s%s" % [SHAPE_KINDS[shape_kind], (", hollow %.0f thick" % shape_thickness) if shape_hollow else ""]
+			if shape_rotation != Vector3.ZERO:
+				what += ", turned %d / %d / %d" % [roundi(shape_rotation.x), roundi(shape_rotation.y), roundi(shape_rotation.z)]
 			if box_dragging:
-				var size := _box_size()
-				return "Box %d x %d x %d: let go to %s (wheel: far corner nearer / farther, RMB: give up)" % [size.x, size.y, size.z,
+				var size: Vector3 = _shape_placement()[1]
+				return "%s %d x %d x %d: let go to %s (wheel: far corner nearer / farther, RMB: give up)" % [what, roundi(size.x), roundi(size.y), roundi(size.z),
 					"cut it out" if _shift_held() else "build it (Shift: cut it out)"]
-			return "Box: drag from one corner to the other (Shift when you let go: cut it out)"
+			return "Shape (%s): drag corner to corner (Shift when you let go: cut it out; N: shape, turn, hollow)" % what
 		Tool.SELECT_BOX:
 			if box_dragging:
 				var size := _box_size()
@@ -2897,6 +2969,12 @@ func _key_hint() -> String:
 			return "Layer: raises the ground %.1f above where it was, however often you go over it (RMB / Alt: lowers; N: height)" % terrain.brush_layer_height
 		Tool.CLAY_STRIPS:
 			return "Clay strips: builds flat strips along the stroke, layer on layer (RMB / Alt: scrapes)"
+		Tool.CLAY:
+			return "Clay: builds up round dabs to just above the surface, filling dips first (RMB / Alt: scrapes)"
+		Tool.SCRAPE:
+			return "Scrape: cuts the bumps down to the surface's average under the brush (RMB / Alt: fills)"
+		Tool.FILL:
+			return "Fill: raises the dips up to the surface's average under the brush (RMB / Alt: scrapes)"
 		Tool.CLONE:
 			if clone_source == null:
 				return "Clone: Ctrl + click where to copy from, then paint it on somewhere else"
@@ -2906,7 +2984,7 @@ func _key_hint() -> String:
 		Tool.SMOOTH:
 			return "Smooth (Alt: sharpen; Shift + click: a straight stroke from the last)"
 		Tool.PAINT:
-			return "Paint (Shift + click: a straight stroke from the last; C: color, scatter)"
+			return "Paint (strength %.0f: how hard its edge is; Shift + click: a straight stroke from the last; C: color, scatter)" % brush_strength
 		Tool.PAINT_FILL:
 			return "Paint fill: click paints the surface colored like where you click (strength %.0f: how alike; C: color, scatter)" % brush_strength
 		Tool.GRAB:
@@ -3355,20 +3433,37 @@ func _extrude(p_hit, p_held: bool) -> void:
 	var from := camera.global_position
 	var dir := aim_dir()
 	if not extruding:
-		if p_hit == null or target_body != null or not terrain.has_selection():
+		if p_hit == null or target_body != null:
 			return
-		if not terrain.begin_extrude():
-			return
+		if terrain.has_selection():
+			if not terrain.begin_extrude():
+				return
+			extrude_whole = _shift_held()
+		else:
+			# Nothing selected: the surface under the brush.
+			if not terrain.begin_extrude_at(p_hit, brush_radius):
+				return
+			extrude_whole = false
 		extruding = true
 		extrude_origin = p_hit
-		extrude_dir = terrain.get_normal(p_hit, 2.0)
-		extrude_whole = _shift_held()
+		extrude_dir = terrain.get_normal(p_hit, maxf(2.0, brush_radius * 0.5))
 		extrude_last = -1.0
-	# Out along the normal, or (dragging back) in.
+	# Out along the normal, or (dragging back) in. (Each change rewrites the
+	# whole sweep: not for every tenth of a voxel on a big brush.)
 	var distance := _line_param(extrude_origin, extrude_dir, from, dir)
-	if absf(distance - extrude_last) > 0.1:
+	if absf(distance - extrude_last) > maxf(0.1, brush_radius / 96.0):
 		extrude_last = distance
-		terrain.extrude(extrude_dir, distance, extrude_origin, 0.0 if extrude_whole else brush_radius)
+		terrain.extrude(extrude_dir, distance, extrude_origin, 0.0 if extrude_whole else brush_radius, strength_fraction())
+
+## The brush's strength as 0..1 (0.5 to 64, evenly in doublings): how rigid
+## Extrude's pull is, how hard Paint's edge is.
+func strength_fraction() -> float:
+	return clampf(log(brush_strength / 0.5) / log(128.0), 0.0, 1.0)
+
+## Paint's hardness (full strength inside this much of the radius): the
+## brush's strength.
+func _paint_hardness() -> float:
+	return minf(strength_fraction(), 0.98)
 
 # --- Geometry -----------------------------------------------------------------
 
@@ -3555,13 +3650,39 @@ func _box_corners() -> PackedVector3Array:
 		corners.append(box.get_endpoint(i))
 	return corners
 
+## The shape tool's box: [its placement (turned, at its middle), its size
+## along its own axes]. The two corners are taken into the turned frame; a
+## side with no length (dragged flat) is as long as the shorter of the
+## others, standing out of the ground on the side the ground faces.
+func _shape_placement() -> Array:
+	var basis := Basis.from_euler(shape_rotation * (PI / 180.0))
+	var to_local := basis.inverse()
+	var a := to_local * box_a
+	var b := to_local * _box_far_corner()
+	var lo := a.min(b)
+	var hi := a.max(b)
+	var size := hi - lo
+	var middle := (lo + hi) * 0.5
+	var longest := maxf(size.x, maxf(size.y, size.z))
+	for axis in 3:
+		if size[axis] < 2.0:
+			var others := []
+			for k in 3:
+				if k != axis and size[k] >= 2.0:
+					others.append(size[k])
+			var length: float = others.min() if not others.is_empty() else maxf(longest, 4.0)
+			var out := (to_local * terrain.get_normal(box_a, 2.0))[axis]
+			middle[axis] += (length * 0.5 - 0.5) * (1.0 if out >= 0.0 else -1.0)
+			size[axis] = length
+	return [Transform3D(basis, basis * middle), size]
+
+func _shape_thickness() -> float:
+	return shape_thickness if shape_hollow else 0.0
+
 func _apply_box(p_cut: bool) -> void:
-	var shape := DensityShape.make_hull(_box_corners(), _current_material())
+	var placed := _shape_placement()
 	terrain.begin_stroke()
-	if p_cut:
-		terrain.carve_shape(shape, Transform3D.IDENTITY)
-	else:
-		terrain.stamp_shape(shape, Transform3D.IDENTITY, _current_material(), false)
+	terrain.stamp_primitive(shape_kind, placed[0], placed[1], _shape_thickness(), _current_material(), p_cut)
 	terrain.end_stroke()
 
 ## Select box, let go: the ground inside the box selected (p_add) or not
@@ -3587,7 +3708,7 @@ func _apply_box_select(p_add: bool) -> void:
 ## While dragging a box: it's previewed as a body (rebuilt when it
 ## changes), and built (or cut out) when the button is let go.
 func _update_box() -> void:
-	if box_dragging and (not tool in [Tool.BOX, Tool.SELECT_BOX] or not _captured()):
+	if box_dragging and (not tool in [Tool.SHAPE, Tool.SELECT_BOX] or not _captured()):
 		box_dragging = false
 	var box_button := MOUSE_BUTTON_LEFT if tool != Tool.SELECT_BOX or box_select_add else MOUSE_BUTTON_RIGHT
 	if box_dragging and not _button(box_button):
@@ -3601,10 +3722,14 @@ func _update_box() -> void:
 			box_preview.queue_free()
 			box_preview = null
 			box_shown = PackedVector3Array()
+			shape_shown = ""
 		return
 	var corners := _box_corners()
 	# (Select box: shown as a selection would be, or red taking away.)
-	var cut := _shift_held() if tool == Tool.BOX else not box_select_add
+	var cut := _shift_held() if tool == Tool.SHAPE else not box_select_add
+	if tool == Tool.SHAPE:
+		_update_shape_preview(cut)
+		return
 	var changed := corners.size() != box_shown.size() or cut != box_preview_cut
 	for i in mini(corners.size(), box_shown.size()):
 		changed = changed or corners[i].distance_to(box_shown[i]) > 0.05
@@ -3625,3 +3750,24 @@ func _update_box() -> void:
 	if tool == Tool.SELECT_BOX and not cut:
 		material = SculptTerrain.color_to_material(Color(0.3, 0.7, 1.0))
 	box_preview.shape = DensityShape.make_hull(corners, material)
+
+## The shape tool's preview: the shape itself, placed (made again when the
+## box, the settings or Shift change).
+func _update_shape_preview(p_cut: bool) -> void:
+	var placed := _shape_placement()
+	var place: Transform3D = placed[0]
+	var size: Vector3 = placed[1]
+	var key := "%s|%s|%d|%.2f|%s|%d" % [place.origin.snapped(Vector3.ONE * 0.1), size.snapped(Vector3.ONE * 0.1), shape_kind, _shape_thickness(), shape_rotation, int(p_cut) * 1000 + _current_material()]
+	if key == shape_shown:
+		return
+	shape_shown = key
+	if box_preview == null:
+		box_preview = DensityBody3D.new()
+		box_preview.drawn = true
+		box_preview.freeze = true
+		box_preview.collide_with_bodies = false
+		box_preview.pickable = false
+		camera.get_parent().add_child(box_preview)
+	var material := SculptTerrain.color_to_material(Color(0.95, 0.25, 0.2)) if p_cut else _current_material()
+	box_preview.shape = DensityShape.make_primitive(shape_kind, size, _shape_thickness(), material)
+	box_preview.global_transform = place

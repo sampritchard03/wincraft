@@ -342,7 +342,7 @@ const HELP := [
 	["Material", ""],
 	["[  ]", "Previous / next material (the last is Color)"],
 	["Middle click", "Pick the material or color under the crosshair (the ground or an object)"],
-	["C", "Color picker, opacity, hardness and scatter (speckles the paint)"],
+	["C", "Color picker, opacity and scatter (speckles the paint; the brush strength sets the edge's hardness)"],
 	["Paint fill (6 x3)", "Click: paints the surface colored like it there (strength: how alike the colors it takes in)"],
 	["Symmetry", ""],
 	["E / Q", "Symmetry axis along the view (on an object: fixed to it, along where a creature faces) / remove it"],

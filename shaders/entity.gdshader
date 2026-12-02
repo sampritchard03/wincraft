@@ -7,9 +7,20 @@ render_mode unshaded, cull_back, depth_draw_opaque;
 // every entity; world.gd copies the terrain's lighting into it each frame.
 //
 // Vertex colours are linear (as glTF keeps them); painting converts the
-// brush's colour to linear before it lays it down (DensityBody3D).
+// brush's colour to linear before it lays it down (DensityBody3D). Lit too by
+// star blocks near by (glow_lights.gdshaderinc).
+//
+// Painted faces (SculptMesh): one colour each, or a block, drawn with its
+// texture projected along the axis the face looks down most, in the model's
+// rest space (CUSTOM1: rest position), so it stays put on the model as it
+// moves; as big as on the ground. A face's paint is CUSTOM0 on its first
+// corner, read flat (the GPU takes a flat value from a face's first
+// vertex): rgb its colour, w 0 unpainted (the vertex colours), 1 a colour,
+// the block + 2. Star glows,
+// sky shows the sky (as on the ground: terrain.gdshader).
 
 #include "res://shaders/sun_map.gdshaderinc"
+#include "res://shaders/glow_lights.gdshaderinc"
 
 uniform vec3 sun_direction = vec3(0.45, 0.75, 0.35);
 uniform vec3 sun_color : source_color = vec3(1.0, 0.94, 0.82);
@@ -17,30 +28,49 @@ uniform vec3 sky_color : source_color = vec3(0.45, 0.62, 0.88);
 uniform vec3 horizon_color : source_color = vec3(0.78, 0.84, 0.9);
 uniform float ambient_strength : hint_range(0.0, 1.0) = 0.45;
 uniform bool shadows_on = true;
+uniform bool sun_shadows_on = true; // (graphics settings: terrain.gdshader's)
 // Haze: fully the horizon's colour at this distance (the terrain's view distance).
 uniform float haze_far = 3000.0;
 // Selected (world.gd): tinted like the selected ground.
 instance uniform float highlight = 0.0;
 uniform vec3 selection_tint : source_color = vec3(1.0, 0.55, 0.12);
+// The terrain's (world.gd copies them).
+uniform sampler2DArray block_textures : source_color, filter_nearest_mipmap, repeat_enable;
+uniform float texture_size = 8.0;
+const int MAT_STAR = 8; // VoxelWorld's
+const int MAT_SKY = 9;
+const float STAR_SELF = 1.3; // terrain.gdshader's
 
 varying vec3 world_position;
 varying vec3 world_normal;
+varying vec3 rest_position; // texture space: world units at rest
+varying flat vec4 face_paint;
 
 void vertex() {
 	world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	world_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+	rest_position = CUSTOM1.xyz * length(MODEL_MATRIX[0].xyz);
+	face_paint = CUSTOM0;
 }
 
 void fragment() {
 	vec3 sun = normalize(sun_direction);
 	vec3 n = normalize(world_normal);
-	vec3 albedo = COLOR.rgb;
+	vec3 albedo = face_paint.w > 0.5 ? face_paint.rgb : COLOR.rgb;
+	int kind = face_paint.w > 1.5 ? int(face_paint.w - 2.0 + 0.5) : -1;
+	if (kind >= 0) {
+		// The face's own axis (it's flat: the same all over it).
+		vec3 p = rest_position / texture_size;
+		vec3 a = abs(cross(dFdx(rest_position), dFdy(rest_position)));
+		vec2 uv = a.x >= a.y && a.x >= a.z ? vec2(p.z, -p.y) : (a.y >= a.z ? vec2(p.x, p.z) : vec2(-p.x, -p.y));
+		albedo = texture(block_textures, vec3(uv, float(kind))).rgb;
+	}
 	if (highlight > 0.0) {
 		albedo = mix(albedo, selection_tint, (0.45 + 0.12 * sin(TIME * 4.0)) * highlight);
 	}
 	float diffuse = max(dot(n, sun), 0.0);
 	float shadow = 1.0;
-	if (shadows_on && diffuse > 0.0 && sun_map_on) {
+	if (shadows_on && sun_shadows_on && diffuse > 0.0 && sun_map_on) {
 		// As the terrain's (sun_map_shadow()), less the bodies' own shadows.
 		float ndl = max(diffuse, 0.05);
 		float slope = min(sqrt(1.0 - ndl * ndl) / ndl, 4.0);
@@ -54,7 +84,20 @@ void fragment() {
 		}
 	}
 	vec3 sky_light = mix(horizon_color * 0.5, sky_color, 0.5 + 0.5 * n.y) * ambient_strength;
-	vec3 color = albedo * (sun_color * diffuse * shadow + sky_light);
+	vec3 glow_light = glow_light_count > 0 ? glow_light_at(world_position, n) : vec3(0.0);
+	vec3 color = albedo * (sun_color * diffuse * shadow + sky_light + glow_light);
+	if (kind == MAT_STAR) {
+		color += albedo * STAR_SELF;
+	} else if (kind == MAT_SKY) {
+		// As terrain.gdshader's sky(): what's behind it, without the haze.
+		vec3 rd = normalize(world_position - CAMERA_POSITION_WORLD);
+		vec3 c = mix(horizon_color, sky_color, sqrt(clamp(rd.y, 0.0, 1.0)));
+		c = mix(c, horizon_color * 0.6, clamp(-rd.y * 3.0, 0.0, 1.0));
+		color = c + sun_color * pow(max(dot(rd, sun), 0.0), 400.0) * 2.0;
+		if (highlight > 0.0) {
+			color = mix(color, selection_tint, (0.45 + 0.12 * sin(TIME * 4.0)) * highlight);
+		}
+	}
 	float distance = length(world_position - CAMERA_POSITION_WORLD);
-	ALBEDO = mix(color, horizon_color, smoothstep(0.5 * haze_far, haze_far, distance));
+	ALBEDO = kind == MAT_SKY ? color : mix(color, horizon_color, smoothstep(0.5 * haze_far, haze_far, distance));
 }

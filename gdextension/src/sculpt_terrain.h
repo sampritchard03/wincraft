@@ -59,6 +59,10 @@ public:
 		BRUSH_LAYER, // raise the surface up to brush_layer_height above where it was when the stroke began (negative: lower)
 		BRUSH_CLAY, // clay strips: fill up to a plane a little above the surface, in square strips along the stroke (negative: scrape below)
 		BRUSH_CLONE, // copy the ground from brush_clone_offset away
+		BRUSH_SCRAPE, // cut what's above the plane through the surface's average under the brush (negative: fill)
+		BRUSH_FILL, // raise what's below that plane (negative: scrape)
+		BRUSH_CLAY_ROUND, // clay: round, fill up to a plane a little above the surface (negative: scrape below)
+		BRUSH_GRAB, // (warp() only, on the GPU: not for apply_brush())
 	};
 	enum WorldType {
 		WORLD_ISLANDS = godot::WORLD_ISLANDS,
@@ -230,6 +234,8 @@ public:
 	void set_material_colors(const PackedColorArray &p_colors);
 	// A material id's color: a color material's own, or a block's average.
 	Color get_material_color(int p_material) const;
+	// The same for a color, without a terrain (a block: grey).
+	static Color plain_material_color(int p_material);
 	// The color material nearest a color (5 bits a channel).
 	static int color_to_material(const Color &p_color);
 	// The materials' names, by index: their textures are
@@ -285,6 +291,11 @@ public:
 	// Outward surface normal at a position, from densities p_spread away
 	// (wider: the general lie of the ground rather than its bumps).
 	Vector3 get_normal(const Vector3 &p_pos, double p_spread = 0.5);
+	// The general lie of the surface under a brush (Blender's area normal):
+	// the falloff-weighted average of the surface's own normals across it.
+	// (A wide gradient, get_normal() with a big spread, tips over on bumps:
+	// the field is clamped, so a bump to one side outweighs the slope.)
+	Vector3 area_normal(const Vector3 &p_center, double p_radius);
 	// Flatten moves the ground towards this plane until cleared (set it
 	// when a stroke starts, so the whole stroke flattens to one plane).
 	void set_flatten_plane(const Vector3 &p_point, const Vector3 &p_normal) {
@@ -418,6 +429,11 @@ public:
 	//   scale_min, scale_max
 	//   spacing       voxels from the other features of its region
 	//   world_types   PackedInt32Array of WorldType (empty: all)
+	//   placement     FeaturePlacement: 0 ground, 1 cave floors, 2 ceilings, 3 floating
+	//   min_height, max_height  only standing between these heights
+	//   float_min, float_max    floating: voxels over the ground
+	//   patchiness    0 (even) .. 1 (only in patches); patch_size: voxels across them
+	// Lengths are times the world's world_scale.
 	// Call before open_world() (every player must give the same ones).
 	void set_features(const Array &p_features);
 	// Selects (or with p_add false deselects) the terrain inside a shape
@@ -426,13 +442,25 @@ public:
 	// The opposite of stamp_shape(): takes the shape's solid out of the
 	// terrain (a mould of it, a doorway, a tunnel).
 	void carve_shape(const Ref<DensityShape> &p_shape, const Transform3D &p_transform);
+	// The shape tool: a solid (PrimitiveKind: cube, sphere, cylinder, cone,
+	// pyramid; primitive.h) p_size across (its own x, y, z) placed by
+	// p_transform (its middle; turned, not scaled) built of p_material, or
+	// (p_carve) cut out. p_thickness > 0: hollow, a shell that thick.
+	void stamp_primitive(int p_kind, const Transform3D &p_transform, const Vector3 &p_size, double p_thickness, int p_material, bool p_carve);
 	// Extrude: begin_extrude() takes the selection as it is; extrude() then
 	// sweeps it p_distance along p_direction (each call replaces the last,
 	// like a grab), and what it adds is selected; end_extrude() finishes.
 	bool begin_extrude();
+	// The same with nothing selected: the surface within p_radius of
+	// p_center (its skin) is what sweeps out, a column (or a cone) of it;
+	// pushed in, a hole. Nothing gets selected.
+	bool begin_extrude_at(const Vector3 &p_center, double p_radius);
 	// Negative: intrude (push it in). p_radius > 0: only within that of
-	// p_center, fading out towards it (like a grab).
-	void extrude(const Vector3 &p_direction, double p_distance, const Vector3 &p_center = Vector3(), double p_radius = 0.0);
+	// p_center across the direction (a cylinder along it, or square with
+	// the cube brush), the falloff out from p_rigidity (0..1) of the
+	// radius: all the way out at 1 (a straight column), from the middle at
+	// 0 (a cone, with the smooth falloff; others shape its sides).
+	void extrude(const Vector3 &p_direction, double p_distance, const Vector3 &p_center = Vector3(), double p_radius = 0.0, double p_rigidity = 0.0);
 	void end_extrude();
 	// While held, end_stroke() doesn't end the stroke: several edits (lifting
 	// a selection, then placing it) undo as one.
@@ -503,6 +531,9 @@ private:
 	// has it if the stroke changed its chunk; otherwise it's unchanged).
 	MaterialId stroke_start_material(int x, int y, int z, MaterialId p_now) const;
 	// The same for its density (Layer measures from it).
+	// Scrape / fill's plane: the average of where the surface is under a
+	// brush (columns along p_normal across it, weighted by the falloff).
+	Vector3 surface_average(const Vector3 &p_center, float p_radius, const Vector3 &p_normal, Vector3 *r_normal = nullptr);
 	float stroke_start_density(int x, int y, int z, float p_now) const;
 	// The brushes' exact (unrounded) values this stroke, per chunk (wrapped;
 	// NaN: none): each dab carries on from them rather than from the stored
@@ -520,6 +551,10 @@ private:
 	int64_t undo_serial = 0;
 	Ref<DensityShape> extrude_shape; // the selection when the extrude began, centred on extrude_center
 	Vector3 extrude_center;
+	// Extruding with nothing selected: the ground's skin within extrude_radius
+	// of extrude_center (read from the snapshot), not a shape.
+	bool extrude_free = false;
+	float extrude_radius = 0.0f;
 	std::unordered_map<Vector3i, std::vector<uint64_t>, Vector3iHash> selection;
 	int64_t selected_count = 0;
 	int64_t selection_serial = 0;
@@ -558,6 +593,22 @@ private:
 	void mark_edited(const Vector3i &p_min, const Vector3i &p_max);
 	// Sends the drawn bodies nearest p_camera to `material`.
 	void bind_bodies(const Vector3 &p_camera);
+	// Star lights (MAT_STAR): the star in the edited ground near the camera
+	// (each chunk looked at once, and again when it's edited) and in the
+	// bodies, lumps next to each other joined, each a point light brighter
+	// and reaching farther the more of it there is; the MAX_GLOW_LIGHTS that
+	// light the most round the camera sent to the shaders
+	// (glow_lights.gdshaderinc).
+	void bind_glow_lights(const Vector3 &p_camera);
+	// An edited chunk's star (lumps of it in cells of 8^3 points, in the
+	// chunk's own points): false if its points aren't in memory.
+	bool scan_glow(const Vector3i &p_chunk, std::vector<GlowPatch> &r_patches) const;
+	static constexpr int MAX_GLOW_LIGHTS = 32;
+	static constexpr float GLOW_REACH = 320.0f; // voxels from the camera the ground's are looked for
+	std::unordered_map<Vector3i, std::vector<GlowPatch>, Vector3iHash> glow_chunks; // wrapped chunk -> its patches
+	std::vector<GlowPatch> glow_ground; // the ground's near the camera (world positions)
+	Vector3 glow_ground_camera; // where the camera was for them
+	int glow_frames = 0;
 	Ref<Texture2DArray> body_atlas;
 	int atlas_layers = 0;
 	// Makes the atlas (MIN_ATLAS_LAYERS), or twice as deep (empty: what it
@@ -676,9 +727,14 @@ private:
 	std::unordered_map<Vector3i, SnapshotChunk, Vector3iHash> grab_snapshot;
 	Vector3i grab_lo, grab_hi; // last frame's rewritten box
 	bool grab_has_box = false;
+	// Where this grab runs (warp()): decided by its first frame.
+	enum { GRAB_UNDECIDED, GRAB_ON_GPU, GRAB_ON_CPU } grab_gpu = GRAB_UNDECIDED;
 	void capture_snapshot(const Vector3i &p_min, const Vector3i &p_max);
 	float snapshot_point(int x, int y, int z) const;
 	MaterialId snapshot_material(int x, int y, int z) const;
+	// The snapshot over a box (x fastest), -CLAMP / stone where none was taken:
+	// read once for a whole grab frame (a lookup per point was most of it).
+	void read_snapshot(const Vector3i &p_lo, const Vector3i &p_hi, std::vector<float> &r_values, std::vector<MaterialId> &r_materials) const;
 
 	// Brush dabs done on the GPU (ClipGpu::queue_dab(): level 0's copy is
 	// changed there at once), and taken into the world a few frames later

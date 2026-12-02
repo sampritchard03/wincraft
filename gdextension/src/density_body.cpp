@@ -1585,8 +1585,9 @@ bool DensityBody3D::apply_brush(const Vector3 &p_center, double p_radius, double
 		}
 		return moved;
 	}
-	enum { ADD = 0, INFLATE = 5, LAYER = 7, CLAY = 8, CLONE = 9 };
-	const bool adding = p_mode == ADD || p_mode == CLONE || ((p_mode == INFLATE || p_mode == LAYER || p_mode == CLAY) && p_strength > 0.0);
+	enum { ADD = 0, INFLATE = 5, LAYER = 7, CLAY = 8, CLONE = 9, SCRAPE = 10, FILL = 11, CLAY_ROUND = 12 };
+	const bool adding = p_mode == ADD || p_mode == CLONE || ((p_mode == INFLATE || p_mode == LAYER || p_mode == CLAY || p_mode == FILL || p_mode == CLAY_ROUND) && p_strength > 0.0) ||
+			(p_mode == SCRAPE && p_strength < 0.0);
 	bool any = false;
 	for (int k : brush_parts(local, (float)(p_radius / s), adding)) {
 		DensityShape *grid = part_shapes[k].ptr();
@@ -1636,7 +1637,9 @@ int DensityBody3D::paint_fill(const Vector3 &p_center, double p_threshold, int p
 	if (mesh_mode()) {
 		const SculptTerrain *terrain = SculptTerrain::get_singleton();
 		const Color color = p_material >= 0 && terrain != nullptr ? terrain->get_material_color(p_material) : p_color;
-		return mesh_fill(p_center, p_threshold, color, p_opacity, p_scatter, p_seed);
+		// A block fills as that block (its texture), a colour as a colour.
+		const int layer = p_material >= 0 && !is_color_material((MaterialId)p_material) ? render_layer((MaterialId)p_material) : -1;
+		return mesh_fill(p_center, p_threshold, color, p_opacity, p_scatter, p_seed, layer);
 	}
 	if (shape.is_null()) {
 		return 0;
@@ -1913,6 +1916,23 @@ Vector4 DensityBody3D::get_shadow_sphere() {
 	return Vector4(centre.x, centre.y, centre.z, radius);
 }
 
+void DensityBody3D::glow_patches(std::vector<GlowPatch> &r_patches) {
+	auto add = [&](const GlowPatch &g, const Transform3D &t) {
+		if (g.weight <= 0.0f) {
+			return;
+		}
+		const Basis &b = t.basis;
+		const float s = (b.get_column(0).length() + b.get_column(1).length() + b.get_column(2).length()) / 3.0f;
+		r_patches.push_back({ t.xform(g.position), g.color, g.weight * s * s * s });
+	};
+	if (shape.is_valid()) {
+		const Ref<DensityShape> whole = shape->merged();
+		if (whole.is_valid()) {
+			add(whole->glow_patch(), get_global_transform());
+		}
+	}
+}
+
 void DensityBody3D::refresh_mesh_hull() {
 	if (mesh_mode()) {
 		dop_version = -1;
@@ -2040,14 +2060,40 @@ void DensityBody3D::mesh_edited() {
 }
 
 bool DensityBody3D::mesh_brush(const Vector3 &p_center, double p_radius, double p_strength, int p_mode, int p_material) {
-	enum { PAINT = 4 };
+	enum { ADD = 0, PAINT = 4, CLAY = 8, CLAY_ROUND = 12 };
+	if ((p_mode == ADD || p_mode == CLAY || p_mode == CLAY_ROUND) && p_material >= 0 && p_strength > 0.0) {
+		// Building with a material lays it, as on the ground: what the brush
+		// raises (most of its radius) takes it on.
+		const bool moved = mesh_brush(p_center, p_radius, p_strength, p_mode, -1);
+		const bool painted = mesh_brush(p_center, p_radius * 0.8, 0.0, PAINT, p_material);
+		return moved || painted;
+	}
 	if (p_mode == PAINT) {
-		// A block painted on: its average colour.
+		// A material painted on: a colour as a colour, a block as that block
+		// (its texture: entity.gdshader).
 		const SculptTerrain *terrain = SculptTerrain::get_singleton();
 		if (terrain == nullptr || p_material < 0) {
 			return false;
 		}
-		return mesh_paint(p_center, p_radius, terrain->get_material_color(p_material), 1.0, 0.5, 0.0, 0);
+		const MaterialId m = (MaterialId)p_material;
+		if (is_color_material(m)) {
+			return mesh_paint(p_center, p_radius, terrain->get_material_color(p_material), 1.0, 0.5, 0.0, 0);
+		}
+		const Color average = terrain->get_material_color(p_material).srgb_to_linear();
+		bool any = false;
+		for (size_t k = 0; k < meshes.size(); k++) {
+			Transform3D to_mesh, from_mesh;
+			float s;
+			if (!mesh_space((int)k, to_mesh, from_mesh, s)) {
+				continue;
+			}
+			meshes[k]->set_pose(mesh_skin((int)k, false));
+			any |= meshes[k]->paint_block(to_mesh.xform(p_center), p_radius / s, render_layer(m), average);
+		}
+		if (any) {
+			mesh_edited();
+		}
+		return any;
 	}
 	bool any = false;
 	for (size_t k = 0; k < meshes.size(); k++) {
@@ -2085,7 +2131,7 @@ bool DensityBody3D::mesh_paint(const Vector3 &p_center, double p_radius, const C
 	return any;
 }
 
-int DensityBody3D::mesh_fill(const Vector3 &p_center, double p_threshold, const Color &p_color, double p_opacity, double p_scatter, int p_seed) {
+int DensityBody3D::mesh_fill(const Vector3 &p_center, double p_threshold, const Color &p_color, double p_opacity, double p_scatter, int p_seed, int p_layer) {
 	// The mesh nearest the point (the one it's on).
 	int best = -1;
 	float nearest = 1e30f;
@@ -2111,7 +2157,7 @@ int DensityBody3D::mesh_fill(const Vector3 &p_center, double p_threshold, const 
 	Transform3D to_mesh, from_mesh;
 	float s;
 	mesh_space(best, to_mesh, from_mesh, s);
-	const int count = meshes[best]->fill(to_mesh.xform(p_center), p_threshold, p_color.srgb_to_linear(), p_opacity, p_scatter, p_seed);
+	const int count = meshes[best]->fill(to_mesh.xform(p_center), p_threshold, p_color.srgb_to_linear(), p_opacity, p_scatter, p_seed, p_layer);
 	if (count > 0) {
 		mesh_edited();
 	}

@@ -30,6 +30,9 @@ const FAR_STEP := 192.0
 const NEAR_HEIGHT := 300.0
 const FAR_HEIGHT := 800.0
 const EDIT_DELAY := [0.1, 1.0]  # seconds between redraws for edits (near, far)
+## Steps a texel's ray may take (near, far): the far map's rays go 1600
+## voxels, much of it through the fine levels near the camera.
+const MAX_STEPS := [200, 480]
 
 var terrain: SculptTerrain
 var terrain_material: ShaderMaterial
@@ -72,9 +75,11 @@ func _ready() -> void:
 			view.name = "SunMap%d%s" % [i, "ab"[b]]
 			view.size = Vector2i(SIZE, SIZE)
 			view.disable_3d = true
-			# 8 bits a channel, the depth split over two (terrain_sun_map.gdshader).
+			# 8 bits a channel, the depth split over two, and where a sky
+			# ceiling lets the light in again in blue and alpha
+			# (terrain_sun_map.gdshader: transparent, so alpha is kept).
 			view.use_hdr_2d = false
-			view.transparent_bg = false
+			view.transparent_bg = true
 			view.render_target_clear_mode = SubViewport.CLEAR_MODE_NEVER  # strips keep the rest
 			view.render_target_update_mode = SubViewport.UPDATE_DISABLED
 			var rect := ColorRect.new()
@@ -86,6 +91,7 @@ func _ready() -> void:
 			material.set_shader_parameter("sun_dir", sun)
 			material.set_shader_parameter("map_extent", c.extent)
 			material.set_shader_parameter("map_depth", c.height * 2.0)
+			material.set_shader_parameter("max_steps", MAX_STEPS[i])
 			rect.material = material
 			view.add_child(rect)
 			add_child(view)

@@ -182,6 +182,9 @@ public:
 	// A ball round a mesh model, for its shadow on the ground (the terrain
 	// casts shadows of the bodies it draws itself): world centre and radius.
 	Vector4 get_shadow_sphere();
+	// Its star (MAT_STAR) as one lump (world space) onto r_patches, if it
+	// has a grid (SculptTerrain's glow lights).
+	void glow_patches(std::vector<GlowPatch> &r_patches);
 	// Off: a mesh model collides through its `spheres` instead of a hull
 	// (a ball: one sphere, so it rolls smoothly).
 	void set_mesh_hull(bool p_value);
@@ -419,7 +422,7 @@ protected:
 	void mesh_edited();
 	bool mesh_brush(const Vector3 &p_center, double p_radius, double p_strength, int p_mode, int p_material);
 	bool mesh_paint(const Vector3 &p_center, double p_radius, const Color &p_color, double p_opacity, double p_hardness, double p_scatter, int p_seed);
-	int mesh_fill(const Vector3 &p_center, double p_threshold, const Color &p_color, double p_opacity, double p_scatter, int p_seed);
+	int mesh_fill(const Vector3 &p_center, double p_threshold, const Color &p_color, double p_opacity, double p_scatter, int p_seed, int p_layer = -1);
 	bool mesh_warp(const PackedVector3Array &p_centers, const PackedVector3Array &p_deltas, double p_radius, bool p_grab);
 	bool mesh_twist(const PackedVector3Array &p_centers, const Array &p_bases, double p_radius);
 	Variant mesh_raycast(const Vector3 &p_from, const Vector3 &p_direction, double p_max_distance);

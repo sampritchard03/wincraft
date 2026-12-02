@@ -104,6 +104,31 @@ inline float sphere_brush_weight(float t) {
 	return brush_falloff(t, f);
 }
 
+// Paint's weight at t (0 middle, 1 edge): full inside p_hardness of the
+// radius, then the falloff (smooth by default) out to the edge.
+inline float paint_weight(float t, float p_hardness) {
+	if (t >= 1.0f) {
+		return 0.0f;
+	}
+	const float hard = std::clamp(p_hardness, 0.0f, 0.999f);
+	if (t <= hard) {
+		return 1.0f;
+	}
+	return brush_falloff((t - hard) / (1.0f - hard));
+}
+
+// Smooth's reach: it averages each point with the points this far away
+// (whole voxels, 1 to 8) and half as far (smooth_near()), so a big brush
+// smooths big bumps rather than only the voxel-sized ones, and the small
+// ones in between too.
+inline int smooth_spread(float p_radius) {
+	return std::clamp((int)std::floor(p_radius / 6.0f), 1, 8);
+}
+
+inline int smooth_near(int p_spread) {
+	return std::max(p_spread / 2, 1);
+}
+
 // Flatten's change at a point, as fill / scrape only allow.
 inline float flatten_limit(float p_before, float p_after) {
 	switch (brush_options().flatten_mode) {

@@ -13,6 +13,9 @@ const Worlds := preload("res://scripts/menu/worlds.gd")
 const WorldSettings := preload("res://scripts/menu/world_settings.gd")
 const UiSkin := preload("res://scripts/ui/ui_skin.gd")
 const VR := preload("res://scripts/world/vr.gd")
+const Features := preload("res://scripts/features/features.gd")
+const Spawner := preload("res://scripts/objects/entities/spawner.gd")
+const RuleList := preload("res://scripts/menu/rule_list.gd")
 const GAME_SCENE := "res://scenes/game.tscn"
 
 var _screen: Control  # the one shown
@@ -284,7 +287,9 @@ func _show_editor(p_dir: String) -> void:
 	else:
 		_settings = Worlds.read_settings(p_dir)
 		_extras = WorldSettings.default_extras()
-		_extras.merge(Worlds.read_extras(p_dir), true)
+		var saved := Worlds.read_extras(p_dir)
+		WorldSettings.upgrade_extras(saved)  # (its trees and mushrooms switches: Features list entries)
+		_extras.merge(saved, true)
 		name_text = Worlds.read_info(p_dir).name
 	_rows.clear()
 
@@ -319,13 +324,28 @@ func _show_editor(p_dir: String) -> void:
 		scroll.name = group
 		scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 		tabs.add_child(scroll)
+		var holder := VBoxContainer.new()
+		holder.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		holder.add_theme_constant_override("separation", 12)
+		scroll.add_child(holder)
 		var grid := GridContainer.new()
 		grid.columns = 2
 		grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		grid.add_theme_constant_override("h_separation", 16)
 		grid.add_theme_constant_override("v_separation", 8)
-		scroll.add_child(grid)
+		holder.add_child(grid)
 		grids[group] = grid
+		if group == "Features":
+			_feature_list = RuleList.new()
+			holder.add_child(_feature_list)
+			_feature_list.setup("Add feature", "No features: the ground as it's generated. Pick one above and Add it.",
+					Features.kinds(), WorldSettings.FEATURE_FIELDS, _extras.features, Features.new_rule, _block_icon)
+			_feature_list.add_bar_button("Import feature...", "A density shape (.res: Ctrl+P on a selection or object saves one) as a feature for every world.", _import_feature)
+		elif group == "Entities":
+			_entity_list = RuleList.new()
+			holder.add_child(_entity_list)
+			_entity_list.setup("Add entity", "No entities spawn: only what you drop (G). Pick one above and Add it.",
+					Spawner.KINDS, WorldSettings.ENTITY_FIELDS, _extras.entities, Spawner.new_rule, _block_icon)
 	for entry in WorldSettings.SETTINGS:
 		_add_row(grids[entry.group], entry)
 	_refresh_rows()
@@ -348,6 +368,32 @@ func _show_editor(p_dir: String) -> void:
 
 
 var _tabs: TabContainer  # the editor's (a tab with nothing that applies is hidden)
+var _feature_list: RuleList
+var _entity_list: RuleList
+var _import_dialog: FileDialog
+
+
+## Import feature: a density shape file, copied in for every world (Features.import_shape()).
+func _import_feature() -> void:
+	if _import_dialog == null:
+		_import_dialog = FileDialog.new()
+		_import_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+		_import_dialog.access = FileDialog.ACCESS_FILESYSTEM
+		_import_dialog.filters = PackedStringArray(["*.res, *.tres ; Density shapes"])
+		_import_dialog.title = "Import a density shape as a feature"
+		_import_dialog.size = Vector2i(900, 600)
+		add_child(_import_dialog)
+		_import_dialog.file_selected.connect(func(path: String) -> void:
+			var error := []
+			var kind := Features.import_shape(path, error)
+			if kind.is_empty():
+				_tell(error[0] if not error.is_empty() else "Couldn't import that.")
+				return
+			if _feature_list != null and is_instance_valid(_feature_list):
+				_feature_list.set_kinds(Features.kinds(), kind)
+				_extras.features.append(Features.new_rule(kind))
+				_feature_list.set_rules(_extras.features))
+	_import_dialog.popup_centered()
 
 
 func _value(p_entry: Dictionary):
@@ -490,6 +536,8 @@ func _refresh_rows() -> void:
 		row[2].visible = shown
 	if _tabs != null and is_instance_valid(_tabs):
 		for i in _tabs.get_tab_count():
+			if _tabs.get_tab_control(i).name in WorldSettings.LIST_GROUPS:
+				continue  # (lists: always there)
 			var any := false
 			for row in _rows:
 				if row[0].group == _tabs.get_tab_control(i).name and row[1].visible:
@@ -536,6 +584,9 @@ func _reset_defaults() -> void:
 	_settings.seed = seed_value
 	WorldSettings.apply_kind_defaults(_settings, kind)
 	_extras = WorldSettings.default_extras()
+	if _feature_list != null:
+		_feature_list.set_rules(_extras.features)
+		_entity_list.set_rules(_extras.entities)
 	_reload_rows()
 
 

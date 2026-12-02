@@ -443,16 +443,33 @@ float sun_shadow(vec3 p, vec3 n, vec3 sun, float scale) {
 		return 0.0;
 	}
 	float t = 1.5 * scale;
+	float t_air = t; // the last point in the air
 	for (int i = 0; i < SHADOW_STEPS; i++) {
 		if (t > SHADOW_DISTANCE) {
 			break;
 		}
 		float s;
 		float far;
-		float d = density(start + sun * t, s, far);
+		vec3 q = start + sun * t;
+		float d = density(q, s, far);
 		if (d > 0.0 && t >= 3.0 * scale) {
-			return 0.0; // inside an occluder
+			// What it went into: sky (a sky block, a ceiling painted with
+			// it) lets the sun in, as if it were open above (MAT_SKY).
+			float a = t_air;
+			float b = t;
+			for (int k = 0; k < 4; k++) {
+				float m = 0.5 * (a + b);
+				float sm;
+				float fm;
+				if (density(start + sun * m, sm, fm) > 0.0) {
+					b = m;
+				} else {
+					a = m;
+				}
+			}
+			return abs(material_at(start + sun * (b + 0.3 * s)).x - 9.0) < 0.5 ? 1.0 : 0.0;
 		}
+		t_air = t;
 		// A minimum step growing with distance keeps rays from creeping along
 		// a surface until they run out of steps.
 		t += max(step_length(d, far, s), 0.1 * s + 0.01 * t);

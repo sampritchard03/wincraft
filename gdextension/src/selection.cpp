@@ -4,6 +4,8 @@
 // and turned into DensityShapes (a body, or a file).
 
 #include "sculpt_terrain.h"
+#include "parallel.h"
+#include "primitive.h"
 
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
@@ -569,40 +571,77 @@ bool SculptTerrain::begin_extrude() {
 	}
 	extrude_shape = selection_to_shape(false);
 	extrude_center = selection_center;
+	extrude_free = false;
 	grab_snapshot.clear(); // the grab's: an extrude rewrites from it the same way
 	grab_has_box = false;
 	return extrude_shape.is_valid();
 }
 
+bool SculptTerrain::begin_extrude_at(const Vector3 &p_center, double p_radius) {
+	if (!opened || p_radius <= 0.0) {
+		return false;
+	}
+	finish_gpu_edits();
+	extrude_shape.unref();
+	extrude_center = p_center;
+	extrude_radius = (float)p_radius;
+	extrude_free = true;
+	grab_snapshot.clear();
+	grab_has_box = false;
+	return true;
+}
+
 void SculptTerrain::end_extrude() {
+	extrude_free = false;
 	extrude_shape.unref();
 	grab_snapshot.clear();
 	grab_has_box = false;
 }
 
-void SculptTerrain::extrude(const Vector3 &p_direction, double p_distance, const Vector3 &p_center, double p_radius) {
+void SculptTerrain::extrude(const Vector3 &p_direction, double p_distance, const Vector3 &p_center, double p_radius, double p_rigidity) {
 	finish_gpu_edits();
-	ERR_FAIL_COND_MSG(extrude_shape.is_null(), "SculptTerrain.extrude(): call begin_extrude() first.");
+	ERR_FAIL_COND_MSG(extrude_shape.is_null() && !extrude_free, "SculptTerrain.extrude(): call begin_extrude() first.");
 	const Vector3 dir = p_direction.normalized();
 	const bool out = p_distance >= 0.0;
 	const float depth = std::abs((float)p_distance), C = DENSITY_CLAMP;
 	const float radius = (float)p_radius;
-	// How far the selection moves at a point of it: all the way, or with a
-	// radius, fading to nothing at its edge.
+	const float rigid = std::clamp((float)p_rigidity, 0.0f, 1.0f);
+	// Across the direction (a column's cross-section): a circle, or with the
+	// cube brush a square, in the plane square to it.
+	const Vector3 u = (std::abs(dir.y) < 0.9f ? Vector3(0, 1, 0) : Vector3(1, 0, 0)).cross(dir).normalized();
+	const Vector3 v = dir.cross(u);
+	const bool square = brush_options().shape == BRUSH_SHAPE_CUBE;
+	const int falloff_kind = brush_options().falloff == FALLOFF_SMOOTH ? FALLOFF_LINEAR : brush_options().falloff; // (smooth: a cone)
+	// How far a line of points along the direction moves: all the way, or
+	// with a radius, by how far it is from the middle across it (-1: not at all).
 	auto reach = [&](const Vector3 &q) {
 		if (radius <= 0.0f) {
 			return depth;
 		}
-		const float t = (q - p_center).length() / radius;
-		return t >= 1.0f ? -1.0f : depth * (1.0f - t * t * (3.0f - 2.0f * t));
+		const Vector3 d = q - p_center;
+		const float a = d.dot(u), b = d.dot(v);
+		const float t = (square ? std::max(std::abs(a), std::abs(b)) : std::sqrt(a * a + b * b)) / radius;
+		if (t >= 1.0f) {
+			return -1.0f;
+		}
+		return t <= rigid ? depth : depth * brush_falloff((t - rigid) / std::max(1.0f - rigid, 1e-4f), falloff_kind);
 	};
 	// The box of the sweep (and last time's, which goes back to how it was
 	// where this one no longer reaches).
-	Vector3i lo, hi, lo2, hi2;
-	shape_box(extrude_shape, Transform3D(Basis(), extrude_center), 1.0f, lo, hi);
-	shape_box(extrude_shape, Transform3D(Basis(), extrude_center + dir * (float)p_distance), 1.0f, lo2, hi2);
-	lo = lo.min(lo2);
-	hi = hi.max(hi2);
+	Vector3i lo, hi;
+	if (extrude_free) {
+		const float k = extrude_radius * (square ? 1.7321f : 1.0f) + C + 1.0f;
+		const Vector3 a = extrude_center.min(extrude_center + dir * (float)p_distance) - Vector3(k, k, k);
+		const Vector3 b = extrude_center.max(extrude_center + dir * (float)p_distance) + Vector3(k, k, k);
+		lo = Vector3i((int)std::floor(a.x), (int)std::floor(a.y), (int)std::floor(a.z));
+		hi = Vector3i((int)std::ceil(b.x), (int)std::ceil(b.y), (int)std::ceil(b.z));
+	} else {
+		Vector3i lo2, hi2;
+		shape_box(extrude_shape, Transform3D(Basis(), extrude_center), 1.0f, lo, hi);
+		shape_box(extrude_shape, Transform3D(Basis(), extrude_center + dir * (float)p_distance), 1.0f, lo2, hi2);
+		lo = lo.min(lo2);
+		hi = hi.max(hi2);
+	}
 	if (grab_has_box) {
 		lo = lo.min(grab_lo);
 		hi = hi.max(grab_hi);
@@ -615,52 +654,87 @@ void SculptTerrain::extrude(const Vector3 &p_direction, double p_distance, const
 	std::vector<float> before((size_t)n.x * n.y * n.z);
 	std::vector<MaterialId> materials_before(before.size());
 	world.read_points(rlo, rhi, before.data(), worker_count(), materials_before.data());
+	std::vector<float> snap;
+	std::vector<MaterialId> snap_materials;
+	read_snapshot(rlo, rhi, snap, snap_materials);
+	auto snap_at = [&](const Vector3 &q) {
+		const Vector3 c = q.clamp(Vector3(rlo), Vector3(rhi) - Vector3(1, 1, 1) * 0.001f);
+		const int x0 = (int)std::floor(c.x), y0 = (int)std::floor(c.y), z0 = (int)std::floor(c.z);
+		const float fx = c.x - x0, fy = c.y - y0, fz = c.z - z0;
+		auto s = [&](int dx, int dy, int dz) { return snap[index(std::min(x0 + dx, rhi.x), std::min(y0 + dy, rhi.y), std::min(z0 + dz, rhi.z))]; };
+		auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
+		return lerp(lerp(lerp(s(0, 0, 0), s(1, 0, 0), fx), lerp(s(0, 1, 0), s(1, 1, 0), fx), fy),
+				lerp(lerp(s(0, 0, 1), s(1, 0, 1), fx), lerp(s(0, 1, 1), s(1, 1, 1), fx), fy), fz);
+	};
+	// What sweeps (at a point where it was): the selection, or with none
+	// the ground's skin (SKIN deep) within the radius.
+	const float SKIN = 2.0f;
+	auto source = [&](const Vector3 &q) -> float {
+		if (!extrude_free) {
+			return (float)extrude_shape->get_density(q - extrude_center);
+		}
+		const float d = snap_at(q);
+		const Vector3 o = q - extrude_center;
+		const float a = o.dot(u), b = o.dot(v), along = o.dot(dir);
+		const float across = square ? std::max(std::abs(a), std::abs(b)) : std::sqrt(a * a + b * b);
+		const float within = std::min(extrude_radius - across, extrude_radius - std::abs(along));
+		return std::min({ d, SKIN - d, within });
+	};
+	auto source_material = [&](const Vector3 &q) -> MaterialId {
+		if (!extrude_free) {
+			return (MaterialId)extrude_shape->get_material_at(q - extrude_center);
+		}
+		const Vector3i i = Vector3i((int)std::lround(q.x), (int)std::lround(q.y), (int)std::lround(q.z)).clamp(rlo, rhi);
+		return snap_materials[index(i.x, i.y, i.z)];
+	};
 	std::vector<float> after = before;
 	std::vector<MaterialId> materials_after = materials_before;
-	std::vector<Vector3i> carved;
-	std::vector<Vector3i> added;
-	// The selection swept along the direction, half a voxel at a time, as far
-	// as reach() lets each part of it go: extruding adds that to the terrain;
-	// intruding sweeps it inwards and takes it away.
-	const int samples = (int)std::ceil(depth * 2.0f) + 1;
-	for (int z = lo.z; z <= hi.z; z++) {
+	std::vector<uint8_t> added(after.size(), 0), carved(after.size(), 0);
+	// The selection swept along the direction as far as reach() lets each
+	// line of it go: extruding adds that to the terrain; intruding sweeps it
+	// inwards and takes it away. Along each line, stepping as far as the
+	// distances allow (nothing solid can be nearer than the air says), and
+	// done once it's well inside (the repair works the rest out).
+	WorkerPool::get().run(hi.z - lo.z + 1, [&](int slice) {
+		const int z = lo.z + slice;
 		for (int y = lo.y; y <= hi.y; y++) {
 			for (int x = lo.x; x <= hi.x; x++) {
 				const Vector3 p((float)x, (float)y, (float)z);
 				const size_t i = index(x, y, z);
-				const float original = snapshot_point(x, y, z);
+				const float original = snap[i];
+				const float allowed = reach(p);
+				if (allowed < 0.0f || (!out && allowed <= 0.0f && radius > 0.0f)) {
+					after[i] = original;
+					materials_after[i] = snap_materials[i];
+					continue;
+				}
 				float swept = -C;
-				Vector3 from;
-				for (int k = 0; k < samples; k++) {
-					const float t = samples > 1 ? depth * k / (samples - 1) : 0.0f;
-					const Vector3 q = out ? p - dir * t : p + dir * t; // where in the selection it came from
-					const float allowed = reach(q + extrude_center - extrude_center);
-					if (allowed < 0.0f || t > allowed + 1e-4f || (!out && allowed <= 0.0f)) {
-						continue;
-					}
-					const float d = (float)extrude_shape->get_density(q - extrude_center);
+				Vector3 from = p;
+				for (float t = 0.0f;;) {
+					const Vector3 q = out ? p - dir * t : p + dir * t; // where in it this came from
+					const float d = source(q);
 					if (d > swept) {
 						swept = d;
-						from = q - extrude_center;
+						from = q;
 					}
+					if (swept >= 2.0f || t >= allowed) {
+						break;
+					}
+					t = std::min(allowed, t + std::max(0.5f, -d * 0.8f));
 				}
 				swept = std::clamp(swept, -C, C);
 				if (out) {
 					after[i] = std::max(original, swept);
-					materials_after[i] = swept > original && swept > -2.0f ? (MaterialId)extrude_shape->get_material_at(from) : snapshot_material(x, y, z);
-					if (swept > -0.5f) {
-						added.push_back(Vector3i(x, y, z));
-					}
+					materials_after[i] = swept > original && swept > -2.0f ? source_material(from) : snap_materials[i];
+					added[i] = swept > -0.5f;
 				} else {
 					after[i] = std::min(original, -swept);
-					materials_after[i] = snapshot_material(x, y, z);
-					if (swept > -1.0f) {
-						carved.push_back(Vector3i(x, y, z));
-					}
+					materials_after[i] = snap_materials[i];
+					carved[i] = swept > -1.0f;
 				}
 			}
 		}
-	}
+	});
 	std::vector<uint8_t> brushed(after.size(), 0);
 	for (size_t i = 0; i < after.size(); i++) {
 		brushed[i] = std::abs(after[i] - before[i]) > 1e-5f;
@@ -670,16 +744,80 @@ void SculptTerrain::extrude(const Vector3 &p_direction, double p_distance, const
 	grab_lo = lo;
 	grab_hi = hi;
 	grab_has_box = true;
-	for (const Vector3i &q : added) {
-		set_selected(q.x, q.y, q.z, true);
+	if (extrude_free) {
+		return; // (nothing was selected: nothing gets selected)
 	}
-	// Intruding: the new surface at the bottom of the hole joins the selection.
-	for (const Vector3i &q : carved) {
-		const float v = world.sample(Vector3(q));
-		if (v > -0.5f && v < 1.5f) {
-			set_selected(q.x, q.y, q.z, true);
+	for (int z = lo.z; z <= hi.z; z++) {
+		for (int y = lo.y; y <= hi.y; y++) {
+			for (int x = lo.x; x <= hi.x; x++) {
+				const size_t i = index(x, y, z);
+				if (added[i]) {
+					set_selected(x, y, z, true);
+				} else if (carved[i]) {
+					// Intruding: the new surface at the bottom of the hole joins the selection.
+					const float w = world.sample(Vector3((float)x, (float)y, (float)z));
+					if (w > -0.5f && w < 1.5f) {
+						set_selected(x, y, z, true);
+					}
+				}
+			}
 		}
 	}
+}
+
+void SculptTerrain::stamp_primitive(int p_kind, const Transform3D &p_transform, const Vector3 &p_size, double p_thickness, int p_material, bool p_carve) {
+	finish_gpu_edits();
+	ERR_FAIL_COND(!opened);
+	const float C = DENSITY_CLAMP;
+	const Vector3 half = p_size.abs() * 0.5f;
+	const float thickness = (float)p_thickness;
+	Transform3D placed = p_transform;
+	placed.basis.orthonormalize();
+	Vector3 a(1e30f, 1e30f, 1e30f), b(-1e30f, -1e30f, -1e30f);
+	for (int k = 0; k < 8; k++) {
+		const Vector3 corner = placed.xform(Vector3(k & 1 ? half.x : -half.x, k & 2 ? half.y : -half.y, k & 4 ? half.z : -half.z));
+		a = a.min(corner);
+		b = b.max(corner);
+	}
+	const float pad = C + 1.0f;
+	const Vector3i lo((int)std::floor(a.x - pad), (int)std::floor(a.y - pad), (int)std::floor(a.z - pad));
+	const Vector3i hi((int)std::ceil(b.x + pad), (int)std::ceil(b.y + pad), (int)std::ceil(b.z + pad));
+	const int margin = (int)std::ceil(C) + 1;
+	const Vector3i rlo = lo - Vector3i(margin, margin, margin), rhi = hi + Vector3i(margin, margin, margin);
+	const Vector3i n = rhi - rlo + Vector3i(1, 1, 1);
+	auto index = [&](int x, int y, int z) { return ((size_t)(z - rlo.z) * n.y + (y - rlo.y)) * n.x + (x - rlo.x); };
+	std::vector<float> before((size_t)n.x * n.y * n.z);
+	std::vector<MaterialId> materials_before(before.size());
+	world.read_points(rlo, rhi, before.data(), worker_count(), materials_before.data());
+	std::vector<float> after = before;
+	std::vector<MaterialId> materials_after = materials_before;
+	const Transform3D inverse = placed.affine_inverse();
+	const MaterialId material = (MaterialId)std::max(p_material, 0);
+	WorkerPool::get().run(hi.z - lo.z + 1, [&](int slice) {
+		const int z = lo.z + slice;
+		for (int y = lo.y; y <= hi.y; y++) {
+			for (int x = lo.x; x <= hi.x; x++) {
+				const Vector3 local = inverse.xform(Vector3((float)x, (float)y, (float)z));
+				const float d = std::clamp(primitive_shell(p_kind, local, half, thickness), -C, C);
+				const size_t i = index(x, y, z);
+				if (p_carve) {
+					after[i] = std::min(before[i], -d);
+				} else if (d > before[i]) {
+					// The union, the solid's material where it's the surface.
+					after[i] = d;
+					if (d > -2.0f) {
+						materials_after[i] = material;
+					}
+				}
+			}
+		}
+	});
+	std::vector<uint8_t> brushed(after.size(), 0);
+	for (size_t i = 0; i < after.size(); i++) {
+		brushed[i] = after[i] != before[i];
+	}
+	density_redistance(after, n);
+	commit_edit(lo, hi, rlo, n, before, after, brushed, false, materials_before, materials_after);
 }
 
 void SculptTerrain::carve_shape(const Ref<DensityShape> &p_model, const Transform3D &p_transform) {

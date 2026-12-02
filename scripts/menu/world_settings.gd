@@ -30,7 +30,9 @@ const KIND_NAMES := {ISLANDS: "Floating islands", TERRAIN: "Ground", CLOUDS: "Cl
 ## Ground and cloud lands (the kinds with a surface, sky and sea).
 const OPEN := [TERRAIN, CLOUDS]
 
-const GROUPS := ["World", "Shape", "Clouds", "Blocks", "Features", "Sky"]
+const GROUPS := ["World", "Shape", "Clouds", "Blocks", "Features", "Entities", "Sky"]
+## Tabs whose content is a list (rule_list.gd), not SETTINGS' rows: always shown.
+const LIST_GROUPS := ["Features", "Entities"]
 
 const SETTINGS := [
 	# --- World
@@ -46,6 +48,9 @@ const SETTINGS := [
 	{"key": "gravity", "store": "extra", "group": "World", "label": "Gravity", "kind": "float", "min": 20.0, "max": 300.0, "step": 5.0, "default": 120.0,
 		"tip": "How fast you and everything else falls (voxels per second squared)."},
 
+	# --- Shape: every world
+	{"key": "world_scale", "store": "gen", "group": "Shape", "label": "World scale", "kind": "float", "min": 0.25, "max": 8.0, "step": 0.05, "default": 1.0,
+		"tip": "Everything below that's a length (hills, caves, clouds, islands, sea level, features) times this: 2 is the same world twice as big. Raise the height limit with it, or tall worlds are squashed to fit."},
 	# --- Shape: ground worlds
 	{"key": "terrain_height", "store": "gen", "group": "Shape", "label": "Height of hills", "kind": "float", "min": 1.0, "max": 400.0, "step": 1.0, "default": 80.0, "only": ["world_type", TERRAIN]},
 	{"key": "terrain_scale", "store": "gen", "group": "Shape", "label": "Width of hills", "kind": "float", "min": 16.0, "max": 2000.0, "step": 1.0, "default": 200.0, "only": ["world_type", TERRAIN],
@@ -123,15 +128,6 @@ const SETTINGS := [
 		"tip": "Ground steeper than this is the cliff block (90: none)."},
 	{"key": "cliff_material", "store": "gen", "group": "Blocks", "label": "Cliffs: block", "kind": "block", "default": 2, "only": ["world_type", TERRAIN]},
 
-	# --- Features (features.gd)
-	{"key": "trees", "store": "extra", "group": "Features", "label": "Trees", "kind": "bool", "default": false},
-	{"key": "tree_amount", "store": "extra", "group": "Features", "label": "Trees: how many", "kind": "float", "min": 0.05, "max": 8.0, "step": 0.05, "default": 1.6, "only": ["trees", true],
-		"tip": "Tries for one in each 64 x 64 voxels of ground."},
-	{"key": "tree_size", "store": "extra", "group": "Features", "label": "Trees: size", "kind": "float", "min": 0.25, "max": 6.0, "step": 0.05, "default": 1.0, "only": ["trees", true]},
-	{"key": "mushrooms", "store": "extra", "group": "Features", "label": "Mushrooms", "kind": "bool", "default": false},
-	{"key": "mushroom_amount", "store": "extra", "group": "Features", "label": "Mushrooms: how many", "kind": "float", "min": 0.05, "max": 8.0, "step": 0.05, "default": 1.5, "only": ["mushrooms", true]},
-	{"key": "mushroom_size", "store": "extra", "group": "Features", "label": "Mushrooms: size", "kind": "float", "min": 0.25, "max": 8.0, "step": 0.05, "default": 1.0, "only": ["mushrooms", true]},
-
 	# --- Sky (terrain.gdshader)
 	{"key": "sky_color", "store": "extra", "group": "Sky", "label": "Sky", "kind": "color", "default": Color(0.45, 0.62, 0.88)},
 	{"key": "horizon_color", "store": "extra", "group": "Sky", "label": "Horizon and haze", "kind": "color", "default": Color(0.78, 0.84, 0.9)},
@@ -142,6 +138,80 @@ const SETTINGS := [
 	{"key": "water_tint", "store": "extra", "group": "Sky", "label": "Water", "kind": "color", "default": Color(0.24, 0.42, 0.86), "only": ["world_type", OPEN]},
 	{"key": "water_clarity", "store": "extra", "group": "Sky", "label": "Water clarity", "kind": "float", "min": 0.5, "max": 40.0, "step": 0.5, "default": 7.0, "only": ["world_type", OPEN]},
 ]
+
+
+## The Features tab (features.gd): a list of features, each a kind (a
+## built-in one or an imported shape: Features.kinds()) and these. Lengths
+## are times the world's scale.
+const FEATURE_FIELDS := [
+	{"key": "per_region", "label": "How many", "kind": "float", "min": 0.01, "max": 16.0, "step": 0.01,
+		"tip": "Tries for one in each 64 x 64 voxels of ground, on average (tries that land where it can't go come to nothing)."},
+	{"key": "size", "label": "Size", "kind": "float", "min": 0.1, "max": 8.0, "step": 0.05, "tip": "Times its own size."},
+	{"key": "placement", "label": "Where", "kind": "enum",
+		"options": [["On the ground (open to the sky)", 0], ["On cave floors (with a roof over it)", 1], ["Hanging from ceilings", 2], ["Floating in the air", 3]]},
+	{"key": "float_min", "label": "Floating: lowest over the ground", "kind": "float", "min": 0.0, "max": 600.0, "step": 1.0, "only": ["placement", 3]},
+	{"key": "float_max", "label": "Floating: highest over the ground", "kind": "float", "min": 0.0, "max": 600.0, "step": 1.0, "only": ["placement", 3]},
+	{"key": "grows_on", "label": "On blocks", "kind": "blocks", "tip": "Only on these blocks (none ticked: any)."},
+	{"key": "max_slope", "label": "Steepest ground (degrees)", "kind": "float", "min": 0.0, "max": 90.0, "step": 1.0},
+	{"key": "min_height", "label": "Only above height", "kind": "float", "min": -2048.0, "max": 2048.0, "step": 1.0},
+	{"key": "max_height", "label": "Only below height", "kind": "float", "min": -2048.0, "max": 2048.0, "step": 1.0},
+	{"key": "patchiness", "label": "Patchiness", "kind": "float", "min": 0.0, "max": 1.0, "step": 0.01,
+		"tip": "0: spread evenly; 1: only in patches, with none between (more in the patches: the same count overall)."},
+	{"key": "patch_size", "label": "Patches: size", "kind": "float", "min": 16.0, "max": 4096.0, "step": 1.0, "only": ["patchiness", "positive"]},
+	{"key": "spacing", "label": "Space around it", "kind": "float", "min": 0.0, "max": 200.0, "step": 0.5,
+		"tip": "Voxels kept clear of other features."},
+	{"key": "sink", "label": "Sunk into the ground", "kind": "float", "min": 0.0, "max": 20.0, "step": 0.25, "tip": "Voxels (times its size)."},
+	{"key": "follow_slope", "label": "Leans with the ground", "kind": "float", "min": 0.0, "max": 1.0, "step": 0.05, "tip": "0: straight up; 1: square to the slope."},
+	{"key": "random_turn", "label": "Turned any way", "kind": "bool"},
+]
+
+## The Entities tab (spawner.gd): creatures that turn up around you, each a
+## kind (Spawner.KINDS) and these.
+const ENTITY_FIELDS := [
+	{"key": "max_nearby", "label": "How many around you", "kind": "int", "min": 0, "max": 40, "step": 1,
+		"tip": "No more spawn while this many of them are within reach (twice the spawn distance)."},
+	{"key": "rate", "label": "Spawns a minute", "kind": "float", "min": 0.0, "max": 120.0, "step": 0.5, "tip": "Tries a minute, while there are fewer than that."},
+	{"key": "group_min", "label": "Group: fewest", "kind": "int", "min": 1, "max": 12, "step": 1},
+	{"key": "group_max", "label": "Group: most", "kind": "int", "min": 1, "max": 12, "step": 1},
+	{"key": "placement", "label": "Where", "kind": "enum",
+		"options": [["On the ground (open to the sky)", 0], ["In caves (with a roof over it)", 1], ["Anywhere on the ground", 2]]},
+	{"key": "spawns_on", "label": "On blocks", "kind": "blocks", "tip": "Only on these blocks (none ticked: any)."},
+	{"key": "max_slope", "label": "Steepest ground (degrees)", "kind": "float", "min": 0.0, "max": 90.0, "step": 1.0},
+	{"key": "min_height", "label": "Only above height", "kind": "float", "min": -2048.0, "max": 2048.0, "step": 1.0},
+	{"key": "max_height", "label": "Only below height", "kind": "float", "min": -2048.0, "max": 2048.0, "step": 1.0},
+	{"key": "patchiness", "label": "Patchiness", "kind": "float", "min": 0.0, "max": 1.0, "step": 0.01,
+		"tip": "0: anywhere; 1: only in patches of the world (the same patches every time)."},
+	{"key": "patch_size", "label": "Patches: size", "kind": "float", "min": 16.0, "max": 4096.0, "step": 1.0, "only": ["patchiness", "positive"]},
+	{"key": "min_distance", "label": "Spawn distance: nearest", "kind": "float", "min": 8.0, "max": 400.0, "step": 1.0},
+	{"key": "max_distance", "label": "Spawn distance: farthest", "kind": "float", "min": 8.0, "max": 600.0, "step": 1.0},
+]
+
+
+## Worlds from before the Features and Entities lists: their "trees" and
+## "mushrooms" switches as list entries (the same features, in the same
+## places). Changes p_extras.
+static func upgrade_extras(p_extras: Dictionary) -> void:
+	if not p_extras.has("features"):
+		var list := []
+		for old in [["trees", "tree_amount", "tree_size", "tree"], ["mushrooms", "mushroom_amount", "mushroom_size", "mushroom"]]:
+			if bool(p_extras.get(old[0], false)):
+				var rule: Dictionary = load("res://scripts/features/features.gd").new_rule(old[3])
+				rule.per_region = float(p_extras.get(old[1], rule.per_region))
+				rule.size = float(p_extras.get(old[2], 1.0))
+				list.append(rule)
+		p_extras["features"] = list
+	if not p_extras.has("entities"):
+		p_extras["entities"] = []
+
+
+## Whether a list entry's field applies (its "only").
+static func field_applies(p_field: Dictionary, p_rule: Dictionary) -> bool:
+	if not p_field.has("only"):
+		return true
+	var v = p_rule.get(p_field.only[0])
+	if p_field.only[1] is String and p_field.only[1] == "positive":
+		return float(v) > 0.0
+	return v == p_field.only[1]
 
 
 ## Whether an entry applies, given the values (p_value: entry -> its value).
@@ -203,6 +273,8 @@ static func default_extras() -> Dictionary:
 	for entry in SETTINGS:
 		if entry.store == "extra":
 			d[entry.key] = entry.default
+	d["features"] = []
+	d["entities"] = []
 	return d
 
 
@@ -211,7 +283,7 @@ static func default_extras() -> Dictionary:
 static func surprise(p_settings: Dictionary, p_extras: Dictionary, p_rng: RandomNumberGenerator) -> void:
 	var blocks := SculptTerrain.get_material_names().size()
 	for entry in SETTINGS:
-		if entry.get("create_only", false) or entry.key == "world_type":
+		if entry.get("create_only", false) or entry.key in ["world_type", "world_scale"]:
 			continue
 		var target: Dictionary = p_settings if entry.store == "gen" else p_extras
 		match entry.kind:

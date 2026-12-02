@@ -58,6 +58,10 @@ enum BlockMaterial : MaterialId {
 	MAT_COBBLESTONE,
 	MAT_CLOTH,
 	MAT_SPONGE,
+	MAT_STAR, // glows, and lights what's round it (more the more of it: SculptTerrain's glow lights)
+	MAT_SKY, // shows the sky, as if looking through the world
+	MAT_CHIGGIN,
+	MAT_FLESH,
 	MATERIAL_COUNT,
 };
 extern const char *const MATERIAL_NAMES[MATERIAL_COUNT];
@@ -72,9 +76,10 @@ inline MaterialId color_material(int p_red, int p_green, int p_blue) {
 }
 
 // The texture layer the GPU gets for a block (unknown ids show as stone for
-// now). Under 128: the GPU's byte keeps its top bit for colors.
+// now). Under 16: the shaders tell apart that many (material_at()), and
+// the GPU's byte keeps its top bit for colors.
 inline uint8_t render_layer(MaterialId p_material) {
-	return p_material < MATERIAL_COUNT && p_material < 128 ? (uint8_t)p_material : (uint8_t)MAT_STONE;
+	return p_material < MATERIAL_COUNT && p_material < 16 ? (uint8_t)p_material : (uint8_t)MAT_STONE;
 }
 
 // What the GPU gets for a point's material, two bytes: a block's texture
@@ -89,6 +94,27 @@ inline void render_bytes(MaterialId p_material, uint8_t *r_bytes) {
 		r_bytes[1] = 0;
 	}
 }
+
+// A lump of star (MAT_STAR) as one light: where (its middle), its color
+// (linear, 0..1), and its weight: its volume, in cubic voxels.
+struct GlowPatch {
+	Vector3 position;
+	Vector3 color;
+	float weight = 0.0f;
+};
+// Sums points into a GlowPatch.
+struct GlowSum {
+	Vector3 position, color;
+	float weight = 0.0f;
+	void add(const Vector3 &p_position, const Vector3 &p_color, float p_weight) {
+		position += p_position * p_weight;
+		color += p_color * p_weight;
+		weight += p_weight;
+	}
+	GlowPatch patch(float p_scale = 1.0f) const {
+		return weight > 0.0f ? GlowPatch{ position / weight, color / weight, weight * p_scale } : GlowPatch();
+	}
+};
 
 struct Vector3iHash {
 	size_t operator()(const Vector3i &v) const {
@@ -193,6 +219,11 @@ struct IslandSettings {
 	float cavern_size = 220.0f; // how big the caverns are
 	float cavern_openness = 0.45f; // how much of the rock is hollow (0..1)
 	float cavern_stretch = 0.6f; // their height for their width (< 1: low and wide)
+	// Everything above that's a length (heights, widths, depths, sizes, sea
+	// level, islands) times this: 2 is the same world twice as big. Saved
+	// as given; VoxelWorld::configure() multiplies them (get_settings() is
+	// the world as generated, get_base_settings() as saved).
+	float world_scale = 1.0f;
 
 	// Peak and dip of the ground about 6, in terrain heights (the default
 	// shape's exactly as before).
@@ -326,6 +357,18 @@ struct FeatureDef {
 	float scale_min = 1.0f, scale_max = 1.0f;
 	float spacing = 0.0f; // from other features of its region
 	uint32_t world_types = ~0u; // bit per WorldType
+	int placement = 0; // FeaturePlacement
+	float min_height = -1e9f, max_height = 1e9f; // only where it stands between these heights (y)
+	float float_min = 8.0f, float_max = 40.0f; // FEATURE_FLOATING: voxels above the ground
+	float patchiness = 0.0f; // 0: even everywhere .. 1: only in patches (noise), none between
+	float patch_size = 256.0f; // voxels across the patches
+};
+// Where a feature goes. (Lengths in FeatureDef are times world_scale.)
+enum FeaturePlacement {
+	FEATURE_GROUND, // on the top of the ground, open to the sky
+	FEATURE_CAVE_FLOOR, // on floors with something over them (caves, under islands' overhangs)
+	FEATURE_CEILING, // hanging from the undersides of things (cave roofs, islands' bottoms)
+	FEATURE_FLOATING, // in the air, float_min to float_max over the ground
 };
 
 // A world of fixed size that wraps around in x and z (a torus: walking
@@ -364,6 +407,8 @@ public:
 	// Sets the generator; open() may replace it with the saved one.
 	void configure(const IslandSettings &p_settings);
 	const IslandSettings &get_settings() const { return settings; }
+	// As given to configure() (lengths not yet times world_scale): what's saved.
+	const IslandSettings &get_base_settings() const { return base_settings; }
 	// Generates the whole world, then opens the edits saved in directory
 	// p_dir (creating it if new; empty = don't save). Returns false if the
 	// save can't be used (the world is still generated, unsaved).
@@ -442,6 +487,9 @@ public:
 	bool is_change_tracking() const { return track_changes; }
 	void set_changes_suppressed(bool p_on) { suppress_changes = p_on; }
 	void take_changes(std::vector<ChangedChunk> &r_changes);
+	// The chunks (wrapped) update_mips() has been called on since the last
+	// call: edited (SculptTerrain looks at them again for star).
+	void take_updated(std::vector<Vector3i> &r_chunks);
 
 	// Full-detail density / material at a point.
 	int8_t point(int x, int y, int z) const;
@@ -550,7 +598,8 @@ private:
 		float depth = 0; // from the top down to the tip
 	};
 
-	IslandSettings settings;
+	IslandSettings settings; // as generated (lengths times world_scale)
+	IslandSettings base_settings; // as saved
 	uint32_t settings_version = 0; // changes with every configure() and set_features() (see generate's cache)
 
 	// --- Features (see FeatureDef) ---
@@ -578,10 +627,15 @@ private:
 	mutable std::unordered_map<Vector3i, std::unique_ptr<FeatureRegion>, Vector3iHash> feature_regions;
 	// A region's features, planned the first time it's asked for (any thread).
 	const FeatureRegion &feature_region(const Vector3i &p_key) const;
+	void update_feature_reach(); // (under feature_lock)
 	void plan_features(const Vector3i &p_key, FeatureRegion &r_region) const;
 	// Where the ground is at a column (x, z wrapped), the highest within
 	// [p_bottom, p_top]: its point, normal and material. False if none.
 	bool find_ground(float p_x, float p_z, float p_top, float p_bottom, Vector3 &r_point, Vector3 &r_normal, MaterialId &r_material) const;
+	// From (x, p_y, z), in the air, straight up (p_dir 1) or down (-1) at
+	// most p_reach voxels to the first solid: its point, normal and
+	// material. False if p_y is in the solid or none is that near.
+	bool find_surface(float p_x, float p_y, float p_z, int p_dir, float p_reach, Vector3 &r_point, Vector3 &r_normal, MaterialId &r_material) const;
 	// Calls p_visit(instance, shift) for each feature whose box meets [p_lo,
 	// p_hi] (world coordinates; shift: what to take off a point there to
 	// put it in the instance's frame).
@@ -651,6 +705,8 @@ private:
 	mutable std::vector<Chunk> chunks; // every chunk of the world (chunk_index()); loaded on demand
 	bool track_changes = false;
 	bool suppress_changes = false;
+	std::mutex updated_lock; // update_mips() runs on workers side by side
+	std::vector<Vector3i> updated_chunks;
 	std::unordered_map<Vector3i, ChangedChunk, Vector3iHash> changes; // see take_changes()
 	struct RegionIndex {
 		int version = 0;

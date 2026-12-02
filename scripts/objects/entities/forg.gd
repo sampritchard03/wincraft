@@ -110,7 +110,7 @@ func _launch(p_facing: Vector3, p_angle: float) -> void:
 		apply_central_impulse(mass * (p_facing * leap_speed + Vector3.UP * leap_speed))
 	else:
 		linear_velocity.y += hop_up
-		angular_velocity.y += clampf(p_angle * 3.0, -6.0, 6.0)
+		angular_velocity.y += clampf(p_angle * 1.0, -6.0, 6.0)
 	jumping = true
 	air_time = air_delay  # (in the air from now: it plays jump at once)
 	restart(JUMP)

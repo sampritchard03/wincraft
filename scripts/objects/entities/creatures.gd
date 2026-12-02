@@ -61,6 +61,8 @@ func to_save() -> Dictionary:
 			"spin": body.angular_velocity,
 			"frozen": frozen,
 		}
+		if body.get_meta("spawned", false):
+			entry["spawned"] = true  # (spawner.gd: goes again when you're far)
 		entry.merge(own_entry(body))
 		list.append(entry)
 	list.append_array(loaded_creatures)  # (not made yet: kept)
@@ -91,6 +93,8 @@ func restore_loaded(p_player: Vector3) -> void:
 		body.linear_velocity = entry.get("velocity", Vector3.ZERO)
 		body.angular_velocity = entry.get("spin", Vector3.ZERO)
 		body.freeze = entry.get("frozen", false)
+		if entry.get("spawned", false):
+			body.set_meta("spawned", true)
 		restore_own(body, entry)
 
 

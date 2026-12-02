@@ -14,6 +14,12 @@ render_mode unshaded, cull_disabled, depth_draw_always, shadows_disabled;
 
 #include "res://shaders/terrain_common.gdshaderinc"
 #include "res://shaders/terrain_shadow.gdshaderinc"
+#include "res://shaders/glow_lights.gdshaderinc"
+
+// Blocks drawn their own way (voxel_world.h's BlockMaterial).
+const int MAT_STAR = 8; // glows (and lights what's round it: glow_lights.gdshaderinc)
+const int MAT_SKY = 9; // shows the sky, as if the world weren't there
+const float STAR_SELF = 1.3; // how bright star shows by itself
 
 // The march pass's results (see terrain_prepass.gdshader, decode_hit()).
 uniform sampler2D prepass_texture : filter_nearest;
@@ -48,6 +54,11 @@ uniform float ambient_strength : hint_range(0.0, 1.0) = 0.45;
 // Off (J in the game, for painting): no sun shadows or ambient occlusion,
 // so colours read as they are.
 uniform bool shadows_on = true;
+// The graphics settings' (N, Graphics; world.gd): each of them on its own
+// (shadows_on, J, turns all of them off).
+uniform bool sun_shadows_on = true;
+uniform bool ao_on = true;
+uniform bool star_shadows_on = true;
 
 // The selection (SculptTerrain.select_*()): a mask over its bounding box,
 // a texel per selection_cell points from selection_origin, layer = z.
@@ -99,6 +110,9 @@ float ambient_occlusion(vec3 p, vec3 n, float scale) {
 	for (int i = 1; i <= 3; i++) {
 		float h = float(i) * 1.5 * scale;
 		float d = density_only(p + n * h);
+		if (d > 0.0 && abs(material_at(p + n * h).x - float(MAT_SKY)) < 0.5) {
+			d = -h; // sky lets the sky's light through
+		}
 		occlusion += weight * nearby(d) * clamp(h + d, 0.0, h) / h; // how much closer the surface is than h
 		weight *= 0.6;
 	}
@@ -132,6 +146,53 @@ vec3 block_albedo(vec3 p_position, vec3 n, int block, float p_footprint) {
 		c += w.z * textureLod(block_textures, vec3(-p.x * sign(n.z), -p.y, layer), lod).rgb;
 	}
 	return c;
+}
+
+// How much of star light i reaches p (1 all .. 0 none): a ray to the light
+// through the terrain, soft at the edges of what's in the way (how near the
+// ray passes to it, over how far along it is). Star and sky let the light
+// through; it stops short of the light's own lump (its radius, w of its
+// colour).
+const int STAR_SHADOW_STEPS = 32;
+float star_visibility(vec3 p, int i, float scale) {
+	vec3 to = glow_lights[i].xyz - p;
+	float length_to = length(to);
+	vec3 dir = to / max(length_to, 0.001);
+	float end = length_to - glow_light_colors[i].w - 1.0;
+	float lit = 1.0;
+	float t = 1.5 * scale;
+	for (int k = 0; k < STAR_SHADOW_STEPS && t < end; k++) {
+		vec3 q = p + dir * t;
+		float s;
+		float far;
+		float d = density(q, s, far);
+		if (d > 0.0) {
+			float m = material_at(q).x;
+			if (abs(m - float(MAT_STAR)) >= 0.5 && abs(m - float(MAT_SKY)) >= 0.5) {
+				return 0.0;
+			}
+			t += max(d * 0.6, 0.5 * s);
+			continue;
+		}
+		if (t >= 3.0 * scale) {
+			lit = min(lit, 6.0 * -d / t);
+		}
+		t += max(step_length(d, far, s), 0.25 * s + 0.02 * t);
+	}
+	return clamp(lit, 0.0, 1.0);
+}
+
+// The star light on a surface at p facing n, with shadows.
+vec3 glow_light_shadowed(vec3 p, vec3 n, float scale) {
+	vec3 sum = vec3(0.0);
+	vec3 start = p + n * 0.5 * scale;
+	for (int i = 0; i < glow_light_count; i++) {
+		vec3 light = glow_light_one(i, p, n);
+		if (max(light.r, max(light.g, light.b)) > 0.003) {
+			sum += light * star_visibility(start, i, scale);
+		}
+	}
+	return sum;
 }
 
 // The topmost ground's height at a column position, interpolated between
@@ -332,10 +393,21 @@ void fragment() {
 			albedo = srgb_to_linear(material.yzw); // (block textures arrive linear: source_color)
 		}
 
-		if ((selection_on && grid < 0 && sphere < 0 && selected_at(p, n)) || (part >= 0 && grid_part[part].w > 0.5)) {
+		int block = material.x >= 0.0 ? int(material.x + 0.5) : -1;
+		bool selected = (selection_on && grid < 0 && sphere < 0 && selected_at(p, n)) || (part >= 0 && grid_part[part].w > 0.5);
+		if (selected) {
 			// Tinted, with a slow pulse so it reads as a selection, not paint.
 			albedo = mix(albedo, selection_tint, 0.45 + 0.12 * sin(TIME * 4.0));
 		}
+		if (block == MAT_SKY) {
+			// A window on the sky: what's past it is never seen, and no haze
+			// (the sky has none).
+			color = sky(rd, sun);
+			if (selected) {
+				color = mix(color, selection_tint, 0.45 + 0.12 * sin(TIME * 4.0));
+			}
+			t_seen = -1.0;
+		} else {
 		float diffuse = max(dot(n, sun), 0.0);
 		// Sun shadows fade out far away: there islands are only a few coarse
 		// texels across, and their self-shadowing is noise (haze is taking
@@ -344,14 +416,19 @@ void fragment() {
 		// when the clipmap grew, and every pixel paid for a shadow ray.
 		float shadow_fade = smoothstep(300.0, 700.0, t);
 		float shadow = 0.0;
-		if (!shadows_on) {
+		if (!shadows_on || !sun_shadows_on) {
 			shadow = 1.0;
 		} else if (diffuse > 0.0) {
 			shadow = shadow_fade < 1.0 ? mix(sun_map_on ? sun_map_shadow(p, n, sun, scale) : sun_shadow(p, n, sun, scale), 1.0, shadow_fade) : 1.0;
 		}
-		float ao = shadows_on ? ambient_occlusion(p, n, scale) * body_occlusion(p, n, sphere, grid) : 1.0;
+		float ao = shadows_on && ao_on ? ambient_occlusion(p, n, scale) * body_occlusion(p, n, sphere, grid) : 1.0;
 		vec3 sky_light = mix(horizon_color * 0.5, sky_color, 0.5 + 0.5 * n.y) * ambient_strength;
-		color = albedo * (sun_color * diffuse * shadow + sky_light * ao);
+		vec3 glow_light = glow_light_count > 0 ? (shadows_on && star_shadows_on ? glow_light_shadowed(p, n, scale) : glow_light_at(p, n)) : vec3(0.0);
+		color = albedo * (sun_color * diffuse * shadow + sky_light * ao + glow_light);
+		if (block == MAT_STAR) {
+			color += albedo * STAR_SELF; // lit by itself, in shade or by night
+		}
+		}
 
 		// (Multiview: VIEW_MATRIX is the centre camera's, and each eye's
 		// PROJECTION_MATRIX takes it from there.)

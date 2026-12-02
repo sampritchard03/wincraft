@@ -131,7 +131,7 @@ layout(push_constant, std430) uniform Params {
 } p;
 
 const float DENSITY_CLAMP = 127.0 / 16.0;
-const uint MAT_GRASS = 0u, MAT_DIRT = 1u, MAT_STONE = 2u, MAT_SAND = 3u, MATERIAL_COUNT = 8u;
+const uint MAT_GRASS = 0u, MAT_DIRT = 1u, MAT_STONE = 2u, MAT_SAND = 3u, MATERIAL_COUNT = 12u;
 const int PERLIN = 512, CAVES = 1024;
 // voxel_world.cpp's terrain constants.
 // (The rest are per world: the settings.)
@@ -743,7 +743,7 @@ uvec2 render_bytes(uint m) {
 	if ((m & 0x8000u) != 0u) {
 		return uvec2(0x80u | ((m >> 8) & 0x7Fu), m & 0xFFu);
 	}
-	return uvec2(m < MATERIAL_COUNT && m < 128u ? m : MAT_STONE, 0u);
+	return uvec2(m < MATERIAL_COUNT && m < 16u ? m : MAT_STONE, 0u);
 }
 
 // A column's ground height and slope, and the same before the terraces

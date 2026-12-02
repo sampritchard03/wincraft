@@ -7,9 +7,11 @@ extends RefCounted
 ##     with parts gets a skeleton, a bone a part (at its pivot, the mesh's
 ##     part bound to it), and the animations that moved its joints, as
 ##     bone animations.
-##   - An entity's model (entity.gd) is saved as it is now: its meshes with
-##     what's been sculpted and painted, its skeleton and animations, in its
-##     own units.
+##   - An entity's model (entity.gd) is saved as it is now: its meshes as
+##     sculpted (its vertices shared as the file had them, its own vertex
+##     colours), its skeleton and animations, in its own units. Its face
+##     paint (colours and blocks) goes in a file beside it
+##     (<name>_paint.res, model_paint.gd), put back on when it's loaded.
 ##
 ## A loaded .glb (load_glb()) is the scene Godot makes of it, as an
 ## imported one would be.
@@ -144,11 +146,19 @@ static func _bake(p_animation: Animation, p_shape: DensityShape) -> Animation:
 
 
 ## An entity's model as it is now (its sculpted meshes, skeleton and
-## animations), a copy to save: under a root of its own, scaled by
-## p_scale (its entity's model_scale), so it comes back as big as it was.
-static func scene_from_model(p_model: Node3D, p_scale := 1.0) -> Node3D:
-	var copy := p_model.duplicate() as Node3D
-	copy.transform = Transform3D(Basis.from_scale(Vector3.ONE * p_scale), Vector3.ZERO)
+## animations), a copy to save: under a root of its own, scaled by its
+## model_scale, so it comes back as big as it was.
+static func scene_from_model(p_body: DensityBody3D) -> Node3D:
+	var model: Node3D = p_body.model_root
+	var copy := model.duplicate() as Node3D
+	copy.transform = Transform3D(Basis.from_scale(Vector3.ONE * p_body.model_scale), Vector3.ZERO)
+	# Each mesh as the file has it, sculpted (not as drawn: SculptMesh).
+	var instances: Array = p_body.get_mesh_instances()
+	var models: Array = p_body.get_mesh_models()
+	for k in mini(instances.size(), models.size()):
+		var twin := copy.get_node_or_null(model.get_path_to(instances[k])) as MeshInstance3D
+		if twin != null:
+			twin.mesh = models[k].make_export_mesh()
 	for mesh: MeshInstance3D in copy.find_children("*", "MeshInstance3D", true, false):
 		mesh.material_override = null
 		if mesh.mesh != null:

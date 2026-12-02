@@ -199,7 +199,7 @@ func _second_label() -> String:
 		return "Freeze"
 	if t == Tool.GEOMETRY or t == Tool.SELECT_GEOMETRY:
 		return "Remove"
-	if t == Tool.BOX:
+	if t == Tool.SHAPE:
 		return "Cancel" if world.box_dragging else ""
 	if t == Tool.SELECT_BOX:
 		return "Cancel" if world.box_dragging else "Deselect"

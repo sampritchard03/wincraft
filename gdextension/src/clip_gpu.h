@@ -111,6 +111,7 @@ public:
 		float blend = 0.0f, layer = 0.0f, clay_depth = 0.0f, pinch_k = 0.0f;
 		Vector3 plane_point, plane_normal, surface_normal, stroke_direction;
 		Vector3i clone_shift;
+		int spread = 1; // Smooth: averages with the points this far away
 		bool redistance = true;
 	};
 	// A new stroke: each point's value as the stroke found it (Layer) is

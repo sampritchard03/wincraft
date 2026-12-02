@@ -15,7 +15,7 @@
 using namespace godot;
 
 const char *const godot::MATERIAL_NAMES[MATERIAL_COUNT] = {
-	"grass", "dirt", "stone", "sand", "wood", "cobblestone", "cloth", "sponge",
+	"grass", "dirt", "stone", "sand", "wood", "cobblestone", "cloth", "sponge", "star", "sky", "chiggin", "flesh"
 };
 
 namespace {
@@ -193,12 +193,36 @@ void VoxelWorld::configure(const IslandSettings &p_settings) {
 	const float depth_factor = s.terrain_version >= 2 ? s.shape_dip() + s.sea_depth : s.shape_dip(); // see terrain_bottom()
 	s.terrain_height = std::clamp(s.terrain_height, 1.0f, std::max(std::min((half - 16.0f) / 2.9f, (half - s.cave_depth - 10.0f) / depth_factor), 1.0f));
 	s.terrain_scale = std::clamp(s.terrain_scale, 16.0f, 8192.0f);
+	s.world_scale = std::clamp(s.world_scale, 0.25f, 16.0f);
+	base_settings = s;
+	if (s.world_scale != 1.0f) {
+		// Every length times the scale, then what depends on them (fitting
+		// in the cells, the height limits) again.
+		const float k = s.world_scale;
+		for (float *length : { &s.terrain_height, &s.terrain_scale, &s.sea_level, &s.min_radius, &s.max_radius, &s.detail,
+					 &s.soil_depth, &s.shore_height, &s.band_height, &s.cave_depth, &s.cave_size, &s.overhang, &s.overhang_size,
+					 &s.terrace_height, &s.warp_amount, &s.warp_size, &s.cloud_altitude, &s.cloud_layer_gap, &s.cloud_thickness,
+					 &s.cloud_size, &s.cloud_puffiness, &s.cloud_puff_size, &s.cavern_size }) {
+			*length *= k;
+		}
+		s.detail_frequency /= k;
+		s.cell_size = power_of_two((int)std::lround(s.cell_size * k), 32, std::min(s.world_size, s.world_height));
+		margin = s.detail + 4.0f;
+		const float scaled_room = s.cell_size * 0.5f - margin - s.detail - 1.0f;
+		s.max_radius = std::clamp(s.max_radius, 1.0f, std::max(scaled_room, 1.0f));
+		s.min_radius = std::clamp(s.min_radius, 1.0f, s.max_radius);
+		s.cave_depth = std::clamp(s.cave_depth, 10.0f, std::max(half - 60.0f, 10.0f));
+		s.cloud_altitude = std::clamp(s.cloud_altitude, -half + 32.0f, half - 32.0f);
+		const float scaled_depth = s.terrain_version >= 2 ? s.shape_dip() + s.sea_depth : s.shape_dip();
+		s.terrain_height = std::clamp(s.terrain_height, 1.0f, std::max(std::min((half - 16.0f) / 2.9f, (half - s.cave_depth - 10.0f) / scaled_depth), 1.0f));
+	}
 	noise.set_seed((uint64_t)s.seed);
 	perlin.set_seed((uint64_t)s.seed);
 	perlin_caves.set_seed((uint64_t)s.seed * 0x2545F4914F6CDD1Dull + 7);
 	settings_version++;
 	std::unique_lock<std::shared_mutex> lock(feature_lock);
 	feature_regions.clear(); // (planned from the old settings)
+	update_feature_reach();
 }
 
 bool VoxelWorld::island_in_cell(const Vector3i &p_cell, Island &r_island) const {
@@ -1247,18 +1271,24 @@ void VoxelWorld::set_features(std::vector<FeatureShape> &&p_shapes, std::vector<
 	feature_shapes = std::move(p_shapes);
 	feature_defs = std::move(p_defs);
 	feature_regions.clear();
+	update_feature_reach();
+	settings_version++;
+}
+
+void VoxelWorld::update_feature_reach() {
+	// (Features are as big as the world: world_scale.)
+	const float k = settings.world_scale;
 	feature_reach = 0.0f;
 	feature_reach_xz = 0.0f;
 	for (const FeatureDef &def : feature_defs) {
-		for (int k : def.shapes) {
-			const FeatureShape &shape = feature_shapes[k];
-			const float reach = (shape.reach + def.sink) * def.scale_max + 1.0f;
+		for (int i : def.shapes) {
+			const FeatureShape &shape = feature_shapes[i];
+			const float reach = (shape.reach + def.sink) * def.scale_max * k + 1.0f;
 			feature_reach = std::max(feature_reach, reach);
 			// (Leaning with the ground, its height swings sideways.)
-			feature_reach_xz = std::max(feature_reach_xz, def.follow_slope > 0.0f ? reach : shape.reach_xz * def.scale_max + 1.0f);
+			feature_reach_xz = std::max(feature_reach_xz, def.follow_slope > 0.0f ? reach : shape.reach_xz * def.scale_max * k + 1.0f);
 		}
 	}
-	settings_version++;
 }
 
 const VoxelWorld::FeatureRegion &VoxelWorld::feature_region(const Vector3i &p_key) const {
@@ -1304,57 +1334,119 @@ const VoxelWorld::FeatureRegion &VoxelWorld::feature_region(const Vector3i &p_ke
 }
 
 void VoxelWorld::plan_features(const Vector3i &p_key, FeatureRegion &r_region) const {
-	if (settings.world_type == WORLD_CAVES) {
-		return; // (no tops to grow on)
-	}
-	// Ground and clouds worlds: square regions over the whole world.
+	// Ground, clouds and caves worlds: square regions over the whole world;
+	// islands worlds: each island (its cell).
 	const bool terrain = settings.world_type != WORLD_ISLANDS;
 	Island island;
 	if (!terrain && !island_in_cell(p_key, island)) {
 		return;
 	}
+	const float k = settings.world_scale;
 	const float G = (float)FEATURE_REGION;
 	const float area = terrain ? G * G : (float)Math_PI * island.radius * island.radius;
+	// The heights a column of it reaches (where tries look).
+	float top, bottom;
+	if (!terrain) {
+		top = island.centre.y + settings.detail + 3.0f;
+		bottom = island.centre.y - island.depth;
+	} else if (settings.world_type == WORLD_CLOUDS) {
+		top = settings.clouds_top();
+		bottom = settings.clouds_bottom();
+	} else if (settings.world_type == WORLD_CAVES) {
+		top = (float)y_max() - 2.0f;
+		bottom = (float)y_min() + 2.0f;
+	} else {
+		top = terrain_top();
+		bottom = terrain_bottom() - settings.cave_depth;
+	}
+	auto density = [&](float px, float py, float pz) {
+		return generate_ground(wrap_xz((int)std::floor(px)), (int)std::floor(py), wrap_xz((int)std::floor(pz)), settings.octaves, DENSITY_CLAMP, 1, nullptr);
+	};
 	std::vector<Vector3> taken; // where this region's features stand
 	for (const FeatureDef &def : feature_defs) {
 		if (!(def.world_types & (1u << settings.world_type)) || def.shapes.empty()) {
 			continue;
 		}
+		const bool open = def.placement == FEATURE_GROUND || def.placement == FEATURE_FLOATING;
+		if (open && settings.world_type == WORLD_CAVES) {
+			continue; // (no tops to grow on)
+		}
 		uint64_t state = (uint64_t)settings.seed * 0x9E3779B97F4A7C15ull ^ def.id_hash ^ (uint64_t)(uint32_t)p_key.x * 0xD6E8FEB86659FD93ull ^
 				(uint64_t)(uint32_t)p_key.y * 0xC2B2AE3D27D4EB4Full ^ (uint64_t)(uint32_t)p_key.z * 0x165667B19E3779F9ull;
 		auto random = [&state]() { return (float)(mix64(state) >> 40) / (float)(1 << 24); };
-		const float expected = def.per_region * area / (G * G);
+		// Patches keep about half their tries: more tries, so the count's
+		// the same on average.
+		const float patchiness = std::clamp(def.patchiness, 0.0f, 1.0f);
+		const float expected = def.per_region * area / (G * G * k * k) / (1.0f - 0.5f * patchiness);
 		const int tries = (int)expected + (random() < expected - std::floor(expected) ? 1 : 0);
+		const float lo_y = std::max(def.min_height * k, bottom), hi_y = std::min(def.max_height * k, top);
 		for (int t = 0; t < tries; t++) {
 			// (All drawn every time, so one spot failing leaves the rest where they were.)
 			const float u = random(), v = random(), turn = random(), size = random(), pick = random();
-			float x, z, top, bottom;
+			// (Only drawn for what uses them: worlds from before keep their features where they were.)
+			const float keep = patchiness > 0.0f ? random() : 0.0f;
+			const float lift = def.placement == FEATURE_FLOATING ? random() : 0.0f;
+			uint64_t search = state ^ 0xA0761D6478BD642Full; // (its own, for the heights tried)
+			float x, z;
 			if (terrain) {
 				x = (p_key.x + u) * G;
 				z = (p_key.z + v) * G;
-				top = settings.world_type == WORLD_CLOUDS ? settings.clouds_top() : terrain_top();
-				bottom = settings.world_type == WORLD_CLOUDS ? settings.clouds_bottom() : terrain_bottom();
 			} else {
 				const float r = island.radius * 0.95f * std::sqrt(u), a = v * (float)Math_TAU;
 				x = island.centre.x + r * std::cos(a);
 				z = island.centre.z + r * std::sin(a);
-				top = island.centre.y + settings.detail + 3.0f;
-				bottom = island.centre.y - island.depth;
+			}
+			if (patchiness > 0.0f) {
+				// A noise over the ground (its own for each feature): kept
+				// where it's high, more of it the less patchy.
+				const float offset = (float)(def.id_hash & 0xffff);
+				const float n = tiled_noise(perlin, x + offset * 7.13f, offset, z - offset * 3.71f, std::max(def.patch_size * k, 16.0f), 1.0f);
+				const float a = std::clamp((n + 0.2f) / 0.4f, 0.0f, 1.0f);
+				if (keep >= 1.0f - patchiness + patchiness * a * a * (3.0f - 2.0f * a)) {
+					continue;
+				}
 			}
 			Vector3 ground, normal;
-			MaterialId material;
-			if (!find_ground(x, z, top, bottom, ground, normal, material) || normal.y < def.min_up) {
+			MaterialId material = MAT_STONE;
+			bool found = false;
+			if (open) {
+				found = find_ground(x, z, top, bottom, ground, normal, material);
+			} else if (lo_y < hi_y) {
+				// Caves: a few heights in the range, the first in the air
+				// (and for floors, with something over it).
+				for (int attempt = 0; attempt < 6 && !found; attempt++) {
+					const float y = lo_y + (hi_y - lo_y) * ((float)(mix64(search) >> 40) / (float)(1 << 24));
+					if (def.placement == FEATURE_CEILING) {
+						found = find_surface(x, y, z, 1, 160.0f * k, ground, normal, material);
+					} else if (find_surface(x, y, z, -1, 160.0f * k, ground, normal, material)) {
+						Vector3 roof, roof_normal;
+						MaterialId roof_material;
+						found = find_surface(x, y, z, 1, 1024.0f, roof, roof_normal, roof_material);
+					}
+				}
+			}
+			if (!found || ground.y < def.min_height * k || ground.y > def.max_height * k) {
+				continue;
+			}
+			if ((def.placement == FEATURE_CEILING ? -normal.y : normal.y) < def.min_up) {
 				continue;
 			}
 			if (!def.grows_on.empty() && std::find(def.grows_on.begin(), def.grows_on.end(), material) == def.grows_on.end()) {
 				continue;
 			}
-			if (terrain && settings.has_water() && ground.y < settings.sea_level + 1.0f) {
+			if (open && terrain && settings.has_water() && ground.y < settings.sea_level + 1.0f) {
 				continue; // (under the sea)
+			}
+			if (def.placement == FEATURE_FLOATING) {
+				ground.y += (def.float_min + (def.float_max - def.float_min) * lift) * k;
+				if (ground.y > hi_y + def.float_max * k || density(ground.x, ground.y, ground.z) > -2.0f) {
+					continue; // (inside something)
+				}
+				normal = Vector3(0, 1, 0);
 			}
 			bool crowded = false;
 			for (const Vector3 &other : taken) {
-				crowded = crowded || other.distance_to(ground) < def.spacing;
+				crowded = crowded || other.distance_to(ground) < def.spacing * k;
 			}
 			if (crowded) {
 				continue;
@@ -1362,20 +1454,27 @@ void VoxelWorld::plan_features(const Vector3i &p_key, FeatureRegion &r_region) c
 			FeatureInstance instance;
 			instance.shape = def.shapes[std::min((int)(pick * def.shapes.size()), (int)def.shapes.size() - 1)];
 			const FeatureShape &shape = feature_shapes[instance.shape];
-			instance.scale = def.scale_min + (def.scale_max - def.scale_min) * size;
-			const Vector3 up = Vector3(0, 1, 0).slerp(normal, std::clamp(def.follow_slope, 0.0f, 1.0f)).normalized();
-			Basis basis = up.is_equal_approx(Vector3(0, 1, 0)) ? Basis() : Basis(Quaternion(Vector3(0, 1, 0), up));
+			instance.scale = (def.scale_min + (def.scale_max - def.scale_min) * size) * k;
+			// Its +y away from what it stands on (down from a ceiling).
+			const Vector3 straight = def.placement == FEATURE_CEILING ? Vector3(0, -1, 0) : Vector3(0, 1, 0);
+			const Vector3 up = straight.slerp(normal, std::clamp(def.follow_slope, 0.0f, 1.0f)).normalized();
+			Basis basis;
+			if (up.y < -0.999f) {
+				basis = Basis(Vector3(1, 0, 0), (float)Math_PI);
+			} else if (!up.is_equal_approx(Vector3(0, 1, 0))) {
+				basis = Basis(Quaternion(Vector3(0, 1, 0), up));
+			}
 			if (def.random_turn) {
 				basis = basis * Basis(Vector3(0, 1, 0), turn * (float)Math_TAU);
 			}
 			basis = basis * Basis::from_scale(Vector3(1, 1, 1) * instance.scale);
-			instance.origin = ground - up * def.sink * instance.scale;
+			instance.origin = ground - (def.placement == FEATURE_FLOATING ? Vector3() : up * def.sink * instance.scale);
 			instance.to_local = basis.inverse();
 			instance.lo = Vector3(1e30f, 1e30f, 1e30f);
 			instance.hi = -instance.lo;
 			const Vector3 extent = Vector3(shape.size - Vector3i(1, 1, 1)) * shape.voxel_size;
-			for (int k = 0; k < 8; k++) {
-				const Vector3 corner = shape.origin + Vector3(k & 1 ? extent.x : 0.0f, k & 2 ? extent.y : 0.0f, k & 4 ? extent.z : 0.0f);
+			for (int c = 0; c < 8; c++) {
+				const Vector3 corner = shape.origin + Vector3(c & 1 ? extent.x : 0.0f, c & 2 ? extent.y : 0.0f, c & 4 ? extent.z : 0.0f);
 				const Vector3 at = instance.origin + basis.xform(corner);
 				instance.lo = instance.lo.min(at);
 				instance.hi = instance.hi.max(at);
@@ -1386,6 +1485,55 @@ void VoxelWorld::plan_features(const Vector3i &p_key, FeatureRegion &r_region) c
 			taken.push_back(ground);
 		}
 	}
+}
+
+bool VoxelWorld::find_surface(float p_x, float p_y, float p_z, int p_dir, float p_reach, Vector3 &r_point, Vector3 &r_normal, MaterialId &r_material) const {
+	const int x = wrap_xz((int)std::floor(p_x)), z = wrap_xz((int)std::floor(p_z));
+	auto density = [&](int py, MaterialId *r_m) {
+		return generate_ground(x, py, z, settings.octaves, DENSITY_CLAMP, 1, r_m);
+	};
+	int y = (int)std::floor(p_y);
+	float here = density(y, nullptr);
+	if (here > 0.0f) {
+		return false;
+	}
+	const int end = y + p_dir * (int)p_reach;
+	while (p_dir > 0 ? y < end : y > end) {
+		if (y + p_dir < y_min() || y + p_dir >= y_max()) {
+			return false;
+		}
+		const int step = std::max((int)(-here * 0.9f), 1);
+		int next = y + p_dir * step;
+		MaterialId m;
+		float there = density(next, &m);
+		if (there > 0.0f) {
+			// Solid: one voxel at a time back from where it was in the air.
+			int air = y;
+			float air_d = here;
+			for (int yy = y + p_dir; p_dir > 0 ? yy <= next : yy >= next; yy += p_dir) {
+				const float d = density(yy, &m);
+				if (d > 0.0f) {
+					next = yy;
+					there = d;
+					break;
+				}
+				air = yy;
+				air_d = d;
+			}
+			r_point = Vector3(p_x, (float)next - (float)p_dir * there / (there - air_d), p_z);
+			r_material = m;
+			const int yy = next;
+			const Vector3 grad(generate_ground(wrap_xz(x + 1), yy, z, settings.octaves, DENSITY_CLAMP, 1, nullptr) - generate_ground(wrap_xz(x - 1), yy, z, settings.octaves, DENSITY_CLAMP, 1, nullptr),
+					density(yy + 1, nullptr) - density(yy - 1, nullptr),
+					generate_ground(x, yy, wrap_xz(z + 1), settings.octaves, DENSITY_CLAMP, 1, nullptr) - generate_ground(x, yy, wrap_xz(z - 1), settings.octaves, DENSITY_CLAMP, 1, nullptr));
+			r_normal = grad.length_squared() > 1e-8f ? -grad.normalized() : Vector3(0, (float)-p_dir, 0);
+			(void)air;
+			return true;
+		}
+		y = next;
+		here = there;
+	}
+	return false;
 }
 
 bool VoxelWorld::find_ground(float p_x, float p_z, float p_top, float p_bottom, Vector3 &r_point, Vector3 &r_normal, MaterialId &r_material) const {
@@ -2083,10 +2231,20 @@ VoxelWorld::ChunkData VoxelWorld::edit_chunk(const Vector3i &p_chunk) {
 	return { chunk->full.data(), chunk->full_materials.data() };
 }
 
+void VoxelWorld::take_updated(std::vector<Vector3i> &r_chunks) {
+	std::lock_guard<std::mutex> lock(updated_lock);
+	r_chunks.swap(updated_chunks);
+	updated_chunks.clear();
+}
+
 void VoxelWorld::update_mips(const Vector3i &p_chunk) {
 	Chunk *chunk = chunk_at(p_chunk);
 	if (chunk == nullptr || !chunk->edited || !chunk->loaded) {
 		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(updated_lock);
+		updated_chunks.push_back(wrap_chunk(p_chunk));
 	}
 	if (!chunk->uniform()) {
 		// Fold back to one value if the edit left it all alike.
@@ -2194,15 +2352,16 @@ void for_each_tuning_float(F p_visit) {
 	p_visit("cavern_size", &IslandSettings::cavern_size);
 	p_visit("cavern_openness", &IslandSettings::cavern_openness);
 	p_visit("cavern_stretch", &IslandSettings::cavern_stretch);
+	p_visit("world_scale", &IslandSettings::world_scale);
 }
 } // namespace
 
 void VoxelWorld::write_tuning(const Ref<ConfigFile> &p_config) const {
 	for_each_tuning([&](const char *p_key, int IslandSettings::*p_field) {
-		p_config->set_value("generation", p_key, settings.*p_field);
+		p_config->set_value("generation", p_key, base_settings.*p_field);
 	});
 	for_each_tuning_float([&](const char *p_key, float IslandSettings::*p_field) {
-		p_config->set_value("generation", p_key, settings.*p_field);
+		p_config->set_value("generation", p_key, base_settings.*p_field);
 	});
 }
 
@@ -2236,22 +2395,22 @@ bool VoxelWorld::write_settings() {
 	config.instantiate();
 	config->set_value("world", "format", SETTINGS_FORMAT);
 	static const char *TYPE_NAMES[] = { "islands", "terrain", "clouds", "caves" };
-	config->set_value("world", "type", TYPE_NAMES[std::clamp(settings.world_type, 0, 3)]);
-	config->set_value("world", "seed", settings.seed);
-	config->set_value("world", "size", settings.world_size);
-	config->set_value("world", "height", settings.world_height);
-	config->set_value("terrain", "height", settings.terrain_height);
-	config->set_value("terrain", "scale", settings.terrain_scale);
-	config->set_value("terrain", "caves", settings.caves);
-	config->set_value("terrain", "sea_level", settings.sea_level);
-	config->set_value("terrain", "version", settings.terrain_version);
-	config->set_value("islands", "cell_size", settings.cell_size);
-	config->set_value("islands", "island_chance", settings.island_chance);
-	config->set_value("islands", "min_radius", settings.min_radius);
-	config->set_value("islands", "max_radius", settings.max_radius);
-	config->set_value("islands", "detail", settings.detail);
-	config->set_value("islands", "detail_frequency", settings.detail_frequency);
-	config->set_value("islands", "octaves", settings.octaves);
+	config->set_value("world", "type", TYPE_NAMES[std::clamp(base_settings.world_type, 0, 3)]);
+	config->set_value("world", "seed", base_settings.seed);
+	config->set_value("world", "size", base_settings.world_size);
+	config->set_value("world", "height", base_settings.world_height);
+	config->set_value("terrain", "height", base_settings.terrain_height);
+	config->set_value("terrain", "scale", base_settings.terrain_scale);
+	config->set_value("terrain", "caves", base_settings.caves);
+	config->set_value("terrain", "sea_level", base_settings.sea_level);
+	config->set_value("terrain", "version", base_settings.terrain_version);
+	config->set_value("islands", "cell_size", base_settings.cell_size);
+	config->set_value("islands", "island_chance", base_settings.island_chance);
+	config->set_value("islands", "min_radius", base_settings.min_radius);
+	config->set_value("islands", "max_radius", base_settings.max_radius);
+	config->set_value("islands", "detail", base_settings.detail);
+	config->set_value("islands", "detail_frequency", base_settings.detail_frequency);
+	config->set_value("islands", "octaves", base_settings.octaves);
 	write_tuning(config);
 	const String path = dir.path_join("world.cfg");
 	if (config->save(path + String(".tmp")) != OK || DirAccess::rename_absolute(path + String(".tmp"), path) != OK) {

@@ -46,7 +46,7 @@ struct GpuDab {
 	float plane_normal[4]; // w: blend
 	float surface_normal[4]; // w: layer
 	float stroke_direction[4]; // w: clay depth
-	float extra[4]; // x: pinch
+	float extra[4]; // x: pinch, y: smooth's spread
 	uint32_t ids[4]; // x: the dab's serial (tiles it brushed hold it)
 };
 static_assert(sizeof(GpuDab) == 208, "std430 layout");
@@ -146,6 +146,26 @@ float falloff(float t, int f) {
 		return 1.0;
 	}
 	return 1.0 - t * t * (3.0 - 2.0 * t);
+}
+// The stroke's start value at a point (as Layer has it), and between points.
+float start_at(ivec3 w) {
+	return float(int((imageLoad(stroke_image, wrap3(w)).r >> 16) & 255u) - 128) / 16.0;
+}
+float start_sample(vec3 q) {
+	ivec3 i0 = ivec3(floor(q));
+	vec3 f = q - vec3(i0);
+	float x00 = mix(start_at(i0), start_at(i0 + ivec3(1, 0, 0)), f.x);
+	float x10 = mix(start_at(i0 + ivec3(0, 1, 0)), start_at(i0 + ivec3(1, 1, 0)), f.x);
+	float x01 = mix(start_at(i0 + ivec3(0, 0, 1)), start_at(i0 + ivec3(1, 0, 1)), f.x);
+	float x11 = mix(start_at(i0 + ivec3(0, 1, 1)), start_at(i0 + ivec3(1, 1, 1)), f.x);
+	return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+}
+// Grab: how far (0..1) the material at d - delta * s (from the centre) has
+// moved, less s: its roots are where what lands on d came from.
+float grab_h(vec3 d, vec3 delta, float s, float r, int f, bool cube) {
+	vec3 e = d - delta * s;
+	float dist = cube ? max(abs(e.x), max(abs(e.y), abs(e.z))) : length(e);
+	return falloff(dist / r, f) - s;
 }
 float sample_before(vec3 q) {
 	ivec3 lo = D.rlo.xyz, hi = D.rlo.xyz + D.rn.xyz - 1;
@@ -320,10 +340,11 @@ void main() {
 				}
 			} else if (mode == 2) { // Smooth
 				float sum = v;
+				int h = max(int(D.extra.y), 1), g = max(h / 2, 1);
 				for (int k = 0; k < 6; k++) {
-					sum += value(w + SIDES[k]);
+					sum += value(w + SIDES[k] * h) + value(w + SIDES[k] * g);
 				}
-				a = clamp(v + (sum / 7.0 - v) * clamp(s * weight, -0.5, 1.0), -C, C);
+				a = clamp(v + (sum / 13.0 - v) * clamp(s * weight, -0.5, 1.0), -C, C);
 			} else if (mode == 3) { // Flatten
 				float target = clamp(-dot(pos - D.plane_point.xyz, D.plane_normal.xyz), -C, C);
 				float moved = clamp(v + (target - v) * clamp(s * weight, -0.5, 1.0), -C, C);
@@ -363,6 +384,58 @@ void main() {
 						m = uint(material);
 					}
 				}
+			} else if (mode == 12) { // Clay (round)
+				if (weight > 0.0) {
+					float target = clamp(D.stroke_direction.w - dot(d, D.surface_normal.xyz), -C, C);
+					float moved = v + (target - v) * min(abs(s) * weight, 1.0);
+					a = s >= 0.0 ? max(v, moved) : min(v, moved);
+					if (material >= 0 && a > v + 1e-4 && a > -2.0) {
+						m = uint(material);
+					}
+				}
+			} else if (mode == 13) { // Grab (SculptTerrain::warp(), as there)
+				vec3 delta = D.plane_normal.xyz;
+				float dd = dot(delta, delta);
+				float tt = dd > 0.0 ? clamp(dot(d, delta) / dd, 0.0, 1.0) : 0.0;
+				bool cube = D.rn.w == 1;
+				float cull = cube ? r * 1.7321 : r;
+				vec3 off = d - delta * tt;
+				float best = -INF;
+				vec3 from = pos;
+				bool moved = false;
+				if (dot(off, off) < cull * cull) {
+					float s0 = 0.0, h0 = grab_h(d, delta, 0.0, r, f, cube);
+					if (h0 <= 0.0) {
+						best = start_at(w);
+					}
+					for (int k = 1; k <= 12; k++) {
+						float s1 = float(k) / 12.0, h1 = grab_h(d, delta, s1, r, f, cube);
+						if ((h0 > 0.0) != (h1 > 0.0)) {
+							float ga = s0, gb = s1;
+							for (int it = 0; it < 8; it++) {
+								float gm = (ga + gb) * 0.5;
+								if ((grab_h(d, delta, gm, r, f, cube) > 0.0) == (h0 > 0.0)) {
+									ga = gm;
+								} else {
+									gb = gm;
+								}
+							}
+							vec3 q = pos - delta * ((ga + gb) * 0.5);
+							float sv = start_sample(q);
+							if (sv > best) {
+								best = sv;
+								from = q;
+							}
+							moved = true;
+						}
+						s0 = s1;
+						h0 = h1;
+					}
+				}
+				a = clamp(moved ? best : start_at(w), -C, C);
+				if (moved) {
+					m = material_of(texel(ivec3(round(from))));
+				}
 			} else if (mode == 9) { // Clone
 				if (weight > 0.0) {
 					vec4 source = texel(w + D.clone.xyz);
@@ -375,7 +448,7 @@ void main() {
 			}
 			// Ground raised where there was air: the material of the ground
 			// next to it nearest the surface.
-			bool grows = mode == 2 || mode == 3 || mode == 5 || mode == 7 || (mode == 8 && material < 0);
+			bool grows = mode == 2 || mode == 3 || mode == 5 || mode == 7 || ((mode == 8 || mode == 12) && material < 0);
 			if (grows && v <= 0.0 && a > 0.0) {
 				float best = INF;
 				for (int k = 0; k < 6; k++) {
@@ -626,6 +699,7 @@ void ClipGpu::prepare_dabs(std::vector<Vector3i> &r_touched, std::vector<uint8_t
 		g.surface_normal[3] = d.layer;
 		g.stroke_direction[3] = d.clay_depth;
 		g.extra[0] = d.pinch_k;
+		g.extra[1] = (float)d.spread;
 		g.ids[0] = ++dab_serial;
 		results += (int64_t)n.x * n.y * n.z;
 		snap_count += (int64_t)dab_snaps[k].size();

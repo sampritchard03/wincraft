@@ -17,6 +17,8 @@ extends "res://scripts/objects/entities/entity.gd"
 ## with no keys), its bone (or part) named "head" turns now and then to look
 ## about.
 ##
+## Frozen (the physics gun, or held to sculpt), it holds its pose.
+##
 ## Far off (or behind the camera) the tree is advanced less often, by the
 ## time since; far enough away, not at all (it holds its pose). Moving a
 ## joint costs next to nothing (the parts' grids don't change), so this is
@@ -262,6 +264,9 @@ func _process(delta: float) -> void:
 		animator.stop()  # (the tree plays them: both at once fight over the joints)
 	if tree == null or not tree.active:
 		return
+	if freeze:
+		anim_pending = 0.0
+		return  # (frozen: it holds its pose, as it holds still)
 	if animator.get_animation_library("") != tree_library if animator.has_animation_library("") else tree_library != null:
 		_build_tree()  # (its kind's animations were swapped for new ones)
 	# Far off (or behind the camera) it's posed less often, by the time
