@@ -89,6 +89,10 @@ public:
 	// colours within p_threshold of its colour) with p_color, or with block
 	// p_layer (>= 0; p_color its average). Returns how many faces changed.
 	int fill(const Vector3 &p_center, double p_threshold, const Color &p_color, double p_opacity, double p_scatter, int p_seed, int p_layer);
+	// The paint of the face nearest p_point (posed): a block's material id
+	// (its render layer), else its colour's (SculptTerrain::color_to_material()),
+	// and how far that face is (r_distance). -1: no faces.
+	int material_near(const Vector3 &p_point, float &r_distance);
 	void begin_grab();
 	// Grab (p_grab: each delta from where the grab began, centres there) or
 	// snake hook (a step: centres where it is now).
@@ -175,6 +179,15 @@ private:
 	// Layer: where the points were when the stroke began.
 	std::vector<Vector3> layer_rest;
 	uint32_t layer_serial = 0xffffffffu;
+	// Paint, as the terrain's: within a stroke going over a face again
+	// doesn't build past the opacity (each face blends from its colour when
+	// the stroke reached it, by the most the brush has covered it).
+	std::vector<uint8_t> paint_cover;
+	std::vector<Color> paint_from;
+	uint32_t paint_serial = 0xffffffffu;
+	// A face's paint colour (p_color linear), varied by p_scatter as the
+	// terrain varies a point's (SculptTerrain::scatter_color(), in sRGB).
+	static Color scatter_face(const Color &p_color, double p_scatter, int p_face, int p_seed);
 
 	void build_topology();
 	// Rest normals again for the points p_points touch (and their neighbours).

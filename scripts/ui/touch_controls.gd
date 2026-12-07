@@ -445,7 +445,7 @@ const MENU := [
 	["Color picker", KEY_C], ["Brush settings", KEY_N], ["Blocky mode", KEY_B], ["Pick material", MOUSE_BUTTON_MIDDLE],
 	["Symmetry here", KEY_E], ["No symmetry", KEY_Q], ["Mirror / radial", KEY_Z], ["Radial +", KEY_EQUAL, false, false, true],
 	["Radial -", KEY_MINUS, false, false, true], ["Selection to object", KEY_P], ["Copy", KEY_C, false, true], ["Paste", KEY_V, false, true],
-	["Throw ball", KEY_F, false, false, true], ["Drop creature", KEY_G], ["Frog / chiggin", KEY_G, true], ["Remove object", KEY_X],
+	["Throw ball", KEY_F, false, false, true], ["Drop creature", KEY_G], ["Next creature", KEY_G, true], ["Remove object", KEY_X], ["Rest pose (gun)", KEY_U],
 	["Walk / fly / orbit", KEY_V], ["Grow", KEY_K, false, false, true], ["Shrink", KEY_L, false, false, true],
 	["Respawn", KEY_BACKSLASH],
 ]
@@ -509,7 +509,7 @@ const REWORD := [
 	["Shift+Enter", "Shift + Confirm"], ["Enter", "Confirm"], ["Backspace", "Clear"], ["LMB", "Use"], ["RMB", "the second button"],
 	["the other button", "the second button"], ["Alt", "Invert"], ["wheel", "pinch"], ["N: ", "Menu > Brush settings: "],
 	["; N: brush settings", ""], ["T switches", "tap its button to switch"], ["(V switches)", "(Menu > Walk / fly / orbit)"],
-	["Shift+G switches", "Menu > Frog / chiggin"],
+	["Shift+G switches", "Menu > Next creature"],
 ]
 
 func reword(p_hint: String) -> String:

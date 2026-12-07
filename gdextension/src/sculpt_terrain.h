@@ -208,6 +208,7 @@ public:
 	// Material of the ground at (or right next to) a position, e.g. where a
 	// raycast hit; -1 if there is no solid ground there.
 	int get_block_material(const Vector3 &p_pos);
+	Dictionary measure_solid(const Vector3 &p_center, double p_radius);
 
 	// Color painting, like a paint program's brush: lays p_color over the
 	// surface skin within p_radius with p_opacity (0..1), fully inside
@@ -271,6 +272,8 @@ public:
 	int get_redo_count() const { return (int)redo_stack.size(); }
 	// First point where a ray enters the solid, or null.
 	Variant raycast(const Vector3 &p_from, const Vector3 &p_dir, double p_max_distance);
+	// How far from p the nearest edited chunk is (p_reach if none that near): raycast()'s long steps stop short of it.
+	double edited_clearance(const Vector3 &p, double p_reach) const;
 	// Interpolated density at a position (> 0 = solid), in voxels.
 	double get_density(const Vector3 &p_pos);
 	// The same, but the actual distance to the surface (> 0 inside) when
@@ -322,6 +325,12 @@ public:
 	double get_brush_layer_height() const { return brush_options().layer_height; }
 	void set_brush_clone_offset(const Vector3 &p_value) { brush_options().clone_offset = p_value; }
 	Vector3 get_brush_clone_offset() const { return brush_options().clone_offset; }
+	void set_brush_shape_with_material(bool p_value) { brush_options().shape_with_material = p_value; }
+	bool get_brush_shape_with_material() const { return brush_options().shape_with_material; }
+	void set_brush_keep_materials(bool p_value) { brush_options().keep_materials = p_value; }
+	bool get_brush_keep_materials() const { return brush_options().keep_materials; }
+	void set_brush_material(int p_value) { brush_options().material = std::clamp(p_value, -1, 0xFFFF); }
+	int get_brush_material() const { return brush_options().material; }
 	void set_brush_stroke_direction(const Vector3 &p_value) { brush_options().stroke_direction = p_value; }
 	Vector3 get_brush_stroke_direction() const { return brush_options().stroke_direction; }
 	// The middle of the top of the island nearest p_near (within a few
@@ -350,6 +359,15 @@ public:
 	// (get_density() / get_normal()) and with each other. No meshes: a body's
 	// shape is spheres, and drawn ones are drawn by `material`'s raymarch,
 	// the MAX_BODY_SPHERES nearest the camera (see update_view()).
+	// How far star light reaches, times (1: a 4^3 lump lights ~30 voxels
+	// round it): world.gd ties it to the player's size, so star lights a
+	// room the player's size whatever that is. Star is looked for this much
+	// farther away too.
+	void set_glow_scale(double p_value) {
+		glow_scale = (float)std::clamp(p_value, 0.1, 32.0);
+		glow_frames = 1000; // (looked for again)
+	}
+	double get_glow_scale() const { return glow_scale; }
 	void set_gravity(double p_value) { gravity = p_value; }
 	double get_gravity() const { return gravity; }
 	void set_physics_enabled(bool p_value) { physics_enabled = p_value; }
@@ -436,6 +454,14 @@ public:
 	// Lengths are times the world's world_scale.
 	// Call before open_world() (every player must give the same ones).
 	void set_features(const Array &p_features);
+	// Biomes: each the settings (get_world_settings() keys) it changes from
+	// the world's own. Call before open_world(), like set_features().
+	void set_biomes(const Array &p_biomes);
+	// The biome with the most weight at a place (0: the world's own), and
+	// every biome's weight there (one each, summing to 1).
+	int get_biome_at(const Vector3 &p_position) const;
+	PackedFloat32Array get_biome_weights(const Vector3 &p_position) const;
+	int get_biome_count() const;
 	// Selects (or with p_add false deselects) the terrain inside a shape
 	// placed by p_transform: the geometry tool's selection.
 	int select_inside_shape(const Ref<DensityShape> &p_shape, const Transform3D &p_transform, bool p_add);
@@ -604,9 +630,15 @@ private:
 	// chunk's own points): false if its points aren't in memory.
 	bool scan_glow(const Vector3i &p_chunk, std::vector<GlowPatch> &r_patches) const;
 	static constexpr int MAX_GLOW_LIGHTS = 32;
-	static constexpr float GLOW_REACH = 320.0f; // voxels from the camera the ground's are looked for
+	static constexpr float GLOW_REACH = 320.0f; // voxels from the camera the ground's are looked for (times glow_scale)
+	float glow_reach() const { return GLOW_REACH * glow_scale; }
+	// Lumps next to each other as one (bind_glow_lights()); r_reach: each's
+	// rough radius (p_reach: the patches' own, if known).
+	static void join_glow(std::vector<GlowPatch> &p_patches, const std::vector<float> *p_reach, std::vector<GlowPatch> &r_lumps, std::vector<float> &r_reach);
+	float glow_scale = 1.0f; // star light's reach, times (set_glow_scale())
 	std::unordered_map<Vector3i, std::vector<GlowPatch>, Vector3iHash> glow_chunks; // wrapped chunk -> its patches
-	std::vector<GlowPatch> glow_ground; // the ground's near the camera (world positions)
+	std::vector<GlowPatch> glow_ground; // the ground's near the camera (world positions), joined into lumps
+	std::vector<float> glow_ground_reach; // their rough radii
 	Vector3 glow_ground_camera; // where the camera was for them
 	int glow_frames = 0;
 	Ref<Texture2DArray> body_atlas;

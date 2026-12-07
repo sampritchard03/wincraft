@@ -38,6 +38,8 @@ var lazy: HSlider
 var lazy_label: Label
 var smooth_wheel: CheckBox
 var fly_collides: CheckBox
+var shape_with_material: CheckBox
+var keep_materials: CheckBox
 var shape_kind: OptionButton
 var shape_turn: Array[HSlider] = []
 var shape_turn_labels: Array[Label] = []
@@ -109,6 +111,24 @@ func _init(p_world: Node) -> void:
 			world.set_fly_collides(on)
 			world.save_brush_settings())
 	box.add_child(fly_collides)
+	shape_with_material = CheckBox.new()
+	shape_with_material.text = "Shaping brushes use the material slot"
+	shape_with_material.tooltip_text = "Smooth, flatten, inflate, pinch, layer, grab, snake hook and rotate build with the selected material, like Draw, instead of stretching the ground's own."
+	shape_with_material.focus_mode = Control.FOCUS_NONE
+	shape_with_material.toggled.connect(func(on: bool) -> void:
+		if not updating:
+			world.terrain.brush_shape_with_material = on
+			world.save_brush_settings())
+	box.add_child(shape_with_material)
+	keep_materials = CheckBox.new()
+	keep_materials.text = "Keep existing materials (add only onto air)"
+	keep_materials.tooltip_text = "Brushes that add material leave ground that is already there its own material: draw leaves over a tree and its logs stay logs."
+	keep_materials.focus_mode = Control.FOCUS_NONE
+	keep_materials.toggled.connect(func(on: bool) -> void:
+		if not updating:
+			world.terrain.brush_keep_materials = on
+			world.save_brush_settings())
+	box.add_child(keep_materials)
 	box.add_child(HSeparator.new())
 	shape_kind = _options(box, "Shape tool", world.SHAPE_KINDS, func(i: int) -> void: world.shape_kind = i)
 	var turn_row := HBoxContainer.new()
@@ -319,6 +339,8 @@ func refresh() -> void:
 	lazy_label.text = "Lazy mouse: %s" % ("off" if world.lazy_mouse <= 0.0 else "%d%%" % roundi(world.lazy_mouse * 100.0))
 	smooth_wheel.button_pressed = world.smooth_wheel
 	fly_collides.button_pressed = world.fly_collides
+	shape_with_material.button_pressed = t.brush_shape_with_material
+	keep_materials.button_pressed = t.brush_keep_materials
 	shape_kind.select(world.shape_kind)
 	for axis in 3:
 		shape_turn[axis].value = world.shape_rotation[axis]

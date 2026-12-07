@@ -62,6 +62,14 @@ enum BlockMaterial : MaterialId {
 	MAT_SKY, // shows the sky, as if looking through the world
 	MAT_CHIGGIN,
 	MAT_FLESH,
+	MAT_CRYSTAL, // shiny, cut into facets (world.gd's BLOCK_LOOKS)
+	MAT_HEATED_CRYSTAL, // glowing a little, its facets melting
+	MAT_SUPERHEATED_CRYSTAL, // glowing, melted smooth
+	MAT_CHECKERBOARD,
+	MAT_WHITE_BRICKS,
+	MAT_BLACK_BRICKS,
+	MAT_LOG,
+	MAT_LEAVES, // see-through where its texture is (terrain.gdshader's leaf_resolve())
 	MATERIAL_COUNT,
 };
 extern const char *const MATERIAL_NAMES[MATERIAL_COUNT];
@@ -76,10 +84,10 @@ inline MaterialId color_material(int p_red, int p_green, int p_blue) {
 }
 
 // The texture layer the GPU gets for a block (unknown ids show as stone for
-// now). Under 16: the shaders tell apart that many (material_at()), and
-// the GPU's byte keeps its top bit for colors.
+// now). Under 20: the shaders tell apart that many (terrain_common.gdshaderinc's
+// material_at(), block_looks), and the GPU's byte keeps its top bit for colors.
 inline uint8_t render_layer(MaterialId p_material) {
-	return p_material < MATERIAL_COUNT && p_material < 16 ? (uint8_t)p_material : (uint8_t)MAT_STONE;
+	return p_material < MATERIAL_COUNT && p_material < 20 ? (uint8_t)p_material : (uint8_t)MAT_STONE;
 }
 
 // What the GPU gets for a point's material, two bytes: a block's texture
@@ -214,6 +222,112 @@ struct IslandSettings {
 	float cloud_flatness = 0.6f; // how flat their undersides are (0: as round as the tops)
 	float cloud_puffiness = 14.0f; // voxels of billowing on their surface
 	float cloud_puff_size = 22.0f; // and how big the billows are
+	int cloud_block_on = 0; // the clouds all of cloud_material (0: the ground's blocks, as always)
+	int cloud_material = 6;
+	// Supports: pillars from the clouds' undersides down into the ground
+	// (a clouds world: down out of sight), holding them up. One may stand in
+	// each support_spacing square, where there's cloud enough over it.
+	float support_amount = 0.0f; // how many of those places have one (0: none)
+	float support_width = 12.0f; // their radius
+	float support_spacing = 240.0f;
+	float support_flare = 1.0f; // how much they widen where they meet the cloud and the ground
+	// Ground worlds: where the ground sits in the height limit, as a part of
+	// half of it (-0.8: near the bottom, most of it sky; 0.8: near the top,
+	// most of it underground). Sea level and the clouds go with it.
+	float ground_level = 0.0f;
+	// Depth: the world changing from its top down to its bottom (or its
+	// floor). Caves worlds: the rock fuller (depth_fill: the caverns that
+	// much less hollow at the bottom), its blobs taller (depth_stretch: that
+	// many times again at the bottom) and smoother (depth_melt: the finer
+	// bumps fading away) the deeper.
+	float depth_fill = 0.0f;
+	float depth_stretch = 0.0f;
+	float depth_melt = 0.0f;
+	// Every world: the middle and bottom thirds of the height (down to the
+	// floor) all of their own blocks (raggedly between).
+	int depth_blocks_on = 0;
+	int depth_middle_material = 13; // MAT_HEATED_CRYSTAL
+	int depth_deep_material = 14; // MAT_SUPERHEATED_CRYSTAL
+	// A floor at the bottom of the world: lumpy (3D bumps, so blobs bulge
+	// and hang over), of its own block.
+	int floor_on = 0;
+	int floor_material = 8; // MAT_STAR
+	float floor_height = 40.0f; // its middle, voxels above the bottom
+	float floor_bumps = 30.0f; // how far the bumps move it up and down
+	float floor_bump_size = 120.0f;
+	// Ground worlds: sharp-edged blocks standing on the ground, square to the
+	// world: monoliths (one may stand in each monolith_spacing square,
+	// monolith_amount of them do), maze walls (along the sides of
+	// maze_spacing squares, maze_amount of the sides have one), and pitfalls
+	// cut down into it (long, narrow and deep: one may lie in each
+	// pit_spacing square). Of structure_material when structure_block_on.
+	float monolith_amount = 0.0f;
+	float monolith_spacing = 160.0f;
+	float monolith_width = 24.0f; // the widest a side is
+	float monolith_height = 120.0f; // a typical height above the ground
+	float maze_amount = 0.0f;
+	float maze_spacing = 96.0f;
+	float maze_thickness = 6.0f;
+	float maze_height = 60.0f;
+	float maze_patchiness = 0.0f; // 0: anywhere; up to 1: only in patches (districts) of the world, open fields between
+	// Monoliths' and maze walls' tops: 0 flat, 1 the land under them raised
+	// (its hills on top), capped a little over the highest of it; and how
+	// much their sizes vary (0: as above; 1: about half to twice).
+	float structure_follow = 0.0f;
+	float structure_variety = 0.0f;
+	float pit_amount = 0.0f;
+	float pit_spacing = 240.0f;
+	float pit_width = 14.0f;
+	float pit_length = 140.0f;
+	float pit_depth = 300.0f;
+	int structure_block_on = 0;
+	int structure_material = 2;
+	// Rooms: box-shaped halls under the ground, on room_levels levels
+	// room_level_gap apart (the top one's ceiling room_depth under the
+	// ground's middle height), one to a room_spacing square (room_amount of
+	// them, where the ground's deep enough over it), joined by straight
+	// hallways to the next square's on the same level (hall_amount of the
+	// pairs). Floors, walls and ceilings of their own blocks when room_block_on.
+	float room_amount = 0.0f;
+	float room_spacing = 120.0f;
+	float room_size = 70.0f; // the widest a side is
+	float room_height = 36.0f;
+	int room_levels = 1;
+	float room_level_gap = 80.0f;
+	float room_depth = 60.0f;
+	float room_wall = 0.0f; // thickness of solid kept around rooms (0: tunnels break in)
+	float hall_amount = 0.7f;
+	float hall_width = 14.0f;
+	float hall_height = 24.0f;
+	int room_block_on = 0;
+	int room_floor_material = 5; // MAT_COBBLESTONE
+	int room_wall_material = 2;
+	int room_ceiling_material = 2;
+	// Biomes (VoxelWorld::set_biomes()): regions of the world with settings
+	// of their own, blended across their borders. biome_mode 0: random
+	// regions about biome_size across (their edges wobbled by biome_warp of
+	// that); 1: climate, two noise maps biome_climate_size across (heat and
+	// wetness), each place the biome whose biome_heat and biome_wet are
+	// nearest. biome_blend: voxels the borders blend over. A biome's own
+	// biome_weight (how common, random regions), biome_heat and biome_wet
+	// (this world's: the base biome's).
+	int biome_mode = 0;
+	float biome_size = 600.0f;
+	float biome_blend = 48.0f;
+	float biome_warp = 0.2f;
+	float biome_climate_size = 1600.0f;
+	float biome_weight = 1.0f;
+	float biome_heat = 0.5f;
+	float biome_wet = 0.5f;
+	// (Worked out by VoxelWorld::configure().)
+	float floor_base = 0.0f; // the floor's middle height
+	int structure_cells[4] = { 1, 1, 1, 1 }; // monolith, maze, pit, room squares across the world
+	float structure_cell[4] = { 160.0f, 96.0f, 240.0f, 120.0f }; // and their sides
+	float room_base = 0.0f; // the top level's floor
+	int support_cells = 1; // across the world
+	float support_cell = 240.0f; // voxels a side (dividing the world)
+	float support_floor = 0.0f; // the lowest a support reaches
+	float ground_offset = 0.0f; // voxels the ground is moved up
 	// WORLD_CAVES: caverns where a 3D field is high, joined by the tunnels
 	// (caves, cave_width, cave_size).
 	float cavern_size = 220.0f; // how big the caverns are
@@ -276,11 +390,13 @@ struct IslandSettings {
 	// Nothing near the surface depends on p_open past this ground density.
 	float cave_open_reach(float p_per_unit, int p_spacing) const { return cave_width * p_per_unit + std::max(2.0f * CAVE_SHELL, cave_shell(p_spacing)); }
 	// Whether a level of p_spacing has the tunnels there: the near levels
-	// everywhere; coarser ones only where they open (sealed, they don't show)
-	// and where they're at least two texels across (narrower would just make
-	// noise), so an entrance seen from afar isn't drawn filled in.
+	// everywhere; coarser ones where they're at least two texels across
+	// (narrower would just make noise). Sealed ones too: from outside their
+	// roof (cave_shell()) hides them, but from inside a big one the coarse
+	// levels are what's seen down it, and without them a wall of rock stood
+	// where the near levels ended, moving off as you walked.
 	bool caves_at(int p_spacing, float p_per_unit, float p_open) const {
-		return p_spacing <= 4 || (p_open > 0.0f && (float)p_spacing <= cave_width * p_per_unit);
+		return p_spacing <= 4 || (float)p_spacing <= cave_width * p_per_unit;
 	}
 	// Cave entrances: where tunnels may come out, from the noise
 	// (cave_entrance_noise()), 0 (sealed) .. 1 (open), changing smoothly.
@@ -323,9 +439,76 @@ struct IslandSettings {
 				cloud_puffiness * (1.0f - detail_kept(cloud_puff_size, p_spacing));
 	}
 	float clouds_top() const { return cloud_altitude + (float)(cloud_layers - 1) * cloud_layer_gap + cloud_height(1.0f) + cloud_puffiness + 1.0f; }
-	float clouds_bottom() const { return cloud_altitude - cloud_height(1.0f) * (1.0f - cloud_flatness) - cloud_puffiness - 1.0f; }
+	// (With supports: down to where they reach, so everything that skips
+	// past the clouds' bounds leaves them in.)
+	float clouds_bottom() const {
+		const float mass = cloud_altitude - cloud_height(1.0f) * (1.0f - cloud_flatness) - cloud_puffiness - 1.0f;
+		return supports_on() ? std::min(mass, support_floor - 1.0f) : mass;
+	}
+	bool supports_on() const { return clouds_on() && support_amount > 0.0f; }
+	// A support's widest (where it meets the cloud and the ground), and how
+	// far its middle stays from its square's sides.
+	float support_reach() const { return support_width * (1.0f + support_flare); }
+	float support_margin() const { return support_reach() + 2.0f; }
 	// Caverns: open where the field passes this.
 	float cavern_threshold() const { return 0.5f - cavern_openness; }
+	bool monoliths_on() const { return world_type == WORLD_TERRAIN && monolith_amount > 0.0f; }
+	bool maze_on() const { return world_type == WORLD_TERRAIN && maze_amount > 0.0f; }
+	bool pits_on() const { return world_type == WORLD_TERRAIN && pit_amount > 0.0f; }
+	bool rooms_on() const { return world_type == WORLD_TERRAIN && room_amount > 0.0f; }
+	bool structures_on() const { return monoliths_on() || maze_on() || pits_on() || rooms_on(); }
+	// How far another square's are at least, from a point in a square
+	// (only the 3 x 3 squares round it are looked at). Rooms: they keep
+	// this far off their square's sides, and a hallway runs only between
+	// next-door rooms.
+	float room_margin() const { return 0.5f * (structure_cell[3] - room_size); }
+	float structure_far(int p_kind) const {
+		return p_kind == 1 ? structure_cell[1] - 0.5f * maze_thickest() - 1.0f : (p_kind == 3 ? room_margin() : structure_cell[p_kind]);
+	}
+	// The thickest a maze wall gets (structure_variety).
+	float maze_thickest() const { return maze_thickness * (1.0f + 0.75f * structure_variety); }
+	// How far a structure reaches from its centre (where its biome is
+	// decided), at most.
+	float structure_reach() const {
+		float r = 0.0f;
+		if (monoliths_on()) r = std::max(r, 0.71f * structure_cell[0]);
+		if (maze_on()) r = std::max(r, 0.5f * structure_cell[1] + 0.5f * maze_thickest());
+		if (pits_on()) r = std::max(r, 0.71f * structure_cell[2]);
+		if (rooms_on()) r = std::max(r, 1.5f * structure_cell[3] + room_wall);
+		return r;
+	}
+	// A level's floor (0: the top).
+	float room_floor(int p_level) const { return room_base - (float)p_level * room_level_gap; }
+	// Boxes a square of a kind has (the GPU tables' stride).
+	static constexpr int ROOM_BOXES = 3; // per level: the room, its +x hallway, its +z hallway
+	static constexpr float ROOM_SKIN = 3.0f; // voxels of room block, at least
+	static constexpr int MAX_ROOM_LEVELS = 4;
+	static int structure_boxes(int p_kind) { return p_kind == 3 ? ROOM_BOXES * MAX_ROOM_LEVELS : 2; }
+	bool depth_shape_on() const { return depth_fill > 0.0f || depth_stretch > 0.0f || depth_melt > 0.0f; }
+	// The floor's distance is its height difference over this (its bumps'
+	// steepest), and nothing of it is higher than floor_top().
+	float floor_lipschitz() const { return 1.0f + floor_bumps * 2.2f / floor_bump_size; }
+	float floor_top() const { return floor_base + floor_bumps; }
+	// The depth blocks' ragged edges: their noise's size and how far it moves them (as part of the height).
+	static constexpr float DEPTH_JITTER = 0.03f;
+	float depth_jitter_size() const { return 48.0f * world_scale; }
+	// What every biome of a world shares with it (biomes change the rest).
+	static void copy_world_wide(const IslandSettings &p_from, IslandSettings &r_to) {
+		r_to.world_type = p_from.world_type;
+		r_to.seed = p_from.seed;
+		r_to.world_size = p_from.world_size;
+		r_to.world_height = p_from.world_height;
+		r_to.world_scale = p_from.world_scale;
+		r_to.terrain_version = p_from.terrain_version;
+		r_to.sea_level = p_from.sea_level;
+		r_to.water = p_from.water;
+		r_to.ground_level = p_from.ground_level;
+		r_to.biome_mode = p_from.biome_mode;
+		r_to.biome_size = p_from.biome_size;
+		r_to.biome_blend = p_from.biome_blend;
+		r_to.biome_warp = p_from.biome_warp;
+		r_to.biome_climate_size = p_from.biome_climate_size;
+	}
 	// The rock at height y: rock_material, or in bands with band_material.
 	int rock_at(float p_y) const {
 		return band_height > 0.0f && ((int)std::floor(p_y / band_height) & 1) != 0 ? band_material : rock_material;
@@ -351,6 +534,7 @@ struct FeatureDef {
 	float per_region = 1.0f; // placements tried per 64 x 64 voxels of ground, on average
 	std::vector<MaterialId> grows_on; // empty: any ground
 	float min_up = 0.0f; // cos of the steepest slope it grows on
+	uint32_t biome_mask = 0; // the biomes it's in, a bit each (0: all)
 	float sink = 1.0f; // voxels into the ground (times its size)
 	float follow_slope = 0.0f; // 0 upright .. 1 square to the ground
 	bool random_turn = true;
@@ -444,6 +628,63 @@ public:
 	float generate_ground(int x, int y, int z, int p_octaves, float p_accuracy, int p_spacing = 1, MaterialId *r_material = nullptr) const;
 	// Replaces the features (call before generating anything: open()).
 	void set_features(std::vector<FeatureShape> &&p_shapes, std::vector<FeatureDef> &&p_defs);
+
+	// --- Biomes (biomes.cpp) ---
+	// Each biome: tuning keys (tuning_dict()) it sets differently from the
+	// world's own settings (the base biome, 0), up to MAX_BIOMES - 1 of them.
+	// Takes effect at the next configure() (call before open()).
+	static constexpr int MAX_BIOMES = 9;
+	static constexpr int MAX_MIX = 4; // biomes blended at one place, at most
+	void set_biomes(const std::vector<Dictionary> &p_overrides) { biome_specs = p_overrides; }
+	bool biomes_on() const { return biome_layout.count > 1; }
+	int biome_count() const { return biome_layout.count; }
+	// Biome p_index's generator (0: this world).
+	const VoxelWorld &biome_world(int p_index) const { return p_index <= 0 ? *this : *biome_subs[p_index - 1]; }
+	// How the biomes are laid out (worked out by configure(); the GPU's copy too).
+	struct BiomeLayout {
+		int count = 1; // biomes, the base one included (1: none)
+		int mode = 0; // IslandSettings::biome_mode
+		int cells = 1; // random regions: squares across the world
+		float cell = 600.0f; // and their side
+		float blend = 48.0f; // the borders' blend, in the layout's space (voxels, warped; climate units)
+		float lipschitz = 1.0f; // how fast the layout's space changes per voxel, at most
+		float warp = 0.0f; // voxels the regions' edges are moved
+		float gradient = 0.0f; // how fast the weights (all together) change per voxel, at most
+		float far_out = 1e30f; // in the layout's space: no biome outside those looked at is nearer
+		uint32_t salt = 0;
+		float warp_wavelength = 300.0f, climate_wavelength = 1600.0f;
+		float cumulative[MAX_BIOMES] = {}; // random regions: how common, summed (the last 1)
+		float heat[MAX_BIOMES] = {}, wet[MAX_BIOMES] = {}; // climate: each biome's place (climate units)
+		float reach = 0.0f; // voxels the biomes' structures reach from their centres, at most
+		uint32_t structure_biomes = 0; // the biomes with structures (a bit each)
+	};
+	const BiomeLayout &get_biome_layout() const { return biome_layout; }
+	// The biomes at a place (x and z), most MAX_MIX, in biome order, with
+	// their weights (summing to 1); out: voxels to the nearest place another
+	// biome has any weight, at least.
+	struct BiomeMix {
+		int n = 1;
+		int id[MAX_MIX] = {};
+		float w[MAX_MIX] = { 1.0f };
+		float out = 1e30f;
+		uint32_t structures = 0; // the biomes whose structures may reach here (a bit each)
+	};
+	void biome_mix(float p_x, float p_z, BiomeMix &r_mix) const;
+	// The biome with the most weight at a place.
+	int biome_at(float p_x, float p_z) const;
+	// The biomes with any weight in [x0, x1] x [z0, z1] (a bit each); and
+	// r_single: the one biome there with nothing else within p_margin voxels
+	// of it (as generated there by that biome alone), or -1.
+	uint32_t biomes_near(float p_x0, float p_z0, float p_x1, float p_z1, float p_margin, int &r_single) const;
+	// Blends the biomes' densities at a point into the world's.
+	// r_pick: the biome whose block it took.
+	float biome_combine(const BiomeMix &p_mix, const float *p_density, const MaterialId *p_materials, int x, int y, int z, MaterialId *r_material, int *r_pick = nullptr) const;
+	// A structure centred at (x, z) is this world's: its biome's there
+	// (always, without biomes).
+	bool owns_structure(float p_x, float p_z) const;
+	// The ground's height for structures to stand on (with biomes, the
+	// blended ground's).
+	float structure_ground(float p_x, float p_z) const;
 	bool has_features() const { return !feature_defs.empty(); }
 	// Noise octaves worth computing when points are p_scale voxels apart
 	// (finer octaves would be smaller than the spacing).
@@ -499,6 +740,8 @@ public:
 	// Full-detail densities (voxels) of points [p_min, p_max], x fastest, then
 	// y, then z, into r_out, and their materials into r_materials if given.
 	void read_points(const Vector3i &p_min, const Vector3i &p_max, float *r_out, int p_threads, MaterialId *r_materials = nullptr) const;
+	// Loads the chunks from p_c0 to p_c1 that aren't yet, the unedited ones made on p_threads at once.
+	void load_chunks(const Vector3i &p_c0, const Vector3i &p_c1, int p_threads) const;
 	// A chunk's stored data as level p_level of the clipmap reads it: full
 	// data for level 0 (any chunk that holds its points), mip min(level, 5)
 	// above (edited chunks only; the rest are generated); side = points per
@@ -601,6 +844,12 @@ private:
 	IslandSettings settings; // as generated (lengths times world_scale)
 	IslandSettings base_settings; // as saved
 	uint32_t settings_version = 0; // changes with every configure() and set_features() (see generate's cache)
+	// (From one counter for every world: caches go by address too, and a
+	// new world can take a freed one's.)
+	static uint32_t next_settings_version() {
+		static std::atomic<uint32_t> counter{ 0 };
+		return ++counter;
+	}
 
 	// --- Features (see FeatureDef) ---
 	// Terrain worlds plan them per FEATURE_REGION x FEATURE_REGION column of
@@ -619,7 +868,8 @@ private:
 		std::vector<FeatureInstance> instances;
 		Vector3 lo = Vector3(1e30f, 1e30f, 1e30f), hi = Vector3(-1e30f, -1e30f, -1e30f);
 	};
-	std::vector<FeatureShape> feature_shapes;
+	std::vector<FeatureShape> feature_shapes; // the defs' shapes, then each one's coarse copies
+	int feature_base_count = 0; // how many are the defs' own
 	std::vector<FeatureDef> feature_defs;
 	float feature_reach = 0.0f; // farthest any instance's box reaches from where it stands
 	float feature_reach_xz = 0.0f; // and sideways
@@ -644,9 +894,21 @@ private:
 	// The same, into a list (for ClipGpu).
 	void features_in(const Vector3 &p_lo, const Vector3 &p_hi, std::vector<std::pair<const FeatureInstance *, Vector3>> &r_out) const;
 	// An instance's density at p (in its frame), in world voxels, and its material there.
-	float feature_value(const FeatureInstance &p_instance, const Vector3 &p, MaterialId *r_material) const;
+	float feature_value(const FeatureInstance &p_instance, const Vector3 &p, MaterialId *r_material, int p_spacing = 1) const;
+	// The shape to sample for a feature shape seen at p_spacing (clipmap
+	// levels): itself up close, else its copy for that spacing, its thin
+	// parts fattened so they stay whole (see coarse_feature_shape()).
+	int feature_shape_index(int p_shape, int p_spacing) const {
+		if (p_spacing < 2 || feature_base_count == 0) {
+			return p_shape;
+		}
+		const int level = p_spacing >= 8 ? 3 : (p_spacing >= 4 ? 2 : 1);
+		return feature_base_count + p_shape * FEATURE_COARSE_LEVELS + level - 1;
+	}
+	static constexpr int FEATURE_COARSE_LEVELS = 3; // spacings 2, 4, 8 (FEATURE_MAX_SPACING)
+	static FeatureShape coarse_feature_shape(const FeatureShape &p_shape, int p_spacing);
 	// p_density (the ground's at a point) with the features unioned in.
-	float add_features(int x, int y, int z, float p_density, float p_accuracy, MaterialId *r_material) const;
+	float add_features(int x, int y, int z, float p_density, float p_accuracy, MaterialId *r_material, int p_spacing = 1) const;
 	// Whether any feature comes within p_margin of a chunk.
 	bool features_touch_chunk(const Vector3i &p_chunk, float p_margin) const;
 	SimplexNoise noise;
@@ -667,6 +929,44 @@ private:
 	float add_clouds(int x, int y, int z, float p_density, float p_accuracy, int p_spacing, MaterialId *r_material) const;
 	// WORLD_CAVES.
 	float cavern_field(int x, int y, int z) const;
+	// Depth (caves): how far down (0 top .. 1 bottom), the height the
+	// caverns' noise is read at (taller blobs: depth_stretch), and where
+	// they open.
+	float depth_at(float p_y) const;
+	float cavern_y(float p_y) const;
+	float cavern_threshold_at(float p_y) const;
+	// The floor unioned in (floor_on), and the depth blocks (depth_blocks_on).
+	float add_floor(int x, int y, int z, float p_density, MaterialId *r_material) const;
+public:
+	// Structures (monoliths, maze walls, pitfalls): a square's boxes (kind
+	// 0 monolith, 1 maze (its +x side's wall, then its +z side's), 2 pit),
+	// in the unwrapped square's place. (Public: the GPU gets them as tables.)
+	struct StructureBox {
+		bool exists = false;
+		Vector3 lo, hi;
+		float follow_base = 0.0f; // monoliths, walls with structure_follow: the top is this + structure_follow x the land's height there (but no higher than hi.y)
+	};
+	struct StructureCell {
+		StructureBox box[IslandSettings::ROOM_BOXES * IslandSettings::MAX_ROOM_LEVELS]; // (other kinds: the first two)
+	};
+	// A room square's footprint and which levels have a room (before the hallways).
+	struct RoomPlan {
+		float x0 = 0.0f, x1 = 0.0f, z0 = 0.0f, z1 = 0.0f;
+		uint32_t levels = 0;
+	};
+	void room_plan(int p_cx, int p_cz, RoomPlan &r_plan) const;
+	// A room's block for a point by its nearest face (floor, ceiling or wall).
+	MaterialId room_block(const Vector3 &p, const StructureBox &p_box) const;
+	void structure_cell(int p_kind, int p_cx, int p_cz, StructureCell &r_cell) const; // (cached)
+	const StructureCell &structure_cell_ref(int p_kind, int p_cx, int p_cz) const; // (the cached one: good until the next ask)
+	// p_density with the monoliths and walls unioned in and the pits cut out.
+	// p_ground, p_slope: the column's (structure_follow).
+	float add_structures(int x, int y, int z, float p_density, float p_accuracy, MaterialId *r_material, float p_ground = 0.0f, float p_slope = 0.0f) const;
+	// The lowest any pit reaches, and the highest any monolith or wall, over
+	// x and z in [p_lo, p_hi] (and a little round).
+	void structures_span(float p_x0, float p_z0, float p_x1, float p_z1, float &r_low, float &r_high) const;
+private:
+	MaterialId depth_block(int x, int y, int z, MaterialId p_material) const;
 	float generate_caves(int x, int y, int z, float p_accuracy, int p_spacing, MaterialId *r_material) const;
 	// Tunnels: a distance to the nearest (> 0 rock), or p_far if farther.
 	float tunnels(int x, int y, int z, float p_far) const;
@@ -689,6 +989,17 @@ private:
 	float terrace_safety(const TerrainColumn &p_column, float p_base, float p_reach) const;
 	// generate_terrain() for a column whose height and slope are known.
 	float generate_terrain_at(int x, int y, int z, const TerrainColumn &p_column, float p_accuracy, int p_spacing, MaterialId *r_material) const;
+	// The supports under the clouds (IslandSettings::support_amount): their
+	// density at a point (a bound no nearer than the truth, out to p_far);
+	// r_material: theirs.
+	float supports(int x, int y, int z, float p_far, MaterialId *r_material) const;
+	struct Support {
+		bool exists = false;
+		float x = 0.0f, z = 0.0f; // its middle
+		float underside = 0.0f, ground = 0.0f; // where it flares out (the cloud's underside, the ground)
+		float top = 0.0f, bottom = 0.0f; // where it ends (in them)
+	};
+	void support_in_cell(int p_cx, int p_cz, Support &r_support) const;
 
 	// Highest / lowest the ground can be.
 	float terrain_top() const;
@@ -726,7 +1037,28 @@ private:
 	mutable std::unordered_map<int, ColumnInfo> column_cache;
 	void column_info(int p_cx, int p_cz, ColumnInfo &r_info) const;
 	const ColumnInfo &cached_column_info(int p_cx, int p_cz) const;
-	void generate_terrain_chunk(const Vector3i &p_chunk, const ColumnInfo &p_info, Chunk &r_chunk) const;
+	// Biomes (biomes.cpp).
+	std::vector<Dictionary> biome_specs;
+	std::vector<std::unique_ptr<VoxelWorld>> biome_subs; // kept (their caches go by address and settings_version)
+	BiomeLayout biome_layout;
+	const VoxelWorld *biome_parent = nullptr; // a biome's world: the world it's a biome of
+	int biome_index = 0; // and which
+	void configure_biomes(const IslandSettings &p_given);
+	// generate_ground() of this world's own settings alone.
+	float generate_ground_self(int x, int y, int z, int p_octaves, float p_accuracy, int p_spacing, MaterialId *r_material) const;
+	float generate_biomes(int x, int y, int z, int p_accuracy_octaves, float p_accuracy, int p_spacing, MaterialId *r_material) const;
+	// A terrain biome's ground at a point whose column is given (a blend of
+	// the biomes'); p_shortcuts: as generate_terrain() (far above and below:
+	// a plain distance), only where it's the one biome there.
+	float terrain_ground(int x, int y, int z, const TerrainColumn &p_column, float p_accuracy, int p_spacing, MaterialId *r_material, bool p_shortcuts) const;
+	// The biomes at a place and (terrain) their blended column, cached.
+	void biome_point(int x, int z, BiomeMix &r_mix, TerrainColumn *r_column) const;
+	// Blended raw (before terraces) and terraced ground height at a place.
+	void blended_heights(float p_x, float p_z, float &r_raw, float &r_terraced) const;
+	// The chunk as generated (load_chunk(), load_near()'s worker).
+	void generated_chunk(const Vector3i &p_chunk, const ColumnInfo *p_info, Chunk &r_made) const;
+	// (p_owner: the world whose features go in: this one, or the biomes' world.)
+	void generate_terrain_chunk(const Vector3i &p_chunk, const ColumnInfo &p_info, Chunk &r_chunk, const VoxelWorld *p_owner = nullptr) const;
 	int8_t terrain_point(int x, int y, int z, const TerrainColumn &p_column, MaterialId *r_material) const;
 	float terrain_value(int x, int y, int z, const TerrainColumn &p_column, MaterialId *r_material) const; // (not quantized)
 	// A point as generated, quantized as stored (far air's material folded).
@@ -784,8 +1116,8 @@ private:
 	// Fills a chunk from the generator (folding it to one value if uniform).
 	// Chunks that are plainly all air or all rock (see uniform_chunk()) are
 	// set without generating their points.
-	void generate_chunk(const Vector3i &p_chunk, Chunk &r_chunk) const;
-	bool uniform_chunk(const Vector3i &p_chunk, int8_t &r_density, MaterialId &r_material) const;
+	void generate_chunk(const Vector3i &p_chunk, Chunk &r_chunk, const VoxelWorld *p_owner = nullptr) const;
+	bool uniform_chunk(const Vector3i &p_chunk, int8_t &r_density, MaterialId &r_material, const VoxelWorld *p_owner = nullptr) const;
 	// Stores a chunk's generated points (or the one value, if all alike).
 	static void store_chunk(const std::vector<int8_t> &p_density, std::vector<MaterialId> &r_materials, Chunk &r_chunk);
 	// A point of a chunk (uniform or not).
@@ -797,12 +1129,16 @@ private:
 	}
 
 	static int mip_offset(int p_mip);
+	// update_mips(): thin shapes kept in mip p_mip (r_mip, from p_chunk's points).
+	void keep_thin(const Chunk &p_chunk, const Vector3i &p_chunk_pos, int p_mip, const std::vector<int8_t> &p_deepest, int8_t *r_mip) const;
+	int nearby_point(int x, int y, int z) const;
 	String region_path(const Vector3i &p_region) const;
 	// Marks a region's chunks edited and reads their mips.
 	void load_region(const Vector3i &p_region);
 	// r_version: 1 = densities only (materials come from the generator), 2 =
 	// with 4-bit materials, 3 = with 16-bit materials (including the former
-	// water ones), 4 = current 16-bit materials.
+	// water ones), 4 = current 16-bit materials, 5 = the same, mips by
+	// update_mips()'s rule now (4's are made again from the points).
 	bool read_region_index(const String &p_path, std::vector<RegionEntry> &r_entries, int *r_version = nullptr) const;
 	// For chunks saved without materials: what the generator gives there.
 	void generate_materials(const Vector3i &p_chunk, MaterialId *r_full) const;
@@ -852,6 +1188,9 @@ public:
 	static void read_tuning(const Ref<ConfigFile> &p_config, IslandSettings &r_settings);
 	static Dictionary tuning_dict(const IslandSettings &p_settings);
 	static void tuning_from_dict(const Dictionary &p_dict, IslandSettings &r_settings);
+	// Every key SculptTerrain.get_world_settings() has (the tuning ones and
+	// the older ones), those in p_dict over r_settings.
+	static void settings_from_dict(const Dictionary &p_dict, IslandSettings &r_settings);
 };
 
 } // namespace godot

@@ -420,13 +420,16 @@ void Clipmap::refresh(VoxelWorld &r_world, const Vector3i &p_min, const Vector3i
 			continue;
 		}
 		const int s = level.scale;
+		// (Coarse levels: their texels a spacing round it too, whose materials
+		// come from points up to a spacing away: VoxelWorld::update_mips().)
+		const Vector3i grow = l > 0 ? Vector3i(s, s, s) : Vector3i();
 		Vector3i lo = level.origin, hi = level.origin + Vector3i(size - 1, size - 1, size - 1);
 		const Job *job = jobs[l].get();
 		if (job != nullptr) {
 			// A move is running: redo this edit once it finishes. Until then
 			// only texels in both the old and the new box are safe to write; the
 			// worker owns the others (a reset writes its own copy).
-			level.pending_edits.push_back({ p_min, p_max, p_upload_finest });
+			level.pending_edits.push_back({ p_min - grow, p_max + grow, p_upload_finest });
 			if (!job->reset) {
 				for (int a = 0; a < 3; a++) {
 					lo[a] = std::max(lo[a], job->origin[a] + job->shift[a]);
@@ -434,7 +437,7 @@ void Clipmap::refresh(VoxelWorld &r_world, const Vector3i &p_min, const Vector3i
 				}
 			}
 		}
-		for_each_repeat(r_world, p_min, p_max, lo, hi, s, [&](const Vector3i &t0, const Vector3i &t1) {
+		for_each_repeat(r_world, p_min - grow, p_max + grow, lo, hi, s, [&](const Vector3i &t0, const Vector3i &t1) {
 			write_texels(level, l, r_world, t0, t1, l > 0 || p_upload_finest);
 			if (l > 0) {
 				queue_fix(level, t0, t1, 2);

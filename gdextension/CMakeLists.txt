@@ -19,6 +19,7 @@ add_library(wincraft_native SHARED
     src/clip_generate.cpp
     src/clipmap.cpp
     src/voxel_world.cpp
+    src/biomes.cpp
     src/noise.cpp
     src/density_body.cpp
     src/density_shape.cpp

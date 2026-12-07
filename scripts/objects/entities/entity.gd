@@ -45,6 +45,32 @@ static func model_material() -> ShaderMaterial:
 	return _material
 
 
+## Variants of model_material() (world.gd keeps their lighting the same):
+## "on_top" drawn over everything (survival's tool in hand), "icon" without
+## shadows (inventory icons, drawn in a world of their own).
+static var _variants := {}
+
+
+static func model_material_variant(p_kind: String) -> ShaderMaterial:
+	if not _variants.has(p_kind):
+		var shader := Shader.new()
+		var code: String = model_material().shader.code
+		if p_kind == "on_top":
+			code = code.replace("depth_draw_opaque;", "depth_draw_opaque, depth_test_disabled;")
+		shader.code = code
+		var variant := ShaderMaterial.new()
+		variant.shader = shader
+		if p_kind == "on_top":
+			variant.render_priority = 10
+		_variants[p_kind] = variant
+	return _variants[p_kind]
+
+
+## The variants made so far (kind -> ShaderMaterial).
+static func model_material_variants() -> Dictionary:
+	return _variants
+
+
 func is_entity() -> bool:
 	return true
 
@@ -153,6 +179,37 @@ func model_animator() -> AnimationPlayer:
 		return get_node_or_null("AnimationPlayer") as AnimationPlayer
 	var found := model_root.find_children("*", "AnimationPlayer", true, false)
 	return found[0] if not found.is_empty() else null
+
+
+## Whether its skeleton is at rest (the physics gun's U on a frozen one:
+## its bind pose, the T-pose a model is made in), and the pose it had
+## before ([position, rotation, scale] a bone), to go back to.
+var rest_posed := false
+var _pose_before: Array = []
+
+
+## Its skeleton to its rest pose (p_on), or back to the pose it had. Only
+## while frozen (moving, its animations pose it again at once). Returns
+## whether it has a skeleton to pose.
+func set_rest_pose(p_on: bool) -> bool:
+	var skeleton := model_skeleton()
+	if skeleton == null:
+		return false
+	if p_on == rest_posed:
+		return true
+	if p_on:
+		_pose_before = []
+		for b in skeleton.get_bone_count():
+			_pose_before.append([skeleton.get_bone_pose_position(b), skeleton.get_bone_pose_rotation(b), skeleton.get_bone_pose_scale(b)])
+		skeleton.reset_bone_poses()
+	else:
+		for b in mini(skeleton.get_bone_count(), _pose_before.size()):
+			skeleton.set_bone_pose_position(b, _pose_before[b][0])
+			skeleton.set_bone_pose_rotation(b, _pose_before[b][1])
+			skeleton.set_bone_pose_scale(b, _pose_before[b][2])
+		_pose_before = []
+	rest_posed = p_on
+	return true
 
 
 ## What's been done to its model (saved with it, sent to other players): {}

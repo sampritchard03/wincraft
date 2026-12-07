@@ -112,6 +112,11 @@ MaterialPhysics material_physics(MaterialId p_material) {
 			return { 0.3f, 0.3f, 0.4f };
 		case MAT_CHIGGIN:
 			return { 0.5f, 0.5f, 0.7f };
+		case MAT_CRYSTAL:
+		case MAT_HEATED_CRYSTAL:
+			return { 1.3f, 0.5f, 0.25f }; // (hard and slippery)
+		case MAT_SUPERHEATED_CRYSTAL:
+			return { 1.2f, 0.2f, 0.4f };
 		default:
 			return { 1.0f, 0.4f, 0.6f };
 	}
@@ -855,6 +860,128 @@ void DensityShape::copy_grid_to(DensityShape &r_into) const {
 	r_into.rest = rest;
 	r_into.materials = materials;
 	r_into.edited = edited;
+	if (has_detail()) {
+		r_into.detail_size = detail_size;
+		r_into.detail_origin = detail_origin;
+		r_into.detail_voxel_size = detail_voxel_size;
+		r_into.detail_rest = detail_rest;
+		r_into.detail_materials = detail_materials;
+		r_into.detail_version = r_into.version;
+	}
+}
+
+// --- Detail ----------------------------------------------------------------------------
+
+void DensityShape::set_detail_grid(const Vector3i &p_size, const Vector3 &p_origin, double p_voxel_size, std::vector<float> &&p_density, std::vector<MaterialId> &&p_materials) {
+	ERR_FAIL_COND(p_density.size() != (size_t)p_size.x * p_size.y * p_size.z || p_materials.size() != p_density.size());
+	detail_size = p_size;
+	detail_origin = p_origin;
+	detail_voxel_size = p_voxel_size;
+	detail_rest = std::move(p_density);
+	detail_materials = std::move(p_materials);
+	for (float &d : detail_rest) {
+		d = std::clamp(d, -DENSITY_CLAMP, DENSITY_CLAMP);
+	}
+	density_redistance(detail_rest, detail_size);
+	detail_version = version;
+}
+
+namespace {
+// Trilinear on a grid (as DensityShape::sample_grid()).
+float sample_detail(const std::vector<float> &v, const Vector3i &p_size, const Vector3 &p_grid) {
+	const Vector3 hi((float)(p_size.x - 1), (float)(p_size.y - 1), (float)(p_size.z - 1));
+	const Vector3 c = p_grid.clamp(Vector3(), hi);
+	auto at = [&](int x, int y, int z) { return v[((size_t)z * p_size.y + y) * p_size.x + x]; };
+	const int x0 = std::min((int)c.x, p_size.x - 1), y0 = std::min((int)c.y, p_size.y - 1), z0 = std::min((int)c.z, p_size.z - 1);
+	const int x1 = std::min(x0 + 1, p_size.x - 1), y1 = std::min(y0 + 1, p_size.y - 1), z1 = std::min(z0 + 1, p_size.z - 1);
+	const float fx = c.x - x0, fy = c.y - y0, fz = c.z - z0;
+	auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
+	const float d = lerp(lerp(lerp(at(x0, y0, z0), at(x1, y0, z0), fx), lerp(at(x0, y1, z0), at(x1, y1, z0), fx), fy),
+			lerp(lerp(at(x0, y0, z1), at(x1, y0, z1), fx), lerp(at(x0, y1, z1), at(x1, y1, z1), fx), fy), fz);
+	return d - (p_grid - c).length();
+}
+} // namespace
+
+double DensityShape::get_fine_density(const Vector3 &p_local) const {
+	if (!has_detail()) {
+		return get_density(p_local);
+	}
+	return sample_detail(detail_rest, detail_size, (p_local - detail_origin) / (float)detail_voxel_size) * detail_voxel_size;
+}
+
+int DensityShape::get_fine_material_at(const Vector3 &p_local) const {
+	if (!has_detail()) {
+		return get_material_at(p_local);
+	}
+	const Vector3 g = (p_local - detail_origin) / (float)detail_voxel_size;
+	const Vector3i p = Vector3i((int)std::lround(g.x), (int)std::lround(g.y), (int)std::lround(g.z)).clamp(Vector3i(), detail_size - Vector3i(1, 1, 1));
+	return detail_materials[((size_t)p.z * detail_size.y + p.y) * detail_size.x + p.x];
+}
+
+void DensityShape::get_fine_grid(Vector3i &r_size, Vector3 &r_origin, double &r_voxel_size, std::vector<float> &r_density, std::vector<MaterialId> &r_materials) const {
+	if (has_detail()) {
+		r_size = detail_size;
+		r_origin = detail_origin;
+		r_voxel_size = detail_voxel_size;
+		r_density = detail_rest;
+		r_materials = detail_materials;
+	} else {
+		r_size = size;
+		r_origin = origin;
+		r_voxel_size = voxel_size;
+		r_density = rest;
+		r_materials = materials;
+	}
+}
+
+void DensityShape::set_detail(const Dictionary &p_detail) {
+	detail_rest.clear();
+	detail_materials.clear();
+	detail_version = -1;
+	if (p_detail.is_empty()) {
+		return;
+	}
+	const Vector3i n = p_detail.get("size", Vector3i());
+	if (n.x < 1 || n.y < 1 || n.z < 1 || (int64_t)n.x * n.y * n.z > 64 * 1024 * 1024) {
+		return;
+	}
+	const int64_t count = (int64_t)n.x * n.y * n.z;
+	const PackedByteArray rest_bytes = ((PackedByteArray)p_detail.get("rest", PackedByteArray())).decompress(count, ZSTD);
+	const PackedByteArray material_bytes = ((PackedByteArray)p_detail.get("materials", PackedByteArray())).decompress(count * 2, ZSTD);
+	if (rest_bytes.size() != count || material_bytes.size() != count * 2) {
+		return;
+	}
+	detail_size = n;
+	detail_origin = p_detail.get("origin", Vector3());
+	detail_voxel_size = p_detail.get("voxel_size", 1.0);
+	detail_rest.resize(count);
+	detail_materials.resize(count);
+	for (int64_t i = 0; i < count; i++) {
+		detail_rest[i] = (int8_t)rest_bytes[i] * DENSITY_STEP;
+		detail_materials[i] = (MaterialId)(material_bytes[2 * i] | material_bytes[2 * i + 1] << 8);
+	}
+	detail_version = version; // (set after the grid when loading: see _bind_methods())
+}
+
+Dictionary DensityShape::get_detail() const {
+	Dictionary d;
+	if (!has_detail()) {
+		return d;
+	}
+	PackedByteArray rest_bytes, material_bytes;
+	rest_bytes.resize((int64_t)detail_rest.size());
+	material_bytes.resize((int64_t)detail_materials.size() * 2);
+	for (size_t i = 0; i < detail_rest.size(); i++) {
+		rest_bytes.set((int64_t)i, (uint8_t)quantize_density(detail_rest[i]));
+		material_bytes.set(2 * (int64_t)i, (uint8_t)(detail_materials[i] & 0xFF));
+		material_bytes.set(2 * (int64_t)i + 1, (uint8_t)(detail_materials[i] >> 8));
+	}
+	d["size"] = detail_size;
+	d["origin"] = detail_origin;
+	d["voxel_size"] = detail_voxel_size;
+	d["rest"] = rest_bytes.compress(ZSTD);
+	d["materials"] = material_bytes.compress(ZSTD);
+	return d;
 }
 
 Ref<DensityShape> DensityShape::duplicate_shape() const {
@@ -1127,6 +1254,10 @@ Dictionary DensityShape::to_dict() const {
 		}
 		d["parts"] = list;
 	}
+	const Dictionary detail = get_detail();
+	if (!detail.is_empty()) {
+		d["detail"] = detail;
+	}
 	return d;
 }
 
@@ -1164,6 +1295,7 @@ Ref<DensityShape> DensityShape::from_dict(const Dictionary &p_dict) {
 		shape->parts.push_back(p);
 	}
 	shape->edited = true;
+	shape->set_detail(p_dict.get("detail", Dictionary()));
 	return shape;
 }
 
@@ -2915,6 +3047,9 @@ void DensityShape::_bind_methods() {
 	ClassDB::bind_static_method("DensityShape", D_METHOD("make_sphere", "radius", "material", "stripe_material", "voxel_size"), &DensityShape::make_sphere, DEFVAL(-1), DEFVAL(1.0));
 	ClassDB::bind_method(D_METHOD("bake_mesh", "triangles", "colors", "voxel_size", "margin"), &DensityShape::bake_mesh);
 	ClassDB::bind_method(D_METHOD("duplicate_shape"), &DensityShape::duplicate_shape);
+	ClassDB::bind_method(D_METHOD("set_detail", "detail"), &DensityShape::set_detail);
+	ClassDB::bind_method(D_METHOD("get_detail"), &DensityShape::get_detail);
+	ClassDB::bind_method(D_METHOD("has_detail"), &DensityShape::has_detail);
 	ClassDB::bind_method(D_METHOD("make_mesh_arrays"), &DensityShape::make_mesh_arrays);
 	ClassDB::bind_method(D_METHOD("resampled", "voxel_size"), &DensityShape::resampled);
 	ClassDB::bind_method(D_METHOD("mirrored", "point", "normal"), &DensityShape::mirrored);
@@ -2948,4 +3083,6 @@ void DensityShape::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::PACKED_STRING_ARRAY, "part_names", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_STORAGE), "set_part_names", "get_part_names");
 	ADD_PROPERTY(PropertyInfo(Variant::PACKED_INT32_ARRAY, "part_parents", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_STORAGE), "set_part_parents", "get_part_parents");
 	ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "part_pivots", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_STORAGE), "set_part_pivots", "get_part_pivots");
+	// Last: loading sets the grid first, and an edit drops the detail.
+	ADD_PROPERTY(PropertyInfo(Variant::DICTIONARY, "detail", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_STORAGE), "set_detail", "get_detail");
 }

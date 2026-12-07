@@ -227,6 +227,7 @@ vec4 grid_material(int j, vec3 q_point) {
 	vec4 kinds1 = vec4(0.0);
 	vec4 kinds2 = vec4(0.0);
 	vec4 kinds3 = vec4(0.0);
+	vec4 kinds4 = vec4(0.0); // (16 .. 19)
 	float painted = 0.0;
 	vec3 nearest = vec3(0.0);
 	float nearest_vote = -1.0;
@@ -245,6 +246,7 @@ vec4 grid_material(int j, vec3 q_point) {
 			kinds1 += vote * step(abs(kind - vec4(4.0, 5.0, 6.0, 7.0)), vec4(0.5));
 			kinds2 += vote * step(abs(kind - vec4(8.0, 9.0, 10.0, 11.0)), vec4(0.5));
 			kinds3 += vote * step(abs(kind - vec4(12.0, 13.0, 14.0, 15.0)), vec4(0.5));
+			kinds4 += vote * step(abs(kind - vec4(16.0, 17.0, 18.0, 19.0)), vec4(0.5));
 		} else {
 			painted += vote;
 			if (vote > nearest_vote) {
@@ -260,6 +262,7 @@ vec4 grid_material(int j, vec3 q_point) {
 	heaviest_kind(kinds1, 4.0, best, best_votes);
 	heaviest_kind(kinds2, 8.0, best, best_votes);
 	heaviest_kind(kinds3, 12.0, best, best_votes);
+	heaviest_kind(kinds4, 16.0, best, best_votes);
 	return best >= 0.0 ? vec4(best, 0.0, 0.0, 0.0) : vec4(-1.0, nearest);
 }
 
@@ -408,7 +411,7 @@ int trace_spheres(vec3 ro, vec3 rd, out float r_t) {
 #include "res://shaders/sun_map.gdshaderinc"
 
 // The sun shadow from the maps (the bodies' own shadows as sun_shadow()).
-float sun_map_shadow(vec3 p, vec3 n, vec3 sun, float scale) {
+float sun_map_shadow(vec3 p, vec3 n, vec3 sun, float scale, bool p_leaves) {
 	vec3 start = p + n * 0.5 * scale;
 	if (sphere_shadow(start, sun) || grid_shadow(start, sun)) {
 		return 0.0;
@@ -419,12 +422,12 @@ float sun_map_shadow(vec3 p, vec3 n, vec3 sun, float scale) {
 	float slope = min(sqrt(1.0 - ndl * ndl) / ndl, 4.0);
 	bool covered;
 	float texel0 = sun_map_extent0 / sun_map_size;
-	float lit = sun_map_lookup(0, sun_map_origin0, sun_map_extent0, sun_map_depth0, p, sun, texel0 * (1.0 + slope) + 0.5 * scale, covered);
+	float lit = sun_map_lookup(0, sun_map_origin0, sun_map_extent0, sun_map_depth0, p, sun, texel0 * (1.0 + slope) + 0.5 * scale, p_leaves, covered);
 	if (covered) {
 		return lit;
 	}
 	float texel1 = sun_map_extent1 / sun_map_size;
-	return sun_map_lookup(1, sun_map_origin1, sun_map_extent1, sun_map_depth1, p, sun, texel1 * (1.0 + slope) + 0.5 * scale, covered);
+	return sun_map_lookup(1, sun_map_origin1, sun_map_extent1, sun_map_depth1, p, sun, texel1 * (1.0 + slope) + 0.5 * scale, p_leaves, covered);
 }
 
 // 1 = sunlit, 0 = shadowed: hard shadows. A ray is in shadow only once a
@@ -437,11 +440,17 @@ float sun_map_shadow(vec3 p, vec3 n, vec3 sun, float scale) {
 // starting close to it can hit the surface it is leaving: black speckles that
 // shift as you move. The ray starts 1.5 texels out (plus half along the
 // normal) and ignores everything within the first 3 texels.
-float sun_shadow(vec3 p, vec3 n, vec3 sun, float scale) {
+//
+// Leaves let some through (LEAF_ABSORB, by how much of them the ray goes
+// through) if p_leaves; leaves themselves pass p_leaves false, and leaves
+// are no shadow to them at all (a leaf would shade itself; the faces inside
+// a lump darken by depth instead: terrain.gdshader's leaf_resolve()).
+float sun_shadow(vec3 p, vec3 n, vec3 sun, float scale, bool p_leaves) {
 	vec3 start = p + n * 0.5 * scale;
 	if (sphere_shadow(start, sun) || grid_shadow(start, sun)) {
 		return 0.0;
 	}
+	float light = 1.0;
 	float t = 1.5 * scale;
 	float t_air = t; // the last point in the air
 	for (int i = 0; i < SHADOW_STEPS; i++) {
@@ -452,6 +461,17 @@ float sun_shadow(vec3 p, vec3 n, vec3 sun, float scale) {
 		float far;
 		vec3 q = start + sun * t;
 		float d = density(q, s, far);
+		if (d > 0.0 && t >= 3.0 * scale && is_leaves(q)) {
+			// Through the leaves, losing some.
+			float through = max(d * 0.6, 0.5 * s);
+			light *= p_leaves ? exp(-LEAF_ABSORB * through) : 1.0;
+			if (light < 0.02) {
+				return 0.0;
+			}
+			t += through;
+			t_air = t;
+			continue;
+		}
 		if (d > 0.0 && t >= 3.0 * scale) {
 			// What it went into: sky (a sky block, a ceiling painted with
 			// it) lets the sun in, as if it were open above (MAT_SKY).
@@ -467,13 +487,13 @@ float sun_shadow(vec3 p, vec3 n, vec3 sun, float scale) {
 					a = m;
 				}
 			}
-			return abs(material_at(start + sun * (b + 0.3 * s)).x - 9.0) < 0.5 ? 1.0 : 0.0;
+			return abs(material_at(start + sun * (b + 0.3 * s)).x - 9.0) < 0.5 ? light : 0.0;
 		}
 		t_air = t;
 		// A minimum step growing with distance keeps rays from creeping along
 		// a surface until they run out of steps.
 		t += max(step_length(d, far, s), 0.1 * s + 0.01 * t);
 	}
-	return 1.0;
+	return light;
 }
 

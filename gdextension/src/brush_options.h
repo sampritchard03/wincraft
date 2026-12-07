@@ -45,6 +45,17 @@ struct BrushOptions {
 	Vector3 clone_offset;
 	// Clay strips: which way the stroke runs (world space; zero: any).
 	Vector3 stroke_direction;
+	// Shaping brushes (smooth, flatten, inflate, pinch, layer, grab, snake
+	// hook, rotate/scale) build with the brush's material, as Draw does:
+	// what they raise takes it, instead of the ground's own being stretched.
+	bool shape_with_material = false;
+	// Brushes that lay a material (Draw, Clay, and the above with
+	// shape_with_material) lay it only where there was air: ground already
+	// there keeps its own (draw leaves over a tree, its logs stay logs).
+	bool keep_materials = false;
+	// The brush's material for the tools that take none in their call
+	// (warp(), twist()): world.gd sets it; -1 none.
+	int material = -1;
 	// Counts strokes (SculptTerrain::begin_stroke()): what a body's layer
 	// brush measures from is renewed with each.
 	uint32_t stroke_serial = 0;

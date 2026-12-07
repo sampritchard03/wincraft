@@ -6,7 +6,9 @@ render_mode unshaded, blend_disabled;
 // area it covers, towards the sun). Each texel marches a ray from there in
 // the sun's light direction through the clipmap and stores how far it got
 // before meeting solid ground (map_depth if it didn't), over map_depth, as
-// 16 bits in red and green. A surface point is in shadow if it lies farther
+// 12 bits in red and green's high half; green's low half: how much light
+// leaves it went through on the way let by (0..15; leaves are no ground,
+// LEAF_ABSORB). A surface point is in shadow if it lies farther
 // along its texel's ray than that (sun_map.gdshaderinc, sun_map_lit()).
 //
 // Drawn only when the map moves or the terrain changes, a strip at a time,
@@ -61,6 +63,7 @@ void fragment() {
 	// 0: in the light; 1: past the first hit, looking for a sky ceiling; 2:
 	// let in again by one.
 	int phase = 0;
+	float leaf_light = 1.0; // what got through leaves before the first ground
 	for (int i = 0; i < max_steps; i++) {
 		if (t > map_depth || (phase == 1 && t > hit + SKY_REACH)) {
 			break;
@@ -101,6 +104,18 @@ void fragment() {
 			t += max(step_length(d, far, s), 0.05 * s + 0.004 * t);
 			continue;
 		}
+		if (d > 0.0 && is_leaves(q)) {
+			// Leaves: on through them, losing some light (only before the
+			// ground: past a sky ceiling, let in again whole).
+			float through = max(d * 0.6, 0.5 * s);
+			if (phase == 0) {
+				leaf_light *= exp(-LEAF_ABSORB * through);
+			}
+			t_prev = t;
+			d_prev = -0.01;
+			t += through;
+			continue;
+		}
 		if (d > 0.0) {
 			if (is_sky(q)) {
 				// Sky: the light goes on through it.
@@ -132,11 +147,13 @@ void fragment() {
 	if (relit >= 0.0 && hit2 < 0.0) {
 		hit2 = t >= map_depth ? map_depth : t;
 	}
-	// 16 bits over red (high byte) and green (low byte): exact in an 8-bit
-	// target, so it's the same on every GPU (sun_map_depth() reads it back).
-	float x = floor(clamp(hit / map_depth, 0.0, 1.0) * 65535.0 + 0.5);
-	float high = floor(x / 256.0);
+	// 12 bits over red (high 8) and green (low 4), and the leaves' light in
+	// green's other 4: exact in an 8-bit target, so it's the same on every
+	// GPU (sun_map_depth(), sun_map_leaf_light() read them back).
+	float x = floor(clamp(hit / map_depth, 0.0, 1.0) * 4095.0 + 0.5);
+	float high = floor(x / 16.0);
+	float leaves = floor(clamp(leaf_light, 0.0, 1.0) * 15.0 + 0.5);
 	float lit_from = relit >= 0.0 ? floor(clamp(relit / map_depth, 0.0, 1.0) * 255.0) / 255.0 : 1.0;
 	float lit_to = relit >= 0.0 ? ceil(clamp(hit2 / map_depth, 0.0, 1.0) * 255.0) / 255.0 : 0.0;
-	COLOR = vec4(high / 255.0, (x - high * 256.0) / 255.0, lit_from, lit_to);
+	COLOR = vec4(high / 255.0, ((x - high * 16.0) * 16.0 + leaves) / 255.0, lit_from, lit_to);
 }

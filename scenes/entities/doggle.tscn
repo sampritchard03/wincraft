@@ -1,0 +1,22 @@
+[gd_scene format=3 uid="uid://d4e2d22ynpj75"]
+
+[ext_resource type="Script" uid="uid://ddre1bryu40bg" path="res://scripts/objects/entities/doggle.gd" id="1_ty63e"]
+[ext_resource type="PackedScene" uid="uid://ce155m8fbgsjl" path="res://assets/entities/doggle/doggle.glb" id="2_ty63e"]
+
+[node name="Doggle" type="DensityBody3D" unique_id=715946013]
+mass = 0.5
+bounce = 0.2
+gravity_scale = 0.212
+angular_damp = 1.0
+auto_material_properties = false
+auto_center_of_mass = false
+center_of_mass = Vector3(0, -10, 0)
+script = ExtResource("1_ty63e")
+facing_offset = -90.0
+look_bones = Dictionary[String, float]({
+"Bone": 30.0,
+"Bone.001": 30.0,
+"head": 90.0
+})
+model = ExtResource("2_ty63e")
+model_scale = 0.333

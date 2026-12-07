@@ -113,6 +113,9 @@ public:
 		Vector3i clone_shift;
 		int spread = 1; // Smooth: averages with the points this far away
 		bool redistance = true;
+		// BrushOptions: 1 shape_with_material (the shaping brushes lay
+		// `material` where they raise), 2 keep_materials (laid only on air).
+		int lay_flags = 0;
 	};
 	// A new stroke: each point's value as the stroke found it (Layer) is
 	// taken afresh, and its exact values are forgotten.
@@ -188,6 +191,7 @@ private:
 	// R32UI, level 0's size: per texel, the stroke's exact value (low 16
 	// bits, in 1/2048 voxel) and its R as the stroke found it (bits 16..23).
 	RID stroke_rid;
+	RID stroke_material_rid; // R16: each point's material as the stroke found it (a grab moves those)
 	RID dab_buffer, snap_buffer, result_buffer, brush_buffers[7];
 	int dab_capacity = 0, snap_capacity = 0, result_capacity = 0, brush_capacity = 0;
 	RID brush_set;

@@ -69,9 +69,18 @@ public:
 	// 16-bit ids (little endian).
 	void set_size(const Vector3i &p_size);
 	Vector3i get_size() const { return size; }
-	void set_origin(const Vector3 &p_origin) { origin = p_origin; }
+	// (The detail, if any, moves and scales with the grid.)
+	void set_origin(const Vector3 &p_origin) {
+		detail_origin += p_origin - origin;
+		origin = p_origin;
+	}
 	Vector3 get_origin() const { return origin; }
-	void set_voxel_size(double p_value) { voxel_size = std::max(p_value, 0.01); }
+	void set_voxel_size(double p_value) {
+		const double k = std::max(p_value, 0.01) / voxel_size;
+		detail_origin = origin + (detail_origin - origin) * (float)k;
+		detail_voxel_size *= k;
+		voxel_size = std::max(p_value, 0.01);
+	}
 	double get_voxel_size() const { return voxel_size; }
 	void set_rest(const PackedByteArray &p_bytes);
 	PackedByteArray get_rest() const;
@@ -226,6 +235,22 @@ public:
 	void fill_slices(int p_layers, uint8_t *r_texels) const;
 	// Replaces the grid (distances are repaired).
 	void init_grid(const Vector3i &p_size, const Vector3 &p_origin, double p_voxel_size, std::vector<float> &&p_density, std::vector<MaterialId> &&p_materials);
+	// The detail: the same shape at a finer grid than MAX_SIZE allows (ground
+	// copied from the terrain, SculptTerrain.selection_to_shape(), is copied
+	// voxel for voxel), for what puts it back into the terrain
+	// (stamp_shape(), features); drawing it as a body uses the grid above.
+	// Only while the shape is as it was made: any edit after drops it.
+	void set_detail_grid(const Vector3i &p_size, const Vector3 &p_origin, double p_voxel_size, std::vector<float> &&p_density, std::vector<MaterialId> &&p_materials);
+	bool has_detail() const { return !detail_rest.empty() && detail_version == version; }
+	// Density (world-sized: times its voxel size) and material at a point of
+	// its space: from the detail if it has one, else the grid.
+	double get_fine_density(const Vector3 &p_local) const;
+	int get_fine_material_at(const Vector3 &p_local) const;
+	// The finest grid it has (the detail, or the grid), for features.
+	void get_fine_grid(Vector3i &r_size, Vector3 &r_origin, double &r_voxel_size, std::vector<float> &r_density, std::vector<MaterialId> &r_materials) const;
+	// Saved (a Dictionary: empty without one).
+	void set_detail(const Dictionary &p_detail);
+	Dictionary get_detail() const;
 	// Trilinear density of this grid at a point of its space, voxels of
 	// it (beyond the grid, the edge's value less how far out).
 	float sample_local(const Vector3 &p_local) const { return sample_grid(rest, (p_local - origin) / (float)voxel_size); }
@@ -287,6 +312,12 @@ private:
 	std::vector<MaterialId> materials;
 	bool edited = false;
 	int64_t version = 0;
+	Vector3i detail_size;
+	Vector3 detail_origin;
+	double detail_voxel_size = 1.0;
+	std::vector<float> detail_rest;
+	std::vector<MaterialId> detail_materials;
+	int64_t detail_version = -1; // `version` it was made at
 	// The grid when a grab began.
 	std::vector<float> grab_rest;
 	std::vector<MaterialId> grab_materials;

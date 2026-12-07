@@ -1,4 +1,5 @@
 #include "sculpt_terrain.h"
+#include <unordered_map>
 
 #include <chrono>
 
@@ -200,6 +201,28 @@ void redistance(std::vector<float> &r_values, const Vector3i &p_size) {
 	});
 }
 
+// The material at q, taken from a grid of points (p_value, p_material by
+// point, clamped to p_lo..p_hi): of the solid one of the 8 round it nearest
+// the surface (the grass on top, not the stone under it). The nearest point
+// alone is often air, whose material is whatever it last held (stone, far
+// from any ground): tools that move material by sampling it, over and over,
+// turned all they stretched to stone.
+template <typename V, typename M>
+MaterialId solid_material_near(const Vector3 &q, const Vector3i &p_lo, const Vector3i &p_hi, V p_value, M p_material) {
+	const int x0 = (int)std::floor(q.x), y0 = (int)std::floor(q.y), z0 = (int)std::floor(q.z);
+	float best = INFINITY;
+	Vector3i at(std::clamp((int)std::lround(q.x), p_lo.x, p_hi.x), std::clamp((int)std::lround(q.y), p_lo.y, p_hi.y), std::clamp((int)std::lround(q.z), p_lo.z, p_hi.z));
+	for (int k = 0; k < 8; k++) {
+		const int x = std::clamp(x0 + (k & 1), p_lo.x, p_hi.x), y = std::clamp(y0 + ((k >> 1) & 1), p_lo.y, p_hi.y), z = std::clamp(z0 + ((k >> 2) & 1), p_lo.z, p_hi.z);
+		const float v = p_value(x, y, z);
+		if (v > 0.0f && v < best) {
+			best = v;
+			at = Vector3i(x, y, z);
+		}
+	}
+	return p_material(at.x, at.y, at.z);
+}
+
 // Points that became solid (p_needs) with no ground next to them to take a
 // material from take that of the nearest one that has one, along a path
 // through solid points (6 neighbours): a surface pushed out several voxels
@@ -327,6 +350,43 @@ bool SculptTerrain::scan_glow(const Vector3i &p_chunk, std::vector<GlowPatch> &r
 	return true;
 }
 
+void SculptTerrain::join_glow(std::vector<GlowPatch> &p_patches, const std::vector<float> *p_reach, std::vector<GlowPatch> &r_lumps, std::vector<float> &r_reach) {
+	// Each joins the first bigger one it touches (within 6 voxels of its
+	// rough radius), so a big one is one bright light rather than many
+	// overlapping ones.
+	std::vector<size_t> order(p_patches.size());
+	for (size_t i = 0; i < order.size(); i++) {
+		order[i] = i;
+	}
+	std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return p_patches[a].weight > p_patches[b].weight; });
+	std::vector<GlowSum> lumps;
+	r_reach.clear();
+	for (size_t i : order) {
+		const GlowPatch &g = p_patches[i];
+		const float own = p_reach != nullptr ? (*p_reach)[i] : 0.6f * std::cbrt(g.weight);
+		bool joined = false;
+		for (size_t k = 0; k < lumps.size() && k < 256; k++) {
+			const Vector3 middle = lumps[k].position / lumps[k].weight;
+			const float d = middle.distance_to(g.position);
+			if (d < r_reach[k] + own + 6.0f) {
+				lumps[k].add(g.position, Vector3(), g.weight);
+				r_reach[k] = std::max(r_reach[k], d + own);
+				joined = true;
+				break;
+			}
+		}
+		if (!joined) {
+			lumps.push_back(GlowSum());
+			lumps.back().add(g.position, Vector3(), g.weight);
+			r_reach.push_back(own);
+		}
+	}
+	r_lumps.clear();
+	for (const GlowSum &l : lumps) {
+		r_lumps.push_back(l.patch());
+	}
+}
+
 void SculptTerrain::bind_glow_lights(const Vector3 &p_camera) {
 	if (material.is_null()) {
 		return;
@@ -336,13 +396,15 @@ void SculptTerrain::bind_glow_lights(const Vector3 &p_camera) {
 	for (const Vector3i &c : updated) {
 		glow_chunks.erase(c);
 	}
+	const float reach_far = glow_reach();
 	// The ground's: looked over again now and then (every edited chunk is
-	// checked against the box), or when something was edited.
-	if (!updated.empty() || ++glow_frames >= 15 || glow_ground_camera.distance_to(p_camera) > 32.0f) {
+	// checked against the box), or when something was edited; joined into
+	// lumps then, not every frame.
+	if (!updated.empty() || ++glow_frames >= 15 || glow_ground_camera.distance_to(p_camera) > 32.0f * glow_scale) {
 		glow_frames = 0;
 		glow_ground_camera = p_camera;
-		glow_ground.clear();
-		const Vector3 reach(GLOW_REACH, GLOW_REACH, GLOW_REACH);
+		std::vector<GlowPatch> ground;
+		const Vector3 reach(reach_far, reach_far, reach_far);
 		const Vector3i lo = Vector3i((p_camera - reach).floor()), hi = Vector3i((p_camera + reach).ceil());
 		std::vector<Vector3i> chunks;
 		world.edited_chunks_in(lo, hi, chunks);
@@ -359,44 +421,30 @@ void SculptTerrain::bind_glow_lights(const Vector3 &p_camera) {
 			}
 			const Vector3 base((float)(c.x * C), (float)(c.y * C), (float)(c.z * C));
 			for (const GlowPatch &g : it->second) {
-				glow_ground.push_back({ base + g.position, g.color, g.weight });
+				ground.push_back({ base + g.position, g.color, g.weight });
 			}
 		}
+		join_glow(ground, nullptr, glow_ground, glow_ground_reach);
 	}
 	std::vector<GlowPatch> patches = glow_ground;
+	std::vector<float> patch_reach = glow_ground_reach;
 	for (DensityBody3D *b : DensityBody3D::all()) {
 		if (b->is_inside_tree() && b->is_visible_in_tree()) {
+			const size_t before = patches.size();
 			b->glow_patches(patches);
-		}
-	}
-	// Lumps next to each other (cells of one big star, or neighbouring
-	// chunks') as one light, so a big one is one bright light rather than
-	// many overlapping ones: each joins the first bigger one it touches
-	// (within 6 voxels of its rough radius).
-	std::sort(patches.begin(), patches.end(), [](const GlowPatch &a, const GlowPatch &b) { return a.weight > b.weight; });
-	std::vector<GlowSum> lumps;
-	std::vector<float> lump_reach;
-	for (const GlowPatch &g : patches) {
-		bool joined = false;
-		for (size_t k = 0; k < lumps.size() && k < 256; k++) {
-			const Vector3 middle = lumps[k].position / lumps[k].weight;
-			if (middle.distance_to(g.position) < lump_reach[k] + std::cbrt(g.weight) + 6.0f) {
-				lumps[k].add(g.position, Vector3(), g.weight);
-				lump_reach[k] = std::max(lump_reach[k], middle.distance_to(g.position) + 0.6f * std::cbrt(g.weight));
-				joined = true;
-				break;
+			for (size_t i = before; i < patches.size(); i++) {
+				patch_reach.push_back(0.6f * std::cbrt(patches[i].weight));
 			}
 		}
-		if (!joined) {
-			lumps.push_back(GlowSum());
-			lumps.back().add(g.position, Vector3(), g.weight);
-			lump_reach.push_back(0.6f * std::cbrt(g.weight));
-		}
 	}
-	// As lights: some light from even a speck (brightness 0.3, reaching ~8
-	// voxels); a 4 x 4 x 4 lump (64 cubic voxels) brightness 1 (the sun's)
-	// out to ~30, enough for a room; up to 1.5, ever farther. The ones
-	// lighting the most round the camera. All in the star block's color.
+	std::vector<GlowPatch> lumps;
+	std::vector<float> lump_reach;
+	join_glow(patches, &patch_reach, lumps, lump_reach);
+	// As lights (at glow_scale 1): some light from even a speck (brightness
+	// 0.3, reaching ~8 voxels); a 4 x 4 x 4 lump (64 cubic voxels)
+	// brightness 1 (the sun's) out to ~30, enough for a room; up to 1.5,
+	// ever farther. The ones lighting the most round the camera. All in the
+	// star block's color.
 	const Color star = get_material_color(MAT_STAR).srgb_to_linear();
 	struct Light {
 		Vector3 position, color;
@@ -405,18 +453,18 @@ void SculptTerrain::bind_glow_lights(const Vector3 &p_camera) {
 	std::vector<Light> lights;
 	lights.reserve(lumps.size());
 	for (size_t i = 0; i < lumps.size(); i++) {
-		const GlowPatch g = lumps[i].patch();
+		const GlowPatch &g = lumps[i];
 		const float size = std::sqrt(g.weight / 64.0f);
 		const float intensity = std::min(0.3f + 0.7f * size, 1.5f);
-		const float range = std::min(8.0f + 22.0f * size, 160.0f);
+		const float range = std::min(8.0f + 22.0f * size, 300.0f) * glow_scale;
 		const Vector3 color(star.r, star.g, star.b);
 		const float d = g.position.distance_to(p_camera);
-		if (d > range + GLOW_REACH) {
+		if (d > range + reach_far) {
 			continue;
 		}
 		const float near = std::max(d - range, 0.0f) / range;
 		// (Its rough radius: the shaders' shadow rays stop short of it.)
-		lights.push_back({ g.position, color, intensity, range, intensity / (1.0f + near * near), lump_reach[i] + 0.6f * std::cbrt(g.weight) });
+		lights.push_back({ g.position, color, intensity, range, intensity / (1.0f + near * near), lump_reach[i] });
 	}
 	const size_t count = std::min<size_t>(lights.size(), MAX_GLOW_LIGHTS);
 	std::partial_sort(lights.begin(), lights.begin() + count, lights.end(), [](const Light &a, const Light &b) { return a.score > b.score; });
@@ -920,6 +968,7 @@ double SculptTerrain::get_lod_density(const Vector3i &p_point, int p_level) {
 	return world.lod_texel(p_point.x, p_point.y, p_point.z, p_level, material) * DENSITY_STEP * (1 << p_level);
 }
 
+
 // --- Physics -------------------------------------------------------------------
 
 SculptTerrain *SculptTerrain::singleton = nullptr;
@@ -960,24 +1009,7 @@ Dictionary SculptTerrain::get_world_settings() const {
 }
 
 void SculptTerrain::set_world_settings(const Dictionary &p_settings) {
-	IslandSettings &s = island_settings;
-	s.world_type = p_settings.get("world_type", s.world_type);
-	s.seed = p_settings.get("seed", s.seed);
-	s.world_size = p_settings.get("world_size", s.world_size);
-	s.world_height = p_settings.get("world_height", s.world_height);
-	s.cell_size = p_settings.get("cell_size", s.cell_size);
-	s.island_chance = (float)(double)p_settings.get("island_chance", s.island_chance);
-	s.min_radius = (float)(double)p_settings.get("min_radius", s.min_radius);
-	s.max_radius = (float)(double)p_settings.get("max_radius", s.max_radius);
-	s.detail = (float)(double)p_settings.get("detail", s.detail);
-	s.detail_frequency = (float)(double)p_settings.get("detail_frequency", s.detail_frequency);
-	s.octaves = p_settings.get("octaves", s.octaves);
-	s.terrain_height = (float)(double)p_settings.get("terrain_height", s.terrain_height);
-	s.terrain_scale = (float)(double)p_settings.get("terrain_scale", s.terrain_scale);
-	s.caves = p_settings.get("caves", s.caves);
-	s.sea_level = (float)(double)p_settings.get("sea_level", s.sea_level);
-	s.terrain_version = p_settings.get("terrain_version", s.terrain_version);
-	VoxelWorld::tuning_from_dict(p_settings, s);
+	VoxelWorld::settings_from_dict(p_settings, island_settings);
 }
 
 TypedArray<Vector3i> SculptTerrain::get_edited_chunks() const {
@@ -1712,6 +1744,37 @@ int SculptTerrain::get_block_material(const Vector3 &p_pos) {
 	return world.point_material(at.x, at.y, at.z);
 }
 
+// How much solid ground of each material is within p_radius of p_center
+// (material id -> voxels): survival mode credits a dig, and charges a
+// build, by the change in it across the dab. Each lattice point counts as
+// one voxel, solid by how far inside the surface it is (half in at 0).
+Dictionary SculptTerrain::measure_solid(const Vector3 &p_center, double p_radius) {
+	Dictionary result;
+	if (!opened || p_radius <= 0.0) {
+		return result;
+	}
+	finish_gpu_edits();
+	const float r = (float)p_radius + 1.0f;
+	std::unordered_map<int, double> totals;
+	for (int z = (int)std::floor(p_center.z - r); z <= (int)std::ceil(p_center.z + r); z++) {
+		for (int y = (int)std::floor(p_center.y - r); y <= (int)std::ceil(p_center.y + r); y++) {
+			for (int x = (int)std::floor(p_center.x - r); x <= (int)std::ceil(p_center.x + r); x++) {
+				if ((Vector3((float)x, (float)y, (float)z) - p_center).length_squared() > r * r) {
+					continue;
+				}
+				const float solid = std::clamp(world.point(x, y, z) * DENSITY_STEP + 0.5f, 0.0f, 1.0f);
+				if (solid > 0.0f) {
+					totals[(int)world.point_material(x, y, z)] += solid;
+				}
+			}
+		}
+	}
+	for (const auto &[material, amount] : totals) {
+		result[material] = amount;
+	}
+	return result;
+}
+
 // --- Color painting ----------------------------------------------------------------
 
 void SculptTerrain::set_material_colors(const PackedColorArray &p_colors) {
@@ -2084,6 +2147,7 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 		dab.stroke_direction = options.stroke_direction;
 		dab.clone_shift = clone_shift;
 		dab.redistance = p_mode != BRUSH_PAINT && p_mode != BRUSH_SMOOTH && p_mode != BRUSH_LAYER && !clay;
+		dab.lay_flags = (options.shape_with_material ? 1 : 0) | (options.keep_materials ? 2 : 0);
 		if (gpu_dab(dab)) {
 			return;
 		}
@@ -2100,6 +2164,14 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 	std::vector<MaterialId> materials_after = materials_before;
 	std::vector<uint8_t> needs_material; // see spread_materials()
 	const MaterialId paint = (MaterialId)std::max(p_material, 0);
+	// Shaping brushes building with the brush's material, and whether what's
+	// laid keeps off ground already there (BrushOptions).
+	const bool shape_lays = options.shape_with_material && p_material >= 0 &&
+			(p_mode == BRUSH_SMOOTH || p_mode == BRUSH_FLATTEN || p_mode == BRUSH_INFLATE || p_mode == BRUSH_PINCH || p_mode == BRUSH_LAYER);
+	const bool keep = options.keep_materials;
+	// Whether a point the brush raised from v to a takes the brush's material:
+	// what it builds, and the air just outside, which carries the surface's.
+	auto lays = [&](float v, float a) { return a > v + 1e-4f && a > -2.0f && (!keep || v <= 0.0f); };
 	// Clone: what's there, from the offset (whole voxels: copied, not resampled).
 	std::vector<float> source;
 	std::vector<MaterialId> source_materials;
@@ -2145,7 +2217,7 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 						after[i] = v + (std::max(v, std::min(r - dist, C)) - v) * blend * sphere_brush_weight(dist / r);
 						// What it builds (and the air just outside, which
 						// carries the surface's material) is the brush's.
-						if (p_material >= 0 && after[i] > v + 1e-4f && after[i] > -2.0f) {
+						if (p_material >= 0 && lays(v, after[i])) {
 							materials_after[i] = paint;
 						}
 						break;
@@ -2186,9 +2258,8 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 							const Vector3 along = surface_normal * d.dot(surface_normal);
 							const Vector3 q = p_center + along + (d - along) * (1.0f + pinch_k * f);
 							after[i] = sample_before(q);
-							const Vector3i qi((int)std::lround(q.x), (int)std::lround(q.y), (int)std::lround(q.z));
-							const Vector3i qc = qi.clamp(rlo, rhi);
-							materials_after[i] = materials_before[index(qc.x, qc.y, qc.z)];
+							materials_after[i] = solid_material_near(q, rlo, rhi, [&](int qx, int qy, int qz) { return before[index(qx, qy, qz)]; },
+									[&](int qx, int qy, int qz) { return materials_before[index(qx, qy, qz)]; });
 						}
 					} break;
 					case BRUSH_PAINT:
@@ -2225,7 +2296,7 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 							const float target = std::clamp(clay_depth - l.z, -C, C);
 							const float moved = v + (target - v) * std::min(std::abs(s) * f, 1.0f);
 							after[i] = s >= 0.0f ? std::max(v, moved) : std::min(v, moved);
-							if (p_material >= 0 && after[i] > v + 1e-4f && after[i] > -2.0f) {
+							if (p_material >= 0 && lays(v, after[i])) {
 								materials_after[i] = paint;
 							}
 						}
@@ -2238,7 +2309,7 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 							const float target = std::clamp(clay_depth - (p - p_center).dot(surface_normal), -C, C);
 							const float moved = v + (target - v) * std::min(std::abs(s) * f, 1.0f);
 							after[i] = s >= 0.0f ? std::max(v, moved) : std::min(v, moved);
-							if (p_material >= 0 && after[i] > v + 1e-4f && after[i] > -2.0f) {
+							if (p_material >= 0 && lays(v, after[i])) {
 								materials_after[i] = paint;
 							}
 						}
@@ -2252,6 +2323,12 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 							}
 						}
 					} break;
+				}
+				if (shape_lays) {
+					if (lays(v, after[i])) {
+						materials_after[i] = paint;
+					}
+					continue;
 				}
 				// Ground raised where there was air takes the material of
 				// the ground next to it nearest the surface (the grass on
@@ -2850,7 +2927,7 @@ void SculptTerrain::commit_gpu_dab(const Vector3i &p_lo, const Vector3i &p_hi, c
 							uint8_t now[2];
 							render_bytes(data.material[i], now);
 							if (now[0] != g || now[1] != bb) {
-								data.material[i] = (g & 0x80) ? (MaterialId)(MATERIAL_COLOR_BIT | (g & 0x7F) << 8 | bb) : (g >= 16 ? (MaterialId)(g << 8 | bb) : (MaterialId)g);
+								data.material[i] = (g & 0x80) ? (MaterialId)(MATERIAL_COLOR_BIT | (g & 0x7F) << 8 | bb) : (MaterialId)g; // (a block: its layer, render_layer())
 							}
 							changed_lo = changed_lo.min(Vector3i(x, y, z));
 							changed_hi = changed_hi.max(Vector3i(x, y, z));
@@ -3152,6 +3229,12 @@ void SculptTerrain::warp(const PackedVector3Array &p_centers, const PackedVector
 		dab.falloff = brush_options().falloff;
 		dab.shape = brush_options().shape;
 		dab.plane_normal = deltas[0];
+		dab.lay_flags = (brush_options().shape_with_material ? 1 : 0) | (brush_options().keep_materials ? 2 : 0);
+		if (brush_options().material >= 0) {
+			uint8_t bytes[2];
+			render_bytes((MaterialId)brush_options().material, bytes);
+			dab.material = bytes[0] | bytes[1] << 8;
+		}
 		const bool on_gpu = count == 1 && gpu_dab(dab);
 		if (on_gpu || grab_gpu == GRAB_ON_GPU) {
 			grab_gpu = GRAB_ON_GPU;
@@ -3216,14 +3299,23 @@ void SculptTerrain::warp(const PackedVector3Array &p_centers, const PackedVector
 		return lerp(lerp(lerp(c[0], c[1], tx), lerp(c[2], c[3], tx), ty), lerp(lerp(c[4], c[5], tx), lerp(c[6], c[7], tx), ty), tz);
 	};
 
-	// Material moves with the terrain: the nearest point's to where the value came from.
+	// Material moves with the terrain: from where the value came from.
+	const Vector3i anywhere(INT32_MIN / 2, INT32_MIN / 2, INT32_MIN / 2);
 	auto source_material = [&](const Vector3 &q) -> MaterialId {
-		const int x = (int)std::lround(q.x), y = (int)std::lround(q.y), z = (int)std::lround(q.z);
 		if (p_grab) {
-			return in_box(x, y, z) ? snap_materials[index(x, y, z)] : snapshot_material(x, y, z);
+			return solid_material_near(q, anywhere, -anywhere, snap_point, [&](int x, int y, int z) {
+				return in_box(x, y, z) ? snap_materials[index(x, y, z)] : snapshot_material(x, y, z);
+			});
 		}
-		return materials_before[index(std::clamp(x, rlo.x, rhi.x), std::clamp(y, rlo.y, rhi.y), std::clamp(z, rlo.z, rhi.z))];
+		return solid_material_near(q, rlo, rhi, [&](int x, int y, int z) { return before[index(x, y, z)]; },
+				[&](int x, int y, int z) { return materials_before[index(x, y, z)]; });
 	};
+	// Building with the brush's material (BrushOptions::shape_with_material):
+	// what the move raised above how it was (a grab: when it began) takes it.
+	const BrushOptions &options = brush_options();
+	const bool shape_lays = options.shape_with_material && options.material >= 0;
+	const MaterialId paint = (MaterialId)std::max(options.material, 0);
+	auto lays = [&](float v, float a) { return shape_lays && a > v + 1e-4f && a > -2.0f && (!options.keep_materials || v <= 0.0f); };
 
 	brush_lap(BRUSH_T_READ);
 	std::vector<float> after = before;
@@ -3302,8 +3394,9 @@ void SculptTerrain::warp(const PackedVector3Array &p_centers, const PackedVector
 							moved = true;
 						}
 					}
-					after[index(x, y, z)] = moved ? value : snap_point(x, y, z);
-					materials_after[index(x, y, z)] = source_material(from);
+					const float start = snap_point(x, y, z);
+					after[index(x, y, z)] = moved ? value : start;
+					materials_after[index(x, y, z)] = lays(start, after[index(x, y, z)]) ? paint : source_material(from);
 				}
 			}
 		});
@@ -3332,7 +3425,9 @@ void SculptTerrain::warp(const PackedVector3Array &p_centers, const PackedVector
 					const float sourced = source(p - displacement);
 					after[index(x, y, z)] = std::max(sourced, std::min(capsule, C));
 					materials_after[index(x, y, z)] = source_material(p - displacement);
-					if (sourced <= 0.0f && capsule > 0.0f) {
+					if (lays(before[index(x, y, z)], after[index(x, y, z)])) {
+						materials_after[index(x, y, z)] = paint;
+					} else if (sourced <= 0.0f && capsule > 0.0f) {
 						// The tendril beyond what it grabbed: from what it grew out of.
 						needs_material[index(x, y, z)] = 1;
 					}
@@ -3444,6 +3539,11 @@ void SculptTerrain::twist(const PackedVector3Array &p_centers, const Array &p_ba
 		auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
 		return lerp(lerp(lerp(c[0], c[1], tx), lerp(c[2], c[3], tx), ty), lerp(lerp(c[4], c[5], tx), lerp(c[6], c[7], tx), ty), tz);
 	};
+	const Vector3i anywhere(INT32_MIN / 2, INT32_MIN / 2, INT32_MIN / 2);
+	const BrushOptions &options = brush_options();
+	const bool shape_lays = options.shape_with_material && options.material >= 0;
+	const MaterialId paint = (MaterialId)std::max(options.material, 0);
+	auto lays = [&](float v, float a) { return shape_lays && a > v + 1e-4f && a > -2.0f && (!options.keep_materials || v <= 0.0f); };
 	std::vector<float> after = before;
 	std::vector<MaterialId> materials_after = materials_before;
 	// Each point p looks for the material that lands on it: at distance u
@@ -3504,9 +3604,11 @@ void SculptTerrain::twist(const PackedVector3Array &p_centers, const Array &p_ba
 						h0 = h1;
 					}
 				}
-				after[index(x, y, z)] = moved ? value : snap_point(x, y, z);
-				const int mx = (int)std::lround(from.x), my = (int)std::lround(from.y), mz = (int)std::lround(from.z);
-				materials_after[index(x, y, z)] = in_box(mx, my, mz) ? snap_materials[index(mx, my, mz)] : snapshot_material(mx, my, mz);
+				const float start = snap_point(x, y, z);
+				after[index(x, y, z)] = moved ? value : start;
+				materials_after[index(x, y, z)] = lays(start, after[index(x, y, z)]) ? paint : solid_material_near(from, anywhere, -anywhere, snap_point, [&](int mx, int my, int mz) {
+					return in_box(mx, my, mz) ? snap_materials[index(mx, my, mz)] : snapshot_material(mx, my, mz);
+				});
 			}
 		}
 	});
@@ -3525,6 +3627,28 @@ void SculptTerrain::twist(const PackedVector3Array &p_centers, const Array &p_ba
 	grab_lo = lo;
 	grab_hi = hi;
 	grab_has_box = true;
+}
+
+double SculptTerrain::edited_clearance(const Vector3 &p, double p_reach) const {
+	// The chunks the reach touches, nearest edited one's box.
+	const int C = VoxelWorld::CHUNK;
+	const double r = std::min(p_reach, 160.0);
+	const Vector3i c0((int)std::floor((p.x - r) / C), (int)std::floor((p.y - r) / C), (int)std::floor((p.z - r) / C));
+	const Vector3i c1((int)std::floor((p.x + r) / C), (int)std::floor((p.y + r) / C), (int)std::floor((p.z + r) / C));
+	double nearest = p_reach;
+	for (int z = c0.z; z <= c1.z; z++) {
+		for (int y = c0.y; y <= c1.y; y++) {
+			for (int x = c0.x; x <= c1.x; x++) {
+				if (!world.chunk_edited(Vector3i(x, y, z))) {
+					continue;
+				}
+				const Vector3 lo((float)(x * C), (float)(y * C), (float)(z * C));
+				const Vector3 out = (lo - p).max(Vector3()) + (p - (lo + Vector3(C, C, C))).max(Vector3());
+				nearest = std::min(nearest, (double)out.length());
+			}
+		}
+	}
+	return nearest;
 }
 
 Variant SculptTerrain::raycast(const Vector3 &p_from, const Vector3 &p_dir, double p_max_distance) {
@@ -3556,6 +3680,13 @@ Variant SculptTerrain::raycast(const Vector3 &p_from, const Vector3 &p_dir, doub
 			coarse_step = 0.0;
 		}
 		if (coarse_step > 0.0) {
+			// The coarse density is the generator's, which knows nothing of
+			// edits: no farther than the nearest edited chunk. (A long step
+			// over flat ground went right through something thin built
+			// there, a snake or a wall, from close by.)
+			coarse_step = std::min(coarse_step, edited_clearance(p, coarse_step) - 1.0);
+		}
+		if (coarse_step > 1.0) {
 			prev = t;
 			t += coarse_step;
 			continue;
@@ -3573,6 +3704,45 @@ Variant SculptTerrain::raycast(const Vector3 &p_from, const Vector3 &p_dir, doub
 		t += std::max(-v * 0.5, 0.25);
 	}
 	return Variant();
+}
+
+void SculptTerrain::set_biomes(const Array &p_biomes) {
+	if (opened) {
+		WARN_PRINT("SculptTerrain.set_biomes(): the world is already open; ground generated so far keeps the old biomes.");
+	}
+	std::vector<Dictionary> list;
+	for (int64_t i = 0; i < p_biomes.size() && (int)list.size() < VoxelWorld::MAX_BIOMES - 1; i++) {
+		list.push_back(p_biomes[i]);
+	}
+	world.set_biomes(list);
+}
+
+int SculptTerrain::get_biome_at(const Vector3 &p_position) const {
+	const int ws = world.get_settings().world_size;
+	const float x = std::fmod(std::fmod(p_position.x, (float)ws) + (float)ws, (float)ws), z = std::fmod(std::fmod(p_position.z, (float)ws) + (float)ws, (float)ws);
+	return world.biomes_on() ? world.biome_at(std::floor(x), std::floor(z)) : 0;
+}
+
+PackedFloat32Array SculptTerrain::get_biome_weights(const Vector3 &p_position) const {
+	PackedFloat32Array out;
+	out.resize(world.biome_count());
+	out.fill(0.0f);
+	if (!world.biomes_on()) {
+		out.set(0, 1.0f);
+		return out;
+	}
+	const int ws = world.get_settings().world_size;
+	const float x = std::fmod(std::fmod(p_position.x, (float)ws) + (float)ws, (float)ws), z = std::fmod(std::fmod(p_position.z, (float)ws) + (float)ws, (float)ws);
+	VoxelWorld::BiomeMix mix;
+	world.biome_mix(x, z, mix);
+	for (int i = 0; i < mix.n; i++) {
+		out.set(mix.id[i], mix.w[i]);
+	}
+	return out;
+}
+
+int SculptTerrain::get_biome_count() const {
+	return world.biome_count();
 }
 
 void SculptTerrain::set_features(const Array &p_features) {
@@ -3595,6 +3765,7 @@ void SculptTerrain::set_features(const Array &p_features) {
 			def.grows_on.push_back((MaterialId)grows_on[k]);
 		}
 		def.min_up = std::cos((float)Math::deg_to_rad((double)d.get("max_slope", 90.0)));
+		def.biome_mask = (uint32_t)(int64_t)d.get("biome_mask", 0);
 		def.sink = (float)(double)d.get("sink", 1.0);
 		def.follow_slope = (float)(double)d.get("follow_slope", 0.0);
 		def.random_turn = d.get("random_turn", true);
@@ -3622,21 +3793,17 @@ void SculptTerrain::set_features(const Array &p_features) {
 				continue;
 			}
 			const Ref<DensityShape> source = model->merged();
+			// Its finest grid (a shape copied from the ground keeps it voxel
+			// for voxel as its detail), as stored (whole 1/16 steps).
 			FeatureShape shape;
-			shape.size = source->get_size().max(Vector3i(2, 2, 2));
-			if (shape.size != source->get_size()) {
+			double fine_voxel = 1.0;
+			source->get_fine_grid(shape.size, shape.origin, fine_voxel, shape.density, shape.materials);
+			if (shape.size.x < 2 || shape.size.y < 2 || shape.size.z < 2) {
 				continue; // (too thin to sample)
 			}
-			shape.origin = source->get_origin();
-			shape.voxel_size = (float)source->get_voxel_size();
-			const PackedByteArray rest = source->get_rest();
-			const PackedByteArray materials = source->get_materials();
-			const size_t n = (size_t)shape.size.x * shape.size.y * shape.size.z;
-			shape.density.resize(n);
-			shape.materials.resize(n);
-			for (size_t j = 0; j < n; j++) {
-				shape.density[j] = (int64_t)j < rest.size() ? (int8_t)rest[j] * DENSITY_STEP : -DENSITY_CLAMP;
-				shape.materials[j] = 2 * (int64_t)j + 1 < materials.size() ? (MaterialId)(materials[2 * j] | materials[2 * j + 1] << 8) : MAT_STONE;
+			shape.voxel_size = (float)fine_voxel;
+			for (float &d : shape.density) {
+				d = quantize_density(d) * DENSITY_STEP;
 			}
 			const Vector3 extent = Vector3(shape.size - Vector3i(1, 1, 1)) * shape.voxel_size;
 			for (int c = 0; c < 8; c++) {
@@ -3718,6 +3885,12 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_brush_clone_offset", "offset"), &SculptTerrain::set_brush_clone_offset);
 	ClassDB::bind_method(D_METHOD("get_brush_clone_offset"), &SculptTerrain::get_brush_clone_offset);
 	ClassDB::bind_method(D_METHOD("set_brush_stroke_direction", "direction"), &SculptTerrain::set_brush_stroke_direction);
+	ClassDB::bind_method(D_METHOD("set_brush_shape_with_material", "on"), &SculptTerrain::set_brush_shape_with_material);
+	ClassDB::bind_method(D_METHOD("get_brush_shape_with_material"), &SculptTerrain::get_brush_shape_with_material);
+	ClassDB::bind_method(D_METHOD("set_brush_keep_materials", "on"), &SculptTerrain::set_brush_keep_materials);
+	ClassDB::bind_method(D_METHOD("get_brush_keep_materials"), &SculptTerrain::get_brush_keep_materials);
+	ClassDB::bind_method(D_METHOD("set_brush_material", "material"), &SculptTerrain::set_brush_material);
+	ClassDB::bind_method(D_METHOD("get_brush_material"), &SculptTerrain::get_brush_material);
 	ClassDB::bind_method(D_METHOD("get_brush_stroke_direction"), &SculptTerrain::get_brush_stroke_direction);
 	ClassDB::bind_method(D_METHOD("set_gpu_generation", "on"), &SculptTerrain::set_gpu_generation);
 	ClassDB::bind_method(D_METHOD("get_gpu_generation"), &SculptTerrain::get_gpu_generation);
@@ -3743,6 +3916,7 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("update_view", "camera_position", "wait"), &SculptTerrain::update_view, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("apply_brush", "center", "radius", "strength", "mode", "material"), &SculptTerrain::apply_brush, DEFVAL(-1));
 	ClassDB::bind_method(D_METHOD("get_block_material", "position"), &SculptTerrain::get_block_material);
+	ClassDB::bind_method(D_METHOD("measure_solid", "center", "radius"), &SculptTerrain::measure_solid);
 	ClassDB::bind_method(D_METHOD("paint_color", "center", "radius", "color", "opacity", "hardness", "scatter", "seed"), &SculptTerrain::paint_color, DEFVAL(0.0), DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("paint_fill", "from", "radius", "threshold", "material", "color", "opacity", "scatter", "seed"), &SculptTerrain::paint_fill);
 	ClassDB::bind_method(D_METHOD("set_material_colors", "colors"), &SculptTerrain::set_material_colors);
@@ -3766,6 +3940,8 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_lod_density", "point", "level"), &SculptTerrain::get_lod_density);
 	ClassDB::bind_method(D_METHOD("get_stats"), &SculptTerrain::get_stats);
 	ClassDB::bind_method(D_METHOD("shift_origin", "offset"), &SculptTerrain::shift_origin);
+	ClassDB::bind_method(D_METHOD("set_glow_scale", "scale"), &SculptTerrain::set_glow_scale);
+	ClassDB::bind_method(D_METHOD("get_glow_scale"), &SculptTerrain::get_glow_scale);
 	ClassDB::bind_method(D_METHOD("set_gravity", "voxels_per_second_squared"), &SculptTerrain::set_gravity);
 	ClassDB::bind_method(D_METHOD("get_gravity"), &SculptTerrain::get_gravity);
 	ClassDB::bind_method(D_METHOD("set_physics_enabled", "enabled"), &SculptTerrain::set_physics_enabled);
@@ -3785,6 +3961,10 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_selection_serial"), &SculptTerrain::get_selection_serial);
 	ClassDB::bind_method(D_METHOD("stamp_shape", "shape", "transform", "material", "select"), &SculptTerrain::stamp_shape, DEFVAL(-1), DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("set_features", "features"), &SculptTerrain::set_features);
+	ClassDB::bind_method(D_METHOD("set_biomes", "biomes"), &SculptTerrain::set_biomes);
+	ClassDB::bind_method(D_METHOD("get_biome_at", "position"), &SculptTerrain::get_biome_at);
+	ClassDB::bind_method(D_METHOD("get_biome_weights", "position"), &SculptTerrain::get_biome_weights);
+	ClassDB::bind_method(D_METHOD("get_biome_count"), &SculptTerrain::get_biome_count);
 	ClassDB::bind_method(D_METHOD("select_inside_shape", "shape", "transform", "add"), &SculptTerrain::select_inside_shape);
 	ClassDB::bind_method(D_METHOD("carve_shape", "shape", "transform"), &SculptTerrain::carve_shape);
 	ClassDB::bind_method(D_METHOD("begin_extrude"), &SculptTerrain::begin_extrude);
@@ -3837,6 +4017,9 @@ void SculptTerrain::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "brush_layer_height"), "set_brush_layer_height", "get_brush_layer_height");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "brush_clone_offset"), "set_brush_clone_offset", "get_brush_clone_offset");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "brush_stroke_direction"), "set_brush_stroke_direction", "get_brush_stroke_direction");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "brush_shape_with_material"), "set_brush_shape_with_material", "get_brush_shape_with_material");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "brush_keep_materials"), "set_brush_keep_materials", "get_brush_keep_materials");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "brush_material"), "set_brush_material", "get_brush_material");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "gpu_generation"), "set_gpu_generation", "get_gpu_generation");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "gpu_brushes"), "set_gpu_brushes", "get_gpu_brushes");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "blocky_size", PROPERTY_HINT_RANGE, "0,8,1,suffix:voxels"), "set_blocky_size", "get_blocky_size");

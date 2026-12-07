@@ -8,7 +8,7 @@ extends Control
 ##   selection and undo / redo, with their icons (tool_*.png, stat_*.png);
 ## - top left, the status panel (panel.png): the current tool's hint, the
 ##   the connection's status (world.info_label);
-## - top right, frames per second and, online, the players and traffic;
+## - top right, frames per second, your height (K / L) and, online, the players and traffic;
 ## - H shows every key (the help panel), Tab held the tool wheel
 ##   (radial_menu.gd), C the color picker (world.gd's color_panel, added here).
 ##
@@ -16,6 +16,8 @@ extends Control
 
 const UiSkin := preload("res://scripts/ui/ui_skin.gd")
 const RadialMenu := preload("res://scripts/ui/radial_menu.gd")
+const Inventory := preload("res://scripts/world/inventory.gd")
+const SurvivalTools := preload("res://scripts/world/survival_tools.gd")
 
 const ICON := 32.0  # icon size in the bar, before scaling
 const DESIGN_HEIGHT := 720.0
@@ -40,11 +42,24 @@ var status_panel: PanelContainer
 var status_icon: TextureRect
 var corner: VBoxContainer
 var fps_label: Label
+var height_label: Label  # the player's height (K / L, Shift + wheel)
 var network_panel: PanelContainer
 var network_label: Label
 
 ## The bar's slots: name -> {icon: TextureRect, value: Label, caption: Label, panel}
 var slots := {}
+## Survival mode (world.survival): the hotbar instead of the bar, the
+## inventory's first slots (inventory.gd), the one in hand lit; and the
+## dig's size beside it.
+var hotbar: HBoxContainer
+var hotbar_slots: Array[Dictionary] = []  # each {panel, icon: TextureRect, count: Label}
+var dig_size_label: Label
+## Survival: the player's hit points (player_health.gd), over the hotbar,
+## and the screen's red flash as they're hurt.
+var health_row: HBoxContainer
+var health_bar: ProgressBar
+var health_label: Label
+var hurt_flash: ColorRect
 const STATUS_WIDTH := 560.0
 var shown_status := ""
 var white: ImageTexture  # the color swatch (tinted)
@@ -58,6 +73,12 @@ func _init(p_world: Node) -> void:
 	image.fill(Color.WHITE)
 	white = ImageTexture.create_from_image(image)
 
+	hurt_flash = ColorRect.new()
+	hurt_flash.color = Color(0.8, 0.05, 0.02, 0.0)
+	hurt_flash.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hurt_flash.set_anchors_preset(Control.PRESET_FULL_RECT)
+	add_child(hurt_flash)
+
 	crosshair = TextureRect.new()
 	crosshair.texture = UiSkin.texture("crosshair")
 	crosshair.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
@@ -67,6 +88,7 @@ func _init(p_world: Node) -> void:
 	_make_status()
 	_make_corner()
 	_make_bar()
+	_make_hotbar()
 	_make_help()
 
 	radial = RadialMenu.new()
@@ -86,6 +108,18 @@ func fit(p_window: Vector2) -> void:
 
 ## Each frame (world.gd's _sculpt): shows the world's state.
 func refresh() -> void:
+	if world.survival:
+		_refresh_hotbar()
+	else:
+		_refresh_bar()
+	fps_label.text = "%d FPS" % Engine.get_frames_per_second()
+	height_label.text = "Height %s" % (("%.1f" % world.player_height) if world.player_height < 10.0 else str(roundi(world.player_height)))
+	var online: String = world.network.hud_text() if not world.network.status.is_empty() else ""
+	network_label.text = online
+	network_panel.visible = not online.is_empty()
+	update_status()
+
+func _refresh_bar() -> void:
 	var tool_name: String = world.TOOL_NAMES[world.tool]
 	_set_slot("tool", UiSkin.texture(UiSkin.tool_icon(tool_name)), tool_name)
 
@@ -123,11 +157,123 @@ func refresh() -> void:
 
 	if touch_mode:
 		bar.position.x = (size.x - bar.size.x * bar.scale.x) * 0.5  # (as its values change width)
-	fps_label.text = "%d FPS" % Engine.get_frames_per_second()
-	var online: String = world.network.hud_text() if not world.network.status.is_empty() else ""
-	network_label.text = online
-	network_panel.visible = not online.is_empty()
-	update_status()
+
+func _refresh_hotbar() -> void:
+	var inventory: Inventory = world.inventory
+	for i in hotbar_slots.size():
+		var shown := hotbar_slots[i]
+		var slot: Dictionary = inventory.slots[i]
+		var icon := shown.icon as TextureRect
+		var material := int(slot.get("material", -1))
+		if material >= 0 and material < world.material_names.size():
+			icon.texture = world.block_icon(material)
+			icon.self_modulate = Color.WHITE
+		elif material >= 0:
+			icon.texture = white
+			icon.self_modulate = world.terrain.get_material_color(material)
+		elif slot.has("item"):
+			icon.texture = world.item_models.icon(slot)
+			icon.self_modulate = Color.WHITE
+		else:
+			icon.texture = null
+		(shown.count as Label).text = str(slot.count) if material >= 0 else ""
+		var lit := i == inventory.selected
+		(shown.panel as Control).modulate = Color.WHITE if lit else Color(1, 1, 1, 0.6)
+		(shown.panel as Control).scale = Vector2.ONE * (1.12 if lit else 1.0)
+	dig_size_label.text = "Size %.1f" % world.survival_dig_radius()
+	var health = world.health
+	health_bar.max_value = health.MAX_HP
+	health_bar.value = health.hp
+	health_label.text = "%d / %d" % [ceili(health.hp), int(health.MAX_HP)]
+
+## Survival mode on or off: the hotbar, or the creative bar.
+func set_survival(p_on: bool) -> void:
+	bar.visible = not p_on
+	hotbar.visible = p_on
+	health_row.visible = p_on
+
+func _make_hotbar() -> void:
+	hotbar = HBoxContainer.new()
+	hotbar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	hotbar.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	hotbar.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	hotbar.offset_bottom = -10
+	hotbar.add_theme_constant_override("separation", 6)
+	hotbar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hotbar.visible = false
+	add_child(hotbar)
+	for i in Inventory.HOTBAR:
+		var panel := PanelContainer.new()
+		panel.add_theme_stylebox_override("panel", UiSkin.box("slot", UiSkin.SLOT_MARGIN, 7.0))
+		panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		panel.custom_minimum_size = Vector2(52, 52)
+		panel.pivot_offset = Vector2(26, 52)  # (the one in hand grows upwards)
+		hotbar.add_child(panel)
+		var icon := _icon(null, 36.0)
+		icon.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+		panel.add_child(icon)
+		var key := Label.new()
+		key.theme_type_variation = "SmallLabel"
+		key.text = str(i + 1)
+		key.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+		key.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+		panel.add_child(key)
+		var count := Label.new()
+		count.size_flags_horizontal = Control.SIZE_SHRINK_END
+		count.size_flags_vertical = Control.SIZE_SHRINK_END
+		count.add_theme_constant_override("outline_size", 4)
+		count.add_theme_color_override("font_outline_color", Color.BLACK)
+		panel.add_child(count)
+		hotbar_slots.append({"panel": panel, "icon": icon, "count": count})
+	health_row = HBoxContainer.new()
+	health_row.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	health_row.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	health_row.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	health_row.offset_bottom = -76
+	health_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	health_row.visible = false
+	health_row.add_theme_constant_override("separation", 8)
+	add_child(health_row)
+	var heart := Label.new()
+	heart.text = "HP"
+	heart.add_theme_constant_override("outline_size", 4)
+	heart.add_theme_color_override("font_outline_color", Color.BLACK)
+	health_row.add_child(heart)
+	health_bar = ProgressBar.new()
+	health_bar.custom_minimum_size = Vector2(240, 16)
+	health_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	health_bar.show_percentage = false
+	health_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var back := StyleBoxFlat.new()
+	back.bg_color = Color(0.1, 0.02, 0.02, 0.75)
+	back.set_corner_radius_all(4)
+	back.set_border_width_all(2)
+	back.border_color = Color(0, 0, 0, 0.8)
+	var fill := StyleBoxFlat.new()
+	fill.bg_color = Color(0.86, 0.16, 0.12)
+	fill.set_corner_radius_all(4)
+	health_bar.add_theme_stylebox_override("background", back)
+	health_bar.add_theme_stylebox_override("fill", fill)
+	health_row.add_child(health_bar)
+	health_label = Label.new()
+	health_label.custom_minimum_size.x = 64
+	health_label.add_theme_constant_override("outline_size", 4)
+	health_label.add_theme_color_override("font_outline_color", Color.BLACK)
+	health_row.add_child(health_label)
+	var size_panel := PanelContainer.new()
+	size_panel.add_theme_stylebox_override("panel", UiSkin.box("slot", UiSkin.SLOT_MARGIN, 7.0))
+	size_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hotbar.add_child(size_panel)
+	var column := VBoxContainer.new()
+	column.add_theme_constant_override("separation", -2)
+	size_panel.add_child(column)
+	dig_size_label = Label.new()
+	dig_size_label.custom_minimum_size.x = 64
+	column.add_child(dig_size_label)
+	var caption := Label.new()
+	caption.theme_type_variation = "SmallLabel"
+	caption.text = "Ctrl+wheel"
+	column.add_child(caption)
 
 ## The status panel shows only while it has something to say.
 func update_status() -> void:
@@ -148,6 +294,7 @@ func toggle_help() -> void:
 func _process(_delta: float) -> void:
 	update_status()  # (the connection sets it too)
 	crosshair.visible = not radial.visible
+	hurt_flash.color.a = world.health.flash * 0.35 if world.survival else 0.0
 	# Drawing mode (R): the crosshair is where the mouse is.
 	var at := size * 0.5
 	if world.drawing and Input.mouse_mode == Input.MOUSE_MODE_CONFINED_HIDDEN:
@@ -195,6 +342,12 @@ func _make_corner() -> void:
 	row.add_child(_icon(UiSkin.texture("stat_fps"), 22.0))
 	fps_label = Label.new()
 	row.add_child(fps_label)
+	var height_panel := PanelContainer.new()
+	height_panel.size_flags_horizontal = Control.SIZE_SHRINK_END
+	height_panel.tooltip_text = "Your height in voxels (K / L, or Shift + wheel)"
+	corner.add_child(height_panel)
+	height_label = Label.new()
+	height_panel.add_child(height_label)
 	network_panel = PanelContainer.new()
 	network_panel.size_flags_horizontal = Control.SIZE_SHRINK_END
 	network_panel.visible = false
@@ -276,7 +429,7 @@ func _place_bar() -> void:
 
 ## Whether a point (in the HUD's viewport) is on one of its panels.
 func has_point(p_point: Vector2) -> bool:
-	var parts: Array = [status_panel, help_panel, world.color_panel, world.brush_panel]
+	var parts: Array = [status_panel, help_panel, world.color_panel, world.brush_panel, world.inventory_screen]
 	parts.append_array(corner.get_children())
 	for slot in slots.values():
 		parts.append(slot.panel)
@@ -330,6 +483,7 @@ func _icon(p_texture: Texture2D, p_size: float) -> TextureRect:
 const HELP := [
 	["Tools", ""],
 	["Tab (hold)", "Tool wheel: point at a tool, let go to pick it (holding with the physics gun: turn it with the mouse)"],
+	["U (physics gun)", "A frozen creature (RMB freezes it) to its rest pose (T-pose), and back"],
 	["1 - 0", "Draw / Inflate / Clay strips / Layer, Smooth / Pinch, Flatten, Grab / Rotate / Scale, Snake hook, Paint / Clone / Paint fill, Select (paint / fill / geometry / box), Extrude / Transform, Physics gun, Geometry / Box (Shift: cut)"],
 	["LMB / RMB", "Sculpt / carve (Inflate, Pinch, Layer, Clay strips: the opposite)"],
 	["Alt + LMB", "Any brush the other way (Draw carves, Smooth sharpens, Flatten pushes away...)"],
@@ -355,10 +509,11 @@ const HELP := [
 	["Ctrl+C / Ctrl+V", "Copy / paste the selection, or the selected objects (pasted at the crosshair)"],
 	["Ctrl+P / Ctrl+O", "Export the selection or selected object (a density shape, or a .glb model for Blender) / import a shape or .glb model (Ctrl+Shift+O: import a shape to paste)"],
 	["World", ""],
-	["F / G / X", "Throw a ball / drop a frog or chiggin / remove the one aimed at (Ctrl+Z brings it back)"],
-	["Shift+G", "Frog or chiggin for G"],
+	["F / G / X", "Throw a ball / drop a creature / remove the one aimed at (Ctrl+Z brings it back)"],
+	["Shift+G", "Which creature G drops (frog, chiggin, doggle...)"],
 	["B", "Blocky mode (its size: N)"],
 	["J", "Shadows on / off (for painting)"],
+	["I", "Flashlight on / off (lights where you aim)"],
 	["F1", "Hide / show everything on screen but the world (for screenshots)"],
 	["F2", "Render distance: full, 1/2, 1/4, 1/8"],
 	["R", "Drawing mode: the camera holds still and the mouse moves the crosshair, to sculpt with"],

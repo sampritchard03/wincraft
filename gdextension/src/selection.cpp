@@ -351,31 +351,51 @@ Ref<DensityShape> SculptTerrain::selection_to_shape(bool p_carve) {
 	const int step = std::max(1, (largest + DensityShape::MAX_SIZE - 1) / DensityShape::MAX_SIZE);
 	const Vector3i size((total.x + step - 1) / step, (total.y + step - 1) / step, (total.z + step - 1) / step);
 	const Vector3i last = first + (size - Vector3i(1, 1, 1)) * step;
-	const Vector3i n = last - first + Vector3i(1, 1, 1);
+	// Too big for a shape's grid at a voxel a point (it's coarser then): the
+	// ground voxel for voxel as its detail too, up to MAX_DETAIL points a
+	// side, so putting it back (pasted, placed, a feature) loses nothing.
+	const int MAX_DETAIL = 320;
+	const int fine_step = step > 1 ? std::max(1, (largest + MAX_DETAIL - 1) / MAX_DETAIL) : step;
+	const Vector3i fine_size((total.x + fine_step - 1) / fine_step, (total.y + fine_step - 1) / fine_step, (total.z + fine_step - 1) / fine_step);
+	const Vector3i fine_last = first + (fine_size - Vector3i(1, 1, 1)) * fine_step;
+	const Vector3i read_last = fine_last.max(last);
+	const Vector3i n = read_last - first + Vector3i(1, 1, 1);
 	std::vector<float> density((size_t)n.x * n.y * n.z);
 	std::vector<MaterialId> materials(density.size());
-	world.read_points(first, last, density.data(), worker_count(), materials.data());
+	world.read_points(first, read_last, density.data(), worker_count(), materials.data());
 	auto index = [&](int x, int y, int z) { return ((size_t)(z - first.z) * n.y + (y - first.y)) * n.x + (x - first.x); };
-	std::vector<float> grid((size_t)size.x * size.y * size.z);
-	std::vector<MaterialId> grid_materials(grid.size());
-	size_t g = 0;
-	for (int k = 0; k < size.z; k++) {
-		for (int j = 0; j < size.y; j++) {
-			for (int i = 0; i < size.x; i++, g++) {
-				const Vector3i p = first + Vector3i(i, j, k) * step;
-				const size_t w = index(p.x, p.y, p.z);
-				const float d = density[w];
-				// Unselected ground is air to the shape (the distance repair
-				// puts the distances right).
-				grid[g] = (is_selected(p.x, p.y, p.z) || d <= 0.0f ? d : -0.5f) / step;
-				grid_materials[g] = materials[w];
+	// A grid of every p_step'th point.
+	auto sample = [&](const Vector3i &p_size, int p_step, std::vector<float> &r_grid, std::vector<MaterialId> &r_materials) {
+		r_grid.resize((size_t)p_size.x * p_size.y * p_size.z);
+		r_materials.resize(r_grid.size());
+		size_t g = 0;
+		for (int k = 0; k < p_size.z; k++) {
+			for (int j = 0; j < p_size.y; j++) {
+				for (int i = 0; i < p_size.x; i++, g++) {
+					const Vector3i p = first + Vector3i(i, j, k) * p_step;
+					const size_t w = index(p.x, p.y, p.z);
+					const float d = density[w];
+					// Unselected ground is air to the shape (the distance repair
+					// puts the distances right).
+					r_grid[g] = (is_selected(p.x, p.y, p.z) || d <= 0.0f ? d : -0.5f) / p_step;
+					r_materials[g] = materials[w];
+				}
 			}
 		}
-	}
+	};
+	std::vector<float> grid;
+	std::vector<MaterialId> grid_materials;
+	sample(size, step, grid, grid_materials);
 	const Vector3 centre = (Vector3(lo) + Vector3(hi)) * 0.5f;
 	Ref<DensityShape> shape;
 	shape.instantiate();
 	shape->init_grid(size, Vector3(first) - centre, step, std::move(grid), std::move(grid_materials));
+	if (fine_step < step) {
+		std::vector<float> fine;
+		std::vector<MaterialId> fine_materials;
+		sample(fine_size, fine_step, fine, fine_materials);
+		shape->set_detail_grid(fine_size, Vector3(first) - centre, fine_step, std::move(fine), std::move(fine_materials));
+	}
 	selection_center = centre;
 
 	if (p_carve) {
@@ -506,14 +526,14 @@ void SculptTerrain::stamp_shape(const Ref<DensityShape> &p_model, const Transfor
 		for (int y = lo.y; y <= hi.y; y++) {
 			for (int x = lo.x; x <= hi.x; x++) {
 				const Vector3 local = inverse.xform(Vector3((float)x, (float)y, (float)z));
-				const float d = std::clamp((float)p_shape->get_density(local) * scale, -C, C);
+				const float d = std::clamp((float)p_shape->get_fine_density(local) * scale, -C, C);
 				const size_t i = index(x, y, z);
 				// The union: the more solid of the two, the shape's material
 				// where it's the surface.
 				if (d > before[i]) {
 					after[i] = d;
 					if (d > -2.0f) {
-						materials_after[i] = (MaterialId)(p_material >= 0 ? p_material : p_shape->get_material_at(local));
+						materials_after[i] = (MaterialId)(p_material >= 0 ? p_material : p_shape->get_fine_material_at(local));
 					}
 				}
 				if (d > -0.5f) {

@@ -309,6 +309,8 @@ func _on_peer_connected(p_id: int) -> void:
 	print("Network: player %d joined, sending %d of %d edited chunks now (the rest as they come near)" % [p_id, needed, chunks.size()])
 	var settings: Dictionary = world.terrain.get_world_settings()
 	settings["extras"] = world.world_extras  # (sky, features...: the scripts' tuning)
+	if world.day_cycle != null and world.day_cycle.on:
+		settings["sky"] = world.day_cycle.save_state()  # (day and night, the orbits: theirs starts at ours)
 	_welcome.rpc_id(p_id, settings, spawn, needed, world_id)
 	# Every object, with its owner (they appear once the joiner's world is ready).
 	for id in bodies:

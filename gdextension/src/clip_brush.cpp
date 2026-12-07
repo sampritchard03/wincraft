@@ -47,7 +47,7 @@ struct GpuDab {
 	float surface_normal[4]; // w: layer
 	float stroke_direction[4]; // w: clay depth
 	float extra[4]; // x: pinch, y: smooth's spread
-	uint32_t ids[4]; // x: the dab's serial (tiles it brushed hold it)
+	uint32_t ids[4]; // x: the dab's serial (tiles it brushed hold it), y: lay flags
 };
 static_assert(sizeof(GpuDab) == 208, "std430 layout");
 
@@ -62,6 +62,7 @@ layout(set = 0, binding = 1) uniform sampler3D level_texture; // (level 0 again,
 #define LEVEL_FETCH(c) texelFetch(level_texture, c, 0)
 #endif
 layout(set = 0, binding = 2, r32ui) uniform restrict uimage3D stroke_image;
+layout(set = 0, binding = 13, r16ui) uniform restrict uimage3D stroke_material_image;
 struct Dab {
 	ivec4 lo, n, rlo, rn, clone, misc;
 	vec4 center, plane_point, plane_normal, surface_normal, stroke_direction, extra;
@@ -178,6 +179,30 @@ float sample_before(vec3 q) {
 	float x01 = mix(value(ivec3(i0.x, i0.y, i1.z)), value(ivec3(i1.x, i0.y, i1.z)), f.x);
 	float x11 = mix(value(ivec3(i0.x, i1.y, i1.z)), value(i1), f.x);
 	return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+}
+// Whether a point raised from v to a takes the dab's material: what it
+// builds, and the air just outside (lay flag 2: only where there was air).
+bool lays(float v, float a) {
+	return a > v + 1e-4 && a > -2.0 && ((D.ids.y & 2u) == 0u || v <= 0.0);
+}
+// The material at q: of the solid point of the 8 round it nearest the
+// surface (the nearest point alone is often air, holding stone: see
+// solid_material_near() on the CPU). p_start: as the stroke found them
+// (a grab's earlier frames have written over what's there now).
+uint solid_material_near(vec3 q, bool p_start) {
+	ivec3 lo = D.rlo.xyz, hi = D.rlo.xyz + D.rn.xyz - 1;
+	ivec3 i0 = ivec3(floor(q));
+	ivec3 at = clamp(ivec3(round(q)), lo, hi);
+	float best = INF;
+	for (int k = 0; k < 8; k++) {
+		ivec3 c = clamp(i0 + ivec3(k & 1, (k >> 1) & 1, (k >> 2) & 1), lo, hi);
+		float v = p_start ? start_at(c) : value(c);
+		if (v > 0.0 && v < best) {
+			best = v;
+			at = c;
+		}
+	}
+	return p_start ? imageLoad(stroke_material_image, wrap3(at)).r : material_of(texel(at));
 }
 vec3 strip_frame(vec3 d, vec3 nrm, vec3 dir) {
 	vec3 along = dir - nrm * dot(dir, nrm);
@@ -317,6 +342,7 @@ void main() {
 		ivec3 s = snaps[D.misc.z + i / 4096].xyz * 16 + unflatten(i % 4096, ivec3(16));
 		int q = stored_of(LEVEL_FETCH(s));
 		imageStore(stroke_image, s, uvec4((uint(q + 128) << 16) | (uint(q * 128) & 0xFFFFu)));
+		imageStore(stroke_material_image, s, uvec4(material_of(LEVEL_FETCH(s))));
 	} else if (PASS == 1) { // PASS_BRUSH
 		ivec3 w = D.rlo.xyz + unflatten(i, D.rn.xyz);
 		vec4 t = texel(w);
@@ -335,7 +361,7 @@ void main() {
 				float sw = f == 0 ? 1.0 : weight;
 				float target = mode == 0 ? max(v, min(r - dist, C)) : min(v, max(dist - r, -C));
 				a = v + (target - v) * D.plane_normal.w * sw;
-				if (mode == 0 && material >= 0 && a > v + 1e-4 && a > -2.0) {
+				if (mode == 0 && material >= 0 && lays(v, a)) {
 					m = uint(material);
 				}
 			} else if (mode == 2) { // Smooth
@@ -362,7 +388,7 @@ void main() {
 					vec3 along = D.surface_normal.xyz * dot(d, D.surface_normal.xyz);
 					vec3 q = D.center.xyz + along + (d - along) * (1.0 + D.extra.x * weight);
 					a = sample_before(q);
-					m = material_of(texel(clamp(ivec3(round(q)), D.rlo.xyz, D.rlo.xyz + D.rn.xyz - 1)));
+					m = solid_material_near(q, false);
 				}
 			} else if (mode == 7) { // Layer
 				float start = float(int((imageLoad(stroke_image, wrap3(w)).r >> 16) & 255u) - 128) / 16.0;
@@ -380,7 +406,7 @@ void main() {
 					float target = clamp(D.stroke_direction.w - l.z, -C, C);
 					float moved = v + (target - v) * min(abs(s) * sw, 1.0);
 					a = s >= 0.0 ? max(v, moved) : min(v, moved);
-					if (material >= 0 && a > v + 1e-4 && a > -2.0) {
+					if (material >= 0 && lays(v, a)) {
 						m = uint(material);
 					}
 				}
@@ -389,7 +415,7 @@ void main() {
 					float target = clamp(D.stroke_direction.w - dot(d, D.surface_normal.xyz), -C, C);
 					float moved = v + (target - v) * min(abs(s) * weight, 1.0);
 					a = s >= 0.0 ? max(v, moved) : min(v, moved);
-					if (material >= 0 && a > v + 1e-4 && a > -2.0) {
+					if (material >= 0 && lays(v, a)) {
 						m = uint(material);
 					}
 				}
@@ -432,9 +458,12 @@ void main() {
 						h0 = h1;
 					}
 				}
-				a = clamp(moved ? best : start_at(w), -C, C);
-				if (moved) {
-					m = material_of(texel(ivec3(round(from))));
+				float start = start_at(w);
+				a = clamp(moved ? best : start, -C, C);
+				if ((D.ids.y & 1u) != 0u && material >= 0 && lays(start, a)) {
+					m = uint(material);
+				} else if (moved) {
+					m = solid_material_near(from, true);
 				}
 			} else if (mode == 9) { // Clone
 				if (weight > 0.0) {
@@ -448,8 +477,14 @@ void main() {
 			}
 			// Ground raised where there was air: the material of the ground
 			// next to it nearest the surface.
+			bool shaping = mode == 2 || mode == 3 || mode == 5 || mode == 6 || mode == 7;
 			bool grows = mode == 2 || mode == 3 || mode == 5 || mode == 7 || ((mode == 8 || mode == 12) && material < 0);
-			if (grows && v <= 0.0 && a > 0.0) {
+			if (shaping && (D.ids.y & 1u) != 0u && material >= 0) {
+				// Building with the brush's material (shape_with_material).
+				if (lays(v, a)) {
+					m = uint(material);
+				}
+			} else if (grows && v <= 0.0 && a > 0.0) {
 				float best = INF;
 				for (int k = 0; k < 6; k++) {
 					float there = value(w + SIDES[k]);
@@ -576,6 +611,10 @@ bool ClipGpu::make_stroke_texture() {
 	stroke_rid = rd->texture_create(format, view);
 	ERR_FAIL_COND_V_MSG(!stroke_rid.is_valid(), false, "ClipGpu brush: couldn't make the stroke texture.");
 	rd->texture_clear(stroke_rid, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	format->set_format(RenderingDevice::DATA_FORMAT_R16_UINT);
+	stroke_material_rid = rd->texture_create(format, view);
+	ERR_FAIL_COND_V_MSG(!stroke_material_rid.is_valid(), false, "ClipGpu brush: couldn't make the stroke material texture.");
+	rd->texture_clear(stroke_material_rid, Color(0, 0, 0, 0), 0, 1, 0, 1);
 	const int nblocks = size / BLOCK;
 	snap_serial.assign((size_t)nblocks * nblocks * nblocks, 0);
 	brush_set_stale = true;
@@ -590,7 +629,7 @@ void ClipGpu::release_brush() {
 		rd->free_rid(brush_set);
 	}
 	brush_set = RID();
-	for (RID *rid : { &stroke_rid, &dab_buffer, &snap_buffer, &result_buffer, &brush_buffers[0], &brush_buffers[1], &brush_buffers[2], &brush_buffers[3],
+	for (RID *rid : { &stroke_rid, &stroke_material_rid, &dab_buffer, &snap_buffer, &result_buffer, &brush_buffers[0], &brush_buffers[1], &brush_buffers[2], &brush_buffers[3],
 				 &brush_buffers[4], &brush_buffers[5], &brush_buffers[6] }) {
 		if (rid->is_valid()) {
 			rd->free_rid(*rid);
@@ -701,6 +740,7 @@ void ClipGpu::prepare_dabs(std::vector<Vector3i> &r_touched, std::vector<uint8_t
 		g.extra[0] = d.pinch_k;
 		g.extra[1] = (float)d.spread;
 		g.ids[0] = ++dab_serial;
+		g.ids[1] = (uint32_t)d.lay_flags;
 		results += (int64_t)n.x * n.y * n.z;
 		snap_count += (int64_t)dab_snaps[k].size();
 		// The level 0 blocks it may write, for the bricks.
@@ -762,6 +802,7 @@ void ClipGpu::prepare_dabs(std::vector<Vector3i> &r_touched, std::vector<uint8_t
 			uniforms.push_back(sampled);
 		}
 		add(RenderingDevice::UNIFORM_TYPE_IMAGE, 2, stroke_rid);
+		add(RenderingDevice::UNIFORM_TYPE_IMAGE, 13, stroke_material_rid);
 		add(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 3, dab_buffer);
 		add(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 4, snap_buffer);
 		for (int b = 0; b < 7; b++) {

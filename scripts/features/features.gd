@@ -164,6 +164,7 @@ static func register(p_terrain: SculptTerrain, p_extras := {}) -> void:
 		feature.follow_slope = float(rule.get("follow_slope", feature.follow_slope))
 		feature.random_turn = bool(rule.get("random_turn", feature.random_turn))
 		var entry: Dictionary = feature.to_dict()
+		entry["biome_mask"] = load("res://scripts/world/biomes.gd").mask(rule.get("biomes", []), p_extras)
 		if entry.shapes.is_empty():
 			push_warning("Feature %s has no shapes: left out" % feature.id)
 			continue

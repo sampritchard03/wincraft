@@ -10,10 +10,7 @@ extends Node
 ## drawn separately at full resolution.
 @export var screen : SubViewportContainer
 @export var camera : Camera3D
-@export var forg_scene : PackedScene
-## What G drops (Shift+G switches): a frog or a chiggin.
-const CHIGGIN_SCENE := preload("res://scenes/entities/chiggin.tscn")
-const CREATURE_NAMES := ["Frog", "Chiggin"]
+## What G drops (Shift+G switches): which of creatures.gd KINDS.
 var creature := 0
 ## A message shown in the status panel for a moment (notice_until, msec).
 var notice := ""
@@ -44,7 +41,7 @@ var body_camera: Camera3D
 ## How far away you can sculpt, in voxels.
 @export var reach := 300.0
 ## Player height in voxels (the camera is at the top).
-@export var player_height := 42.0
+@export var player_height := 16.0
 ## Player width: the radius of its capsule, in voxels.
 @export var player_radius := 3.0
 ## Voxels per second squared.
@@ -71,6 +68,7 @@ var spawner: Spawner
 ## World features (features.gd): trees, mushrooms... given to the terrain's
 ## generator before the world opens.
 const Features := preload("res://scripts/features/features.gd")
+const Biomes := preload("res://scripts/world/biomes.gd")
 ## The saved worlds (the menu's): which one this opens.
 const Worlds := preload("res://scripts/menu/worlds.gd")
 const PauseMenu := preload("res://scripts/ui/pause_menu.gd")
@@ -78,6 +76,52 @@ const MENU_SCENE := "res://scenes/main_menu.tscn"
 ## The open world's extra settings (world_settings.gd's "extra" ones: sky,
 ## features, gravity), as apply_extras() applied them.
 var world_extras := {}
+## Survival mode (the world's "Game mode"): no tools but digging (left
+## button) and building (right) with material from the inventory; digging
+## drops what it takes (material_drops.gd), and walking up to it picks it
+## up. Ctrl + wheel sets the dig's size, the wheel or 1-9 the slot in hand.
+var survival := false
+const Inventory := preload("res://scripts/world/inventory.gd")
+const MaterialDrops := preload("res://scripts/objects/material_drops.gd")
+const InventoryScreen := preload("res://scripts/ui/inventory_screen.gd")
+var inventory_screen: InventoryScreen  # (E in survival: the slots and the crafting canvas)
+var inventory := Inventory.new()
+var drops: MaterialDrops
+var survival_radius := 2.0
+const SurvivalTools := preload("res://scripts/world/survival_tools.gd")
+const ItemModels := preload("res://scripts/world/item_models.gd")
+var item_models: ItemModels  # (survival's tools as 3D models, and their icons)
+var held_view: MeshInstance3D  # the tool in hand, in front of the camera
+var survival_blocking := false  # a sword held up (the right button)
+const PlayerHealth := preload("res://scripts/world/player_health.gd")
+var health := PlayerHealth.new(self)  # survival: the player's hit points (made here: loading the player sets them)
+const Carrying := preload("res://scripts/world/carrying.gd")
+var carrying: Carrying  # survival: E picks up small creatures and objects
+const SurvivalHoog := preload("res://scripts/world/survival_hoog.gd")
+var hoog: SurvivalHoog  # survival: the queschig hoog in hand (its hook, its tether)
+const DeathEffect := preload("res://scripts/objects/entities/death_effect.gd")
+const Creature := preload("res://scripts/objects/entities/creature.gd")
+## Crouching (Shift, walking): the eye and the capsule this much of the
+## player's height (CROUCH_HEIGHT while held, eased), and slower.
+const CROUCH_HEIGHT := 0.66
+const CROUCH_SPEED := 0.5
+var crouch := 1.0
+var entity_distance := 500.0  # graphics: creatures shown this far (voxels) before they're put away (creatures.gd)
+var _creative_brush_flags: Array = []  # [shape_with_material, keep_materials] creative had, while survival forces them
+const SHAPE_STRENGTH := 8.0  # scraping, smoothing, flattening: the brush's strength
+const DROP_COUNT := 50  # Q throws this much of the material in hand (Ctrl + Q: all of it)
+const BLOCK_SPEED := 0.5  # walking while blocking
+const BLOCK_PUSH := 30.0  # how hard blocking shoves creatures in front off
+const SURVIVAL_BUILD_SPEED := 10.0  # how fast building goes (the brush's strength)
+const SURVIVAL_DABS := 3  # most dig dabs a frame
+## Survival's starting tools, handed out once per player (inventory.kit_given).
+const STARTING_TOOLS := ["pickaxe"]
+const SURVIVAL_REACH_HEIGHTS := 2.5  # reach, in player heights
+## Keys that do nothing in survival (they're creative's: tools, objects,
+## symmetry, flying...).
+const SURVIVAL_BLOCKED_KEYS := [KEY_C, KEY_R, KEY_N, KEY_T, KEY_ENTER, KEY_KP_ENTER, KEY_BACKSPACE, KEY_P, KEY_B, KEY_F, KEY_G,
+	KEY_U, KEY_X, KEY_BRACKETLEFT, KEY_BRACKETRIGHT, KEY_E, KEY_Z, KEY_EQUAL, KEY_KP_ADD, KEY_MINUS, KEY_KP_SUBTRACT,
+	KEY_V, KEY_K, KEY_L]
 var pause_menu: Control
 ## Multiplayer (network.gd): hosting or joining, from the command line.
 const Network := preload("res://scripts/world/network.gd")
@@ -135,12 +179,26 @@ var block_icons := {}  # material -> ImageTexture, for the HUD
 ## Sun shadows from shadow maps (sun_shadows.gd).
 const SunShadows := preload("res://scripts/world/sun_shadows.gd")
 var sun_shadows: SunShadows
+## Day and night (day_cycle.gd: the world's Sky tab), or null before the
+## world is ready. Ask time_of_day(), day_phase(), is_night().
+const DayCycle := preload("res://scripts/world/day_cycle.gd")
+var day_cycle: DayCycle
 ## VR (vr.gd): a PC headset through OpenXR, when the game was started with
 ## --xr-mode on (or -- --vr-sim). Null otherwise: everything VR does is
 ## behind it, so flat play is as it was.
 const VR := preload("res://scripts/world/vr.gd")
 var vr: VR
 var shadows_on := true  # J
+var flashlight_on := false  # I
+## The flashlight (I): its reach in player heights, its cone's half angle
+## (degrees) and its light (linear, times brightness).
+const FLASHLIGHT_REACH := 10.0
+const FLASHLIGHT_ANGLE := 28.0
+const FLASHLIGHT_COLOR := Vector3(1.6, 1.45, 1.2)
+## Star light's reach (SculptTerrain.glow_scale), per voxel of the player's
+## height: at 42, a fist of star (4^3 voxels) lights about three player
+## heights round it.
+const GLOW_SCALE_PER_HEIGHT := 1.0 / 12.0
 ## F1: everything on screen but the world hidden (the HUD layer: crosshair,
 ## bar, panels; and the brush sphere), for screenshots.
 var gui_hidden := false
@@ -297,6 +355,8 @@ var box_a := Vector3.ZERO
 var box_distance := -1.0  # the far corner's distance along the crosshair (-1: on the ground)
 var box_preview: DensityBody3D = null
 var box_preview_cut := false
+## The shape tool's previews of its symmetry copies (box_preview is the shape itself).
+var shape_copy_previews: Array[DensityBody3D] = []
 var box_shown := PackedVector3Array()  # the corners the preview was made from
 
 enum Tool { DRAW, SMOOTH, FLATTEN, GRAB, SNAKE_HOOK, PAINT, SELECT_PAINT, SELECT_FILL, PHYSICS_GUN, SELECT_GEOMETRY, EXTRUDE, TRANSFORM, GEOMETRY,
@@ -454,6 +514,8 @@ func _ready() -> void:
 	layer.add_child(hud)
 	brush_panel = BrushPanel.new(self)
 	hud.add_child(brush_panel)
+	inventory_screen = InventoryScreen.new(self)
+	hud.add_child(inventory_screen)
 	load_brush_settings.call_deferred()
 	var names: Array = []
 	for t in WHEEL_TOOLS:
@@ -479,6 +541,7 @@ func _ready() -> void:
 			Worlds.touch(Worlds.current)
 			world_extras = Worlds.read_extras(Worlds.current)
 	Features.register(terrain, world_extras)  # (part of the world's generation: before it opens)
+	Biomes.register(terrain, world_extras)
 	apply_extras(world_extras)
 	if network.is_joining() and await _join():
 		pass  # the host's world is open, and we stand next to the host
@@ -489,6 +552,22 @@ func _ready() -> void:
 	pitch = camera.rotation.x
 	terrain.gravity = gravity  # what the physics bodies fall with
 	_make_player()
+	add_to_group("world")  # (creatures find it: chiggin.gd)
+	add_child(health)
+	carrying = Carrying.new(self)
+	add_child(carrying)
+	hoog = SurvivalHoog.new(self)
+	add_child(hoog)
+	item_models = ItemModels.new(self)
+	add_child(item_models)
+	drops = MaterialDrops.new(self)
+	camera.get_parent().add_child(drops)
+	held_view = MeshInstance3D.new()
+	held_view.name = "HeldTool"
+	held_view.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	held_view.visible = false
+	camera.add_child(held_view)
+	set_survival(survival)
 	objects = PhysicsObjects.new(terrain)
 	camera.get_parent().add_child(objects)
 	creatures = Creatures.new(self)
@@ -518,6 +597,7 @@ func _join() -> bool:
 		terrain.set_world_settings(network.host_settings)
 		world_extras = network.host_settings.get("extras", {})
 		Features.register(terrain, world_extras)
+		Biomes.register(terrain, world_extras)
 		apply_extras(world_extras)
 		terrain.open_world()
 		network.world_opened()
@@ -535,23 +615,28 @@ func _join() -> bool:
 ## nearest island, looking at it.
 func _place_at_start() -> void:
 	if not _load_player():
-		# Start off the edge of the nearest island, looking at it.
+		respawn(world_spawn())
 		var island = terrain.find_island(Vector3.ZERO)
-		var spawn := Vector3.ZERO
-		# Cloud lands and caves: standing on it (a cloud's top, a cavern's
-		# floor); otherwise off the edge, looking at it.
-		var on_top: bool = terrain.world_type in [SculptTerrain.WORLD_CLOUDS, SculptTerrain.WORLD_CAVES]
-		if island != null:
-			spawn = island + (Vector3.UP * (player_height + 2.0) if on_top else Vector3(0, 25, 90))  # (the camera's: at the head)
-		respawn(spawn)
-		if island != null and not on_top:
+		if island != null and not terrain.world_type in [SculptTerrain.WORLD_CLOUDS, SculptTerrain.WORLD_CAVES]:
 			camera.look_at(island)
+
+## Where a new player starts (and survival's dead come back): off the edge
+## of the island nearest the middle, looking at it; on cloud lands and in
+## caves, standing on it (a cloud's top, a cavern's floor). The camera's
+## place (at the head).
+func world_spawn() -> Vector3:
+	var island = terrain.find_island(Vector3.ZERO)
+	if island == null:
+		return Vector3.ZERO
+	var on_top: bool = terrain.world_type in [SculptTerrain.WORLD_CLOUDS, SculptTerrain.WORLD_CAVES]
+	return island + (Vector3.UP * (player_height + 2.0) if on_top else Vector3(0, 25, 90))
 
 func _finish_ready(p_start: int) -> void:
 	var material: ShaderMaterial = terrain.material
 	material_names = SculptTerrain.get_material_names()
 	_make_color_panel()
 	material.set_shader_parameter("block_textures", _load_block_textures())
+	material.set_shader_parameter("block_looks", _block_looks())
 	material.set_shader_parameter("water_texture", _load_water_texture())
 	material.set_shader_parameter("prepass_texture", prepass_viewport.get_texture())
 	prepass_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
@@ -560,6 +645,9 @@ func _finish_ready(p_start: int) -> void:
 	terrain.update_view(camera.global_position)  # builds and uploads the clipmap
 	sun_shadows = SunShadows.new(terrain)
 	add_child(sun_shadows)
+	day_cycle = DayCycle.new(self)
+	add_child(day_cycle)
+	day_cycle.setup(world_extras, _saved_sky())
 	_sync_prepass_camera()
 	print("World opened in %d ms" % (Time.get_ticks_msec() - p_start))
 
@@ -624,6 +712,27 @@ func _average_color(p_image: Image) -> Color:
 			sum += Color(c.r * c.a, c.g * c.a, c.b * c.a, c.a)
 	return Color(sum.r / sum.a, sum.g / sum.a, sum.b / sum.a) if sum.a > 0.0 else Color.GRAY
 
+## How blocks look beyond their textures (terrain.gdshader's block_looks),
+## by name: shine (0..1), how tight its highlight, facets (0: smooth; > 0:
+## gem-cut, about this many voxels across; < 0: square, on a grid this
+## big), and how bright it glows by itself. Others: plain.
+const BLOCK_LOOKS := {
+	"stone": [0.0, 1.0, 9.0, 0.0],
+	"cobblestone": [0.0, 1.0, 5.0, 0.0],
+	"flesh": [0.35, 28.0, 0.0, 0.0],
+	"crystal": [0.8, 80.0, 20.0, 0.0],
+	"heated_crystal": [0.6, 40.0, 36.0, 0.3],
+	"superheated_crystal": [0.5, 20.0, 0.0, 0.85],
+}
+
+func _block_looks() -> PackedVector4Array:
+	var looks := PackedVector4Array()
+	looks.resize(20)  # (as many as the shaders tell apart: terrain_common.gdshaderinc's material_at())
+	for i in mini(material_names.size(), 20):
+		var l: Array = BLOCK_LOOKS.get(material_names[i], [0.0, 1.0, 0.0, 0.0])
+		looks[i] = Vector4(l[0], l[1], l[2], l[3])
+	return looks
+
 ## The sea's ripple texture (grey; the shader tints it), with mipmaps.
 func _load_water_texture() -> Texture2D:
 	var image := _load_image("res://assets/block/water.png")
@@ -677,7 +786,46 @@ func _load_player() -> bool:
 		return false
 	camera.position = config.get_value("camera", "position", camera.position)
 	camera.rotation = config.get_value("camera", "rotation", camera.rotation)
+	var saved_inventory = config.get_value("player", "inventory", {})
+	if saved_inventory is Dictionary:
+		inventory.from_dict(saved_inventory)
+	var saved_health = config.get_value("player", "health", {})
+	if saved_health is Dictionary:
+		health.from_dict(saved_health)
 	return true
+
+## Where in its day and night the world was left (DayCycle.save_state();
+## the host's when joining), or {}: a new world's morning.
+func _saved_sky() -> Dictionary:
+	if network.is_joining() or terrain.save_path.is_empty():
+		var sent = network.host_settings.get("sky", {})
+		return sent if sent is Dictionary else {"day_time": float(network.host_settings.get("day_time", -1.0))}
+	var config := ConfigFile.new()
+	if config.load(_player_path()) != OK:
+		return {}
+	var saved = config.get_value("world", "sky", {})
+	if saved is Dictionary and not saved.is_empty():
+		return saved
+	return {"day_time": float(config.get_value("world", "day_time", -1.0))}
+
+## How far through its day and night the world is (0 .. 1, from the start
+## of the first phase), or -1 with no day and night.
+func time_of_day() -> float:
+	return day_cycle.fraction() if day_cycle != null and day_cycle.on else -1.0
+
+## The phase of day and night now: its kind ("day", "night", "dusk",
+## "dawn", "other"), or "" with no day and night.
+func day_phase() -> String:
+	return day_cycle.phase_name() if day_cycle != null else ""
+
+## The sky now, for what depends on it (spawner.gd): day_cycle.gd sky_now().
+func sky_now() -> Dictionary:
+	return day_cycle.sky_now() if day_cycle != null else {}
+
+## Whether it's night now (the sun or moon's light dim, or down). Never
+## without day and night.
+func is_night() -> bool:
+	return day_cycle != null and day_cycle.is_night()
 
 ## Saves the camera, writing a temporary file first so a crash can't leave a
 ## half-written one.
@@ -687,6 +835,11 @@ func _save_player() -> void:
 	var config := ConfigFile.new()
 	config.set_value("camera", "position", camera.position)
 	config.set_value("camera", "rotation", camera.rotation)
+	config.set_value("player", "inventory", inventory.to_dict())
+	config.set_value("player", "health", health.to_dict())
+	if day_cycle != null and day_cycle.on:
+		config.set_value("world", "day_time", day_cycle.time)
+		config.set_value("world", "sky", day_cycle.save_state())
 	var path := ProjectSettings.globalize_path(_player_path())
 	if config.save(path + ".tmp") == OK:
 		DirAccess.rename_absolute(path + ".tmp", path)
@@ -826,6 +979,8 @@ func _input(event: InputEvent) -> void:
 				Input.mouse_mode = play_mouse_mode()
 				capture_click = true
 				get_viewport().gui_release_focus()  # back to playing: keys are hotkeys again
+		elif survival and _survival_button(event):
+			pass  # (survival's own: the slot in hand, the dig's size)
 		elif event.button_index == MOUSE_BUTTON_RIGHT and event.shift_pressed and _begin_hoist():
 			pass  # (and not the tool's right button)
 		elif tool == Tool.CLONE and event.button_index == MOUSE_BUTTON_LEFT and event.ctrl_pressed:
@@ -892,6 +1047,8 @@ func _input(event: InputEvent) -> void:
 				radius_target = clampf((radius_target if radius_target > 0.0 else brush_radius) * step, 0.1, 48.0)
 				if not smooth_wheel:
 					brush_radius = radius_target
+	elif survival and event is InputEventKey and event.pressed and event.ctrl_pressed and event.physical_keycode in [KEY_P, KEY_O, KEY_C, KEY_V, KEY_Z, KEY_Y]:
+		pass  # (no copying, importing or undoing in survival)
 	elif event is InputEventKey and event.pressed and not event.echo and event.ctrl_pressed and event.physical_keycode in [KEY_P, KEY_O, KEY_C, KEY_V]:
 		match event.physical_keycode:
 			KEY_P: _export_selection()
@@ -910,6 +1067,9 @@ func _input(event: InputEvent) -> void:
 			else:
 				_undo()
 	elif event is InputEventKey and event.pressed and not event.echo:
+		if survival and event.physical_keycode == KEY_TAB:
+			get_viewport().set_input_as_handled()  # (no tool wheel: and not the GUI's focus-next)
+			return
 		if event.physical_keycode == KEY_TAB:
 			# Held: the tool wheel (_radial_input() picks on release).
 			# (Holding a body with the physics gun, Tab turns it instead.)
@@ -919,6 +1079,8 @@ func _input(event: InputEvent) -> void:
 			return
 		if get_viewport().gui_get_focus_owner() is LineEdit:
 			return  # typing into a field (the picker's, the editor's)
+		if survival and _survival_key(event):
+			return
 		match _key_of(event):
 			KEY_C:
 				toggle_color_panel()
@@ -932,6 +1094,9 @@ func _input(event: InputEvent) -> void:
 				toggle_drawing()
 			KEY_H:
 				hud.toggle_help()
+			KEY_M:
+				if day_cycle != null:
+					day_cycle.toggle_map()  # (the orbits' map)
 			KEY_J:
 				# Shadows (and ambient occlusion) off: colours as they are, for painting.
 				shadows_on = not shadows_on
@@ -943,6 +1108,9 @@ func _input(event: InputEvent) -> void:
 					_set_tool(cycle[0])
 				else:
 					_cycle_tool(cycle)
+			KEY_I:
+				flashlight_on = not flashlight_on
+				_notify("Flashlight " + ("on" if flashlight_on else "off"))
 			KEY_N:
 				toggle_brush_panel()
 			KEY_T:
@@ -972,10 +1140,12 @@ func _input(event: InputEvent) -> void:
 				objects.throw(camera.global_position, aim_dir(), player.velocity, ball_material)
 			KEY_G:
 				if event.shift_pressed:
-					creature = (creature + 1) % CREATURE_NAMES.size()
-					_notify("G drops: %s (Shift+G switches)" % CREATURE_NAMES[creature])
+					creature = (creature + 1) % Creatures.KINDS.size()
+					_notify("G drops: %s (Shift+G switches)" % Creatures.KINDS[creature].name)
 				else:
 					_spawn_frog()
+			KEY_U when tool == Tool.PHYSICS_GUN:
+				_toggle_rest_pose()
 			KEY_X:
 				# Removes the ball or frog under the crosshair.
 				var aimed := DensityBody3D.raycast_bodies(camera.global_position, aim_dir(), reach)
@@ -1034,6 +1204,8 @@ func look_input(p_relative: Vector2, p_roll: bool, p_turn: bool) -> void:
 		_twist_input(p_relative, p_roll)
 	elif gun_body != null and p_turn:
 		_turn_gun_body(p_relative)
+	elif survival and carrying.body != null and p_turn:
+		carrying.turn(p_relative)
 	elif not drawing:  # (drawing: the mouse moves the crosshair instead)
 		yaw -= p_relative.x * mouse_sensitivity
 		pitch = clampf(pitch - p_relative.y * mouse_sensitivity, deg_to_rad(-89.0), deg_to_rad(89.0))
@@ -1141,6 +1313,8 @@ func _material_under_crosshair() -> int:
 	var aimed := DensityBody3D.raycast_bodies(from, dir, reach)
 	if not aimed.is_empty() and (hit == null or from.distance_to(aimed.position) < from.distance_to(hit)):
 		var body: DensityBody3D = aimed.body
+		if body.is_mesh_model():
+			return body.get_material_at(aimed.position)  # (its face there: painted, or as its model came)
 		if body.shape == null:
 			return body.material
 		# A little inside, so the nearest grid point is solid.
@@ -1400,6 +1574,10 @@ func take_step_times() -> String:
 
 func _process(delta: float) -> void:
 	_follow_symmetry_body()
+	_update_biome_sky()
+	if day_cycle != null:
+		day_cycle.update(delta)
+	_update_lights()
 	_sync_model_material()
 	if not _button(MOUSE_BUTTON_LEFT):
 		capture_click = false
@@ -1414,7 +1592,7 @@ func _process(delta: float) -> void:
 	elif drawing:
 		pass  # held still (the player stays put too: see _walk())
 	elif move_mode == MoveMode.WALK:
-		var eye := player.global_position + Vector3.UP * player_height
+		var eye := player.global_position + Vector3.UP * player_height * crouch
 		var off := camera_lag
 		if player.is_on_floor() and absf(off) < player.step_height * 2.0:
 			off *= exp(-delta * 18.0)
@@ -1468,6 +1646,9 @@ func _physics_process(delta: float) -> void:
 	elif move_mode == MoveMode.FREECAM and fly_collides:
 		_fly_colliding(delta)
 	_update_physics_gun(delta)
+	if carrying != null:
+		carrying.physics_step(delta)
+		hoog.physics_step(delta)
 
 ## The player's move this physics frame, walking (or hoisting).
 func _walk(delta: float) -> void:
@@ -1492,19 +1673,45 @@ func _walk(delta: float) -> void:
 		forward = 0.0  # (the camera's held still: the player too)
 		right = 0.0
 	var speed: float = move_speed * size_scale * (4.0 if Input.is_action_pressed("sprint") else 1.0)
-	var walk := (facing * forward + side * right).normalized() * speed
+	_update_crouch(delta)
+	if crouch < 0.95:
+		speed = move_speed * size_scale * CROUCH_SPEED
+	if survival_blocking:
+		speed *= BLOCK_SPEED
+	var walk := (facing * forward + side * right).normalized() * speed + health.knockback
 	player.velocity.x = walk.x
 	player.velocity.z = walk.z
 	if player.is_on_floor():
 		player.velocity.y = jump_speed * size_scale if Input.is_action_pressed("jump") and not drawing else 0.0
 	else:
 		player.velocity.y -= gravity * size_scale * delta  # a big player falls as a small one would, scaled up
+	if health.knockback.y > 0.0:
+		player.velocity.y = maxf(player.velocity.y, health.knockback.y)  # (a hit lifts off the ground)
+		health.knockback.y = 0.0
 	var feet_before := player.global_position.y
+	var falling := player.velocity.y
 	player.move_and_slide()
+	if survival:
+		health.step(delta, player.is_on_floor(), falling)
 	# The camera keeps its height for a moment when the feet jump (see _process).
 	camera_lag -= player.global_position.y - feet_before
 	if not player.is_on_floor():
 		camera_lag = 0.0
+
+## Shift held (walking, not dragging the hoist): crouching, the eye and
+## capsule eased down to CROUCH_HEIGHT; let go, back up, if there's room
+## over the head.
+func _update_crouch(delta: float) -> void:
+	var want := CROUCH_HEIGHT if Input.is_physical_key_pressed(KEY_SHIFT) and not drawing and vr == null else 1.0
+	if want > crouch:
+		var head := player.global_position + Vector3.UP * player_height * crouch
+		var room = terrain.raycast(head, Vector3.UP, player_height * (want - crouch) + 0.5)
+		if room != null:
+			want = crouch  # (a ceiling: stays down)
+	crouch = move_toward(crouch, want, delta * 4.0)
+	var height := player_height * crouch
+	if absf(player.height - height) > 0.01:
+		player.height = height
 
 ## Freecam / orbit cam, each frame: moves the camera (WASD, Space / Shift
 ## for up / down, Ctrl 4x), and the player's capsule along under it, so
@@ -1630,6 +1837,8 @@ func _wrap_player() -> void:
 	if vr != null:
 		vr.shift(offset)
 	terrain.shift_origin(Vector3i(offset))  # moves every DensityBody3D too (the player, balls, frogs)
+	if drops != null:
+		drops.shift(offset)
 	axis_origin += offset
 	for i in geo_points.size():
 		geo_points[i] += offset  # (the preview body moves itself)
@@ -1681,6 +1890,7 @@ func _make_player() -> void:
 	player.floor_snap_length = player_radius
 	player.step_height = STEP_HEIGHT
 	camera.get_parent().add_child(player)
+	_set_player_height(player_height)  # its width and step, for its size
 	player.global_position = camera.global_position - Vector3.UP * player_height
 
 ## A world's extra settings (world_settings.gd: "extra"): the sky's and the
@@ -1689,7 +1899,7 @@ func _make_player() -> void:
 func apply_extras(p_extras: Dictionary) -> void:
 	var material: ShaderMaterial = terrain.material
 	for pair in [["sky_color", "sky_color"], ["horizon_color", "horizon_color"], ["sun_color", "sun_color"],
-			["ambient", "ambient_strength"], ["water_tint", "water_tint"], ["water_clarity", "water_clarity"]]:
+			["ambient", "ambient_strength"], ["shade_light", "shade_light"], ["water_tint", "water_tint"], ["water_clarity", "water_clarity"]]:
 		if p_extras.has(pair[0]):
 			var value = p_extras[pair[0]]
 			if value is Color:
@@ -1703,20 +1913,81 @@ func apply_extras(p_extras: Dictionary) -> void:
 		gravity = float(p_extras.gravity)
 		if terrain.is_world_open():
 			terrain.gravity = gravity
+	if day_cycle != null:
+		day_cycle.sky_changed(p_extras)  # (day and night set the sky's colors: a biome's tint them)
+	var wants_survival := int(p_extras.get("game_mode", 0)) == 1
+	if wants_survival != survival:
+		if player != null:
+			set_survival(wants_survival)
+		else:
+			survival = wants_survival  # (set_survival() once the player's made)
+
+## The sky of the biome you're in: each biome's (Biomes.skies()) weighted
+## by how much of it there is where the camera is, so it fades across
+## borders as the ground does.
+var _biome_skies: Array = []
+var _biome_skies_of = null  # the extras they're from
+var _biome_sky_weights := PackedFloat32Array()
+
+func _update_biome_sky() -> void:
+	if not terrain.is_world_open() or terrain.get_biome_count() <= 1:
+		return
+	if not is_same(_biome_skies_of, world_extras):
+		_biome_skies_of = world_extras
+		_biome_skies = Biomes.skies(world_extras)
+		_biome_sky_weights = PackedFloat32Array()
+	var weights := terrain.get_biome_weights(camera.global_position)
+	if weights == _biome_sky_weights:
+		return
+	_biome_sky_weights = weights
+	apply_extras(Biomes.blend_sky(_biome_skies, weights))
 
 ## The terrain's lighting (sun, sky, its sun shadow maps) copied into the
 ## material entities' meshes are drawn with (entity.gd, entity.gdshader),
 ## so they're lit as the ground is.
-const MODEL_LIGHTING := ["sun_direction", "sun_color", "sky_color", "horizon_color", "ambient_strength", "shadows_on", "sun_shadows_on",
+const MODEL_LIGHTING := ["sun_direction", "sun_color", "sky_color", "horizon_color", "ambient_strength", "shade_light", "block_looks", "shadows_on", "sun_shadows_on",
 		"sun_map_on", "sun_map0", "sun_map1", "sun_map_origin0", "sun_map_origin1", "sun_map_extent0", "sun_map_extent1",
-		"sun_map_depth0", "sun_map_depth1", "sun_map_right", "sun_map_up", "sun_map_size",
-		"glow_light_count", "glow_lights", "glow_light_colors", "block_textures", "texture_size"]
+		"sun_map_depth0", "sun_map_depth1", "sun_map_right", "sun_map_up", "sun_map_size", "sun_map_dir",
+		"glow_light_count", "glow_lights", "glow_light_colors", "flashlight_color", "flashlight", "flashlight_dir",
+		"block_textures", "texture_size"]
+## Star light's reach for the player's size, and the flashlight (from the
+## eye, along the aim) to the terrain's and bodies' materials (the entities'
+## get it in _sync_model_material()).
+func _update_lights() -> void:
+	if not terrain.is_world_open():
+		return
+	var glow := player_height * GLOW_SCALE_PER_HEIGHT
+	if absf(terrain.get_glow_scale() - glow) > 0.01:
+		terrain.set_glow_scale(glow)
+	var materials: Array = [terrain.material]
+	if terrain.get_body_material() != null:
+		materials.append(terrain.get_body_material())
+	var color := FLASHLIGHT_COLOR if flashlight_on else Vector3.ZERO
+	var from := camera.global_position
+	var reach := player_height * FLASHLIGHT_REACH
+	var dir := aim_dir()
+	for m in materials:
+		m.set_shader_parameter("flashlight_color", color)
+		if flashlight_on:
+			m.set_shader_parameter("flashlight", Vector4(from.x, from.y, from.z, reach))
+			m.set_shader_parameter("flashlight_dir", Vector4(dir.x, dir.y, dir.z, cos(deg_to_rad(FLASHLIGHT_ANGLE))))
+
 func _sync_model_material() -> void:
 	var from: ShaderMaterial = terrain.material
 	var to: ShaderMaterial = Entity.model_material()
 	for key in MODEL_LIGHTING:
 		to.set_shader_parameter(key, from.get_shader_parameter(key))
 	to.set_shader_parameter("haze_far", terrain.view_distance)
+	var variants: Dictionary = Entity.model_material_variants()
+	for kind in variants:
+		var variant: ShaderMaterial = variants[kind]
+		for key in MODEL_LIGHTING:
+			variant.set_shader_parameter(key, from.get_shader_parameter(key))
+		variant.set_shader_parameter("haze_far", terrain.view_distance if kind != "icon" else 1e9)
+		if kind == "icon":
+			variant.set_shader_parameter("shadows_on", false)
+			variant.set_shader_parameter("flashlight_color", Vector3.ZERO)
+			variant.set_shader_parameter("glow_light_count", 0)
 
 ## The pause menu (Esc): resume, or quit to the title. Pauses the game when
 ## playing alone (with others the world goes on).
@@ -1755,6 +2026,9 @@ func set_gui_hidden(p_hidden: bool) -> void:
 func apply_graphics() -> void:
 	var g := graphics
 	max_view_distance = float(g.render_distance)
+	# (creatures: shown this far before they're put away; posed out to there)
+	entity_distance = float(g.get("entity_distance", 500.0))
+	Creature.animate_limit = entity_distance
 	view_step = 0
 	terrain.view_distance = max_view_distance
 	var material: ShaderMaterial = terrain.material
@@ -1786,12 +2060,32 @@ func _notify(p_text: String) -> void:
 	notice = p_text
 	notice_until = Time.get_ticks_msec() + 2500
 
-## A frog (forg.tscn) or a chiggin (chiggin.tscn), whichever Shift+G last
-## picked, dropped where the crosshair points.
+## U with the physics gun: the frozen entity held (or else aimed at) to its
+## rest pose (its skeleton's bind pose: a T-pose), or back to its pose.
+func _toggle_rest_pose() -> void:
+	var body: DensityBody3D = gun_body if is_instance_valid(gun_body) else null
+	if body == null:
+		var aimed := DensityBody3D.raycast_bodies(camera.global_position, aim_dir(), reach)
+		body = aimed.body if not aimed.is_empty() else null
+	if body == null or not body.has_method("set_rest_pose"):
+		_notify("U: aim at a frozen creature (RMB freezes it)")
+		return
+	if not body.freeze:
+		_notify("U: freeze it first (RMB), then U for its rest pose")
+		return
+	if not body.set_rest_pose(not body.rest_posed):
+		_notify("U: it has no skeleton to pose")
+		return
+	_notify("Rest pose (U: back to its pose)" if body.rest_posed else "Back to its pose (U: rest pose)")
+
+## The creature Shift+G last picked (creatures.gd KINDS), dropped where the
+## crosshair points.
 func _spawn_frog() -> void:
 	var hit = terrain.raycast(camera.global_position, aim_dir(), reach)
 	var spawn: Vector3 = hit + Vector3.UP * 20.0 if hit != null else camera.global_position + aim_dir() * 30.0
-	creatures.spawn(CHIGGIN_SCENE if creature == 1 else forg_scene, spawn, randf() * TAU)
+	var scene := load(Creatures.KINDS[creature % Creatures.KINDS.size()].scene) as PackedScene
+	if scene != null:
+		creatures.spawn(scene, spawn, randf() * TAU)
 
 ## Whether the mouse is the game's (captured), so the buttons sculpt.
 ## assume_captured: as if it were (a headless test run can't capture it).
@@ -1856,7 +2150,9 @@ func _sculpt(delta: float) -> void:
 		else:
 			_end_twist()
 	target_body = null
-	if not dragging and not twisting:
+	if survival:
+		hit = _survival_aim(look)
+	elif not dragging and not twisting:
 		hit = terrain.raycast(camera.global_position, look, reach)
 		# A body (ball, frog) in front of the ground is sculpted instead.
 		var nearest: float = reach if hit == null else camera.global_position.distance_to(hit)
@@ -1878,7 +2174,12 @@ func _sculpt(delta: float) -> void:
 	brush_preview.visible = hit != null and not gui_hidden
 	if hit != null:
 		brush_preview.global_position = hit
-		brush_preview.scale = Vector3.ONE * _radius_on(target_body)
+		brush_preview.scale = Vector3.ONE * (survival_dig_radius() if survival else _radius_on(target_body))
+	if survival:
+		_survival_sculpt(hit, sculpting, delta)
+		info_label.text = _tool_hint()
+		hud.refresh()
+		return
 
 	# Multiplayer: a body being sculpted or dragged stays with us meanwhile.
 	if held_body != null:
@@ -1931,9 +2232,13 @@ func _sculpt(delta: float) -> void:
 ## One dab of the brush at p_hit, with its symmetry copies: on p_body if
 ## given (the copies that reach it), else the terrain. p_strength < 0: the
 ## brush's opposite (deflate, sharpen, lower...).
+## The material slot's material id (a block, or the paint color's).
+func _slot_material() -> int:
+	return SculptTerrain.color_to_material(paint_color) if block == material_names.size() else block
+
 func _dab(p_hit: Vector3, p_body: DensityBody3D, p_strength: float, p_mode: int) -> void:
 	var coloring := block == material_names.size()
-	var material: int = SculptTerrain.color_to_material(paint_color) if coloring else block
+	var material: int = _slot_material()
 	var copies := _symmetry_copies()
 	if p_mode == SculptTerrain.BRUSH_FLATTEN:
 		_pick_flatten_plane(p_hit, p_body)
@@ -2082,6 +2387,7 @@ func _grab_line() -> void:
 		deltas.append(copies[i].basis * (to - grab_end))
 	terrain.begin_stroke()
 	terrain.begin_grab()
+	terrain.brush_material = _slot_material()
 	terrain.warp(centers, deltas, brush_radius, true)
 	terrain.end_grab()
 	terrain.end_stroke()
@@ -2247,6 +2553,10 @@ func save_brush_settings() -> void:
 	config.set_value("brush", "lazy_mouse", lazy_mouse)
 	config.set_value("brush", "smooth_wheel", smooth_wheel)
 	config.set_value("brush", "fly_collides", fly_collides)
+	# (survival forces both: what's saved is creative's own, kept aside meanwhile)
+	var flags := _creative_brush_flags if not _creative_brush_flags.is_empty() else [terrain.brush_shape_with_material, terrain.brush_keep_materials]
+	config.set_value("brush", "shape_with_material", flags[0])
+	config.set_value("brush", "keep_materials", flags[1])
 	config.set_value("shape", "kind", shape_kind)
 	config.set_value("shape", "rotation", shape_rotation)
 	config.set_value("shape", "hollow", shape_hollow)
@@ -2267,6 +2577,13 @@ func load_brush_settings() -> void:
 	lazy_mouse = config.get_value("brush", "lazy_mouse", 0.0)
 	smooth_wheel = config.get_value("brush", "smooth_wheel", true)
 	set_fly_collides(config.get_value("brush", "fly_collides", false))
+	terrain.brush_shape_with_material = config.get_value("brush", "shape_with_material", false)
+	terrain.brush_keep_materials = config.get_value("brush", "keep_materials", false)
+	if survival and terrain.is_inside_tree():
+		# (creative's, kept aside: survival's own stay on: set_survival())
+		_creative_brush_flags = [terrain.brush_shape_with_material, terrain.brush_keep_materials]
+		terrain.brush_shape_with_material = false
+		terrain.brush_keep_materials = true
 	shape_kind = config.get_value("shape", "kind", 0)
 	shape_rotation = config.get_value("shape", "rotation", Vector3.ZERO)
 	shape_hollow = config.get_value("shape", "hollow", false)
@@ -2324,6 +2641,7 @@ func _drag(p_target: Vector3) -> Vector3:
 				if is_instance_valid(drag_body):
 					drag_body.warp_copies(centers, deltas, _radius_on(drag_body), true)
 				return p_target
+			terrain.brush_material = _slot_material()
 			terrain.warp(centers, deltas, brush_radius, true)
 		return p_target
 	# Snake hook: pulls material along in short steps.
@@ -2343,6 +2661,7 @@ func _drag(p_target: Vector3) -> Vector3:
 			if is_instance_valid(drag_body):
 				drag_body.warp_copies(centers, deltas, _radius_on(drag_body), false)
 			continue
+		terrain.brush_material = _slot_material()
 		terrain.warp(centers, deltas, brush_radius, false)
 	return drag_start
 
@@ -2430,6 +2749,7 @@ func _twist() -> Vector3:
 			if is_instance_valid(twist_body):
 				twist_body.twist(centers, bases, _radius_on(twist_body))
 		else:
+			terrain.brush_material = _slot_material()
 			terrain.twist(centers, bases, brush_radius)
 	return twist_hit
 
@@ -2913,6 +3233,497 @@ func _open_file_dialog(p_mode: FileDialog.FileMode, p_chosen: Callable, p_filter
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	file_dialog.popup_centered_ratio(0.6)
 
+## The tool in hand (survival_tools.gd: an item's, or the hand).
+func survival_tool() -> Dictionary:
+	return SurvivalTools.of_slot(inventory.held())
+
+## The dig's size: the one picked (Ctrl + wheel), up to what the tool in
+## hand can do (switching to a smaller tool shrinks it; back, it's back).
+func survival_dig_radius() -> float:
+	return clampf(survival_radius, SurvivalTools.MIN_RADIUS, survival_tool().max_radius)
+
+## Digging something the tool in hand can't: says so (now and then).
+func _survival_too_hard() -> void:
+	if Time.get_ticks_msec() >= notice_until:
+		_notify("Too hard to dig with %s" % ("your hands" if survival_tool() == SurvivalTools.HAND else "a " + str(survival_tool().name).to_lower()))
+
+## A material's name, for hints: a block's, or "Color".
+func _material_label(p_material: int) -> String:
+	return material_names[p_material].capitalize() if p_material >= 0 and p_material < material_names.size() else "Color"
+
+## Survival's inventory screen (E): on or off, freeing the mouse for it.
+func toggle_inventory_screen() -> void:
+	inventory_screen.toggle()
+	if _frees_mouse():
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if inventory_screen.visible else play_mouse_mode()
+	get_viewport().gui_release_focus()
+
+## Survival mode on or off: only digging and building, with the inventory.
+func set_survival(p_on: bool) -> void:
+	survival = p_on
+	# Survival's brushes keep what's already there its own material
+	# ("Keep existing materials" on): else building a little of a soft
+	# material against hard ground would turn it soft to dig. And they
+	# shape the ground's own (except the queschig hoog's: survival_hoog.gd).
+	if survival and _creative_brush_flags.is_empty():
+		_creative_brush_flags = [terrain.brush_shape_with_material, terrain.brush_keep_materials]
+	elif not survival and not _creative_brush_flags.is_empty():
+		terrain.brush_shape_with_material = _creative_brush_flags[0]
+		terrain.brush_keep_materials = _creative_brush_flags[1]
+		_creative_brush_flags = []
+	if survival:
+		terrain.brush_shape_with_material = false
+		terrain.brush_keep_materials = true
+		if not inventory.kit_given:
+			for item in STARTING_TOOLS:
+				inventory.add_item(item)
+			inventory.kit_given = true
+		_set_tool(Tool.DRAW)
+		symmetry_on = false
+		terrain.blocky_size = 0
+		if move_mode != MoveMode.WALK:
+			move_mode = MoveMode.WALK
+			camera.global_position = player.global_position + Vector3.UP * player_height
+	hud.set_survival(survival)
+	if not survival:
+		survival_blocking = false
+		health.reset()
+		carrying.put_down()
+		hoog.let_go()
+		if held_view != null:
+			held_view.visible = false
+	if not survival and inventory_screen.visible:
+		toggle_inventory_screen()
+
+## Whether some of a material would fit in the inventory (blobs aren't
+## drawn in when it wouldn't).
+func inventory_has_room(p_material: int) -> bool:
+	for slot in inventory.slots:
+		if slot.is_empty() or (slot.get("material", -1) == p_material and int(slot.count) < Inventory.STACK):
+			return true
+	return false
+
+## What the crosshair is on in survival: the ground within reach. (Creatures
+## and other objects in the way stop it: hitting them comes later.)
+func _survival_aim(p_look: Vector3):
+	var survival_reach := player_height * SURVIVAL_REACH_HEIGHTS
+	var hit = terrain.raycast(camera.global_position, p_look, survival_reach)
+	var nearest: float = survival_reach if hit == null else camera.global_position.distance_to(hit)
+	var aimed := DensityBody3D.raycast_bodies(camera.global_position, p_look, nearest)
+	survival_target = null
+	survival_aimed = null
+	if carrying.body != null and not aimed.is_empty() and aimed.body == carrying.body:
+		aimed = {}  # (what's carried doesn't get in the way)
+	if not aimed.is_empty():
+		survival_aimed = aimed.body  # (any body: E picks it up, the hoog tethers it)
+		survival_aimed_point = aimed.position
+		if aimed.body.has_method("hurt"):
+			survival_target = aimed.body  # (a creature: hit, not dug)
+			survival_target_point = aimed.position
+		return null
+	return hit
+
+## Survival: the creature the crosshair is on, within reach (null: none),
+## and where on it.
+var survival_target: DensityBody3D = null
+var survival_target_point := Vector3.ZERO
+var survival_aimed: DensityBody3D = null  # any body the crosshair's on (a creature or an object)
+var survival_aimed_point := Vector3.ZERO
+var _hit_wait := 0.0  # till the tool in hand can hit again
+
+## A hit on a creature with the tool in hand: it's hurt (by the tool's
+## damage), knocked back, and cut (the tool's gash: a short line of carved
+## dabs across the swing, painted flesh). Killed, it leaves its drops.
+func _survival_hit(p_body: DensityBody3D, p_point: Vector3) -> void:
+	var tool_now := survival_tool()
+	_hit_wait = float(tool_now.hit_time)
+	network.use(p_body)
+	var look := (p_point - camera.global_position).normalized()
+	var gash: Array = tool_now.gash
+	if not gash.is_empty() and p_body.is_mesh_model():
+		var k := _voxel_scale(p_body)
+		# Across the swing: sideways to the view, tipped a little at random.
+		var across := camera.global_basis.x.rotated(look, randf_range(-0.7, 0.7))
+		var length: float = gash[0]
+		var width: float = gash[1]
+		var count := maxi(2, ceili(length / (width * 0.5)))
+		var flesh := material_names.find("flesh")
+		var cut_points := []
+		for i in count:
+			var at := p_point + across * length * (float(i) / (count - 1) - 0.5)
+			cut_points.append(at)
+			p_body.apply_brush(at, width * k, float(gash[2]) * k, SculptTerrain.BRUSH_SUBTRACT)
+			if flesh >= 0:
+				p_body.apply_brush(at, width * 1.3 * k, 8.0 * k, SculptTerrain.BRUSH_PAINT, flesh)
+		# Cut where a queschig's hoog is: it comes off (chiggin.gd).
+		if p_body.has_method("cut_at"):
+			var off = p_body.cut_at(cut_points, width * k)
+			if off is Vector3:
+				_drop_hoog(off, (look + Vector3.UP).normalized() * player_height * 0.8)
+				_notify("The hoog came off!")
+	var squash: Array = tool_now.get("squash", [])
+	if not squash.is_empty() and p_body.is_mesh_model():
+		# A giant hammer's blow: flattened onto a plane a way in from where
+		# it landed, facing the blow.
+		var size := carrying.size(p_body)
+		var plane_at := p_point + look * size * float(squash[1])
+		p_body.set_flatten_plane(plane_at, -look)
+		var was_mode: int = terrain.flatten_mode
+		terrain.flatten_mode = 2  # (only pressed in: a dent, the far side kept)
+		for i in 4:
+			p_body.apply_brush(p_point + look * size * 0.1, size * float(squash[0]), size * 2.0, SculptTerrain.BRUSH_FLATTEN)
+		p_body.clear_flatten_plane()
+		terrain.flatten_mode = was_mode
+	_swing = 1.0
+	var push := (look + Vector3.UP * 0.5).normalized() * 4.0 * sqrt(float(tool_now.damage)) * float(tool_now.get("push", 1.0))
+	if p_body.hurt(float(tool_now.damage), push, player):
+		_survival_kill(p_body, p_point)
+
+## A creature killed: what it leaves (its drops, else its paint where it
+## was hit: creature.gd) falls out as blobs, and it's gone.
+func _survival_kill(p_body: DensityBody3D, p_point: Vector3) -> void:
+	var leaves: Dictionary = p_body.get("drops") if p_body.get("drops") is Dictionary else {}
+	var at := p_body.global_position + Vector3.UP * player_height * 0.25
+	if leaves.is_empty():
+		var material: int = p_body.get_material_at(p_point)
+		if material < 0:
+			material = material_names.find("flesh")
+		drops.drop(at, material, p_body.MEAT_DEFAULT)
+	for block_name in leaves:
+		var material := material_names.find(block_name)
+		if material >= 0:
+			drops.drop(at, material, float(leaves[block_name]))
+	if p_body.get("hooked") == true:
+		_drop_hoog(at, Vector3.UP * player_height * 0.6)  # (a queschig's hoog: it's yours)
+	if carrying.body == p_body:
+		carrying.put_down()
+	DeathEffect.from_body(p_body, p_body.get_parent())  # (its look, decimated away)
+	_take_out(p_body)
+	p_body.queue_free()
+
+## A thing in hand (carrying.gd: a creature or object put away) taken out,
+## to carry.
+func _take_out_thing() -> void:
+	var slot := inventory.held()
+	var at := camera.global_position + aim_dir() * player_height * 0.6
+	var made := carrying.bring_out(slot, at)
+	if made == null:
+		_notify("It can't come out")
+		return
+	inventory.slots[inventory.selected] = {}
+	inventory.changed.emit()
+	carrying.pick_up(made)
+
+## A queschig's hoog, off it: an item on the ground (survival_hoog.gd).
+func _drop_hoog(p_at: Vector3, p_velocity: Vector3) -> void:
+	drops.drop_item(p_at, {"item": "queschig_hoog"}, p_velocity, 0.6)
+
+## One frame of survival's digging (left button) or building (right).
+## Digging drops what the dab took, each material as much as it lost;
+## building lays the material in hand and takes from the inventory what
+## the dab added (and won't start without some).
+## The right button: what the tool in hand does with it (survival_tools.gd
+## "right"), or with material in hand, building with it.
+func _survival_sculpt(p_hit, p_sculpting: bool, delta: float) -> void:
+	_hit_wait -= delta
+	survival_blocking = false
+	var left := p_sculpting and _button(MOUSE_BUTTON_LEFT)
+	var right := p_sculpting and not left and _button(MOUSE_BUTTON_RIGHT)
+	var action := survival_right_action()
+	hoog.draw_rope()
+	if carrying.body != null:
+		# Carrying: the buttons throw it or put it away (carrying.gd).
+		carrying.update(p_sculpting and _button(MOUSE_BUTTON_LEFT), p_sculpting and _button(MOUSE_BUTTON_RIGHT), delta)
+		_update_held_view(delta)
+		return
+	var raw_right := p_sculpting and _button(MOUSE_BUTTON_RIGHT)
+	if inventory.held().get("item", "") == "thing":
+		# A thing in hand: the right button takes it out, to carry.
+		if raw_right and not _thing_right_was:
+			_take_out_thing()
+		_thing_right_was = raw_right
+		_update_held_view(delta)
+		return
+	_thing_right_was = raw_right
+	if hoog.in_hand():
+		# The hoog: hits creatures, hooks the ground, tethers (survival_hoog.gd).
+		var hit_now := left and survival_target != null
+		if hit_now and _hit_wait <= 0.0:
+			_survival_hit(survival_target, survival_target_point)
+		hoog.update(p_hit if stroking else null, left and not hit_now, raw_right, survival_aimed, survival_aimed_point, delta)
+		_update_held_view(delta)
+		_digging_now = false
+		return
+	if right and action == "block":
+		survival_blocking = true
+		_survival_block(delta)
+	elif survival_target != null and left:
+		if _hit_wait <= 0.0:
+			_survival_hit(survival_target, survival_target_point)
+	elif p_hit != null and stroking and (left or right):
+		_digging_now = true
+		if left:
+			_survival_dab(p_hit, true, delta)
+		elif action == "build":
+			_survival_dab(p_hit, false, delta, survival_build_material())
+		else:
+			_survival_shape(p_hit, action, delta)
+	_update_held_view(delta)
+	_digging_now = false
+
+## What the right button does now: survival_tools.gd's "right" for the
+## tool in hand ("build" with material in hand).
+func survival_right_action() -> String:
+	if inventory.held_material() >= 0:
+		return "build"
+	return str(survival_tool().get("right", "build"))
+
+## What building lays: the material in hand, else the one chosen
+## (inventory.gd chosen_material()).
+func survival_build_material() -> int:
+	var held_now := inventory.held_material()
+	return held_now if held_now >= 0 else inventory.chosen_material()
+
+func _survival_dab(p_at: Vector3, p_digging: bool, delta: float, p_material := -1) -> void:
+	var digging := p_digging
+	var material := -1 if digging else p_material
+	if not digging and (material < 0 or inventory.count_of(material) <= 0):
+		return
+	var at := p_at
+	var radius := survival_dig_radius()
+	var strength := SURVIVAL_BUILD_SPEED
+	if digging:
+		# How fast the tool in hand gets through what's there; centred a
+		# little inside the surface, so holding the button tunnels on in.
+		var look := (at - camera.global_position).normalized()
+		var rate := SurvivalTools.dig_rate(survival_tool(), terrain.get_block_material(at + look * 0.5), material_names)
+		if rate <= 0.0:
+			_survival_too_hard()
+			return
+		# What the tool may take this frame (_dig_budget, in voxels): a dab
+		# only once there's some, and it costs what it really took.
+		var volume := SurvivalTools.dig_volume(rate, radius)
+		_dig_budget = minf(_dig_budget + volume * delta, volume * 0.25)
+		if _dig_budget <= 0.0:
+			return
+		strength = SurvivalTools.DAB_STRENGTH * radius / delta  # (times delta below: per dab)
+		at += look * radius * 0.4
+	if digging:
+		# (Up to SURVIVAL_DABS a frame while there's budget: a small dig
+		# takes little a dab, and would fall behind its tool's speed.)
+		var out := (at - camera.global_position).normalized() * -1.0  # (the blob sits in front of the hole)
+		for dab in SURVIVAL_DABS:
+			if _dig_budget <= 0.0:
+				break
+			var before: Dictionary = terrain.measure_solid(at, radius + 1.0)
+			terrain.apply_brush(at, radius, strength * delta, SculptTerrain.BRUSH_SUBTRACT)
+			var after: Dictionary = terrain.measure_solid(at, radius + 1.0)
+			var took := 0.0
+			for id in before:
+				var lost: float = float(before[id]) - float(after.get(id, 0.0))
+				if lost > 0.0:
+					took += lost
+					drops.drop(at + out * radius * 1.4, int(id), lost)
+			_dig_budget -= took
+			if took < 0.01:
+				break  # (nothing more to take here)
+	else:
+		var before: Dictionary = terrain.measure_solid(at, radius + 1.0)
+		terrain.apply_brush(at, radius, strength * delta, SculptTerrain.BRUSH_ADD, material)
+		var after: Dictionary = terrain.measure_solid(at, radius + 1.0)
+		# What it added in all (building also relabels the ground it lays
+		# against: grass under new dirt turns dirt, which costs nothing).
+		var added := 0.0
+		for id in after:
+			added += float(after[id])
+		for id in before:
+			added -= float(before[id])
+		_build_debt += maxf(added, 0.0)
+		var whole := int(floor(_build_debt))
+		if whole > 0:
+			inventory.take_material(material, whole)
+			_build_debt -= whole
+var _thing_right_was := false  # (a thing in hand: the right button's last frame)
+var _dig_budget := 0.0  # voxels the tool in hand may dig yet (_survival_dab())
+var _build_debt := 0.0  # building's part of a unit not taken from the inventory yet
+var _shape_debt := {}  # material -> shaping's part of a unit not taken yet (_survival_shape())
+var _digging_now := false  # (this frame: the held tool's swaying)
+var _swing := 0.0  # 1 a hit, down to 0 (the held tool's swing)
+var _sway := 0.0
+
+## The right button's scraping, smoothing or flattening with the tool in
+## hand, at its dig's size, as fast as it digs what's there. What it takes
+## off is dropped (as digging's), and what it fills in is taken from the
+## inventory (of the material it filled with, while there's any).
+func _survival_shape(p_at: Vector3, p_action: String, delta: float) -> void:
+	var radius := survival_dig_radius()
+	var look := (p_at - camera.global_position).normalized()
+	var under := terrain.get_block_material(p_at + look * 0.5)
+	var rate := SurvivalTools.dig_rate(survival_tool(), under, material_names)
+	if rate <= 0.0:
+		_survival_too_hard()
+		return
+	var volume := SurvivalTools.dig_volume(rate, radius)
+	_dig_budget = minf(_dig_budget + volume * delta, volume * 0.25)
+	if _dig_budget <= 0.0:
+		return
+	var mode: int = {"scrape": SculptTerrain.BRUSH_SCRAPE, "smooth": SculptTerrain.BRUSH_SMOOTH,
+		"flatten": SculptTerrain.BRUSH_FLATTEN}.get(p_action, SculptTerrain.BRUSH_SMOOTH)
+	if mode == SculptTerrain.BRUSH_FLATTEN:
+		# Onto the face it began on (till the button's let go: _sculpt()).
+		if not flatten_locked:
+			flatten_locked = true
+			flatten_point = p_at
+			flatten_normal = terrain.area_normal(p_at, radius)
+		terrain.set_flatten_plane(flatten_point, flatten_normal)
+	var before: Dictionary = terrain.measure_solid(p_at, radius + 1.0)
+	terrain.apply_brush(p_at, radius, SHAPE_STRENGTH * delta, mode, under)
+	var after: Dictionary = terrain.measure_solid(p_at, radius + 1.0)
+	var moved := 0.0
+	var out := -look
+	for id in before:
+		var lost: float = float(before[id]) - float(after.get(id, 0.0))
+		if lost > 0.0:
+			moved += lost
+			drops.drop(p_at + out * radius * 1.4, int(id), lost)
+	for id in after:
+		var gained: float = float(after[id]) - float(before.get(id, 0.0))
+		if gained > 0.0:
+			moved += gained
+			_shape_debt[id] = float(_shape_debt.get(id, 0.0)) + gained
+			var whole := int(floor(_shape_debt[id]))
+			if whole > 0:
+				inventory.take_material(int(id), whole)  # (what isn't there: free)
+				_shape_debt[id] -= whole
+	_dig_budget -= moved
+
+## A sword held up (the right button): creatures in front, near, are shoved
+## off. (Walking's slower meanwhile: _walk().) A hit from in front is
+## mostly stopped meanwhile (player_health.gd hurt()).
+func _survival_block(delta: float) -> void:
+	var look := aim_dir()
+	for body in creatures.all():
+		var to := body.global_position - camera.global_position
+		var distance := to.length()
+		if distance < player_height * 1.2 and to.normalized().dot(look) > 0.3:
+			var away := Vector3(to.x, 0.0, to.z).normalized() + Vector3.UP * 0.3
+			body.apply_central_impulse(away * BLOCK_PUSH * body.mass * delta)
+
+## The tool in hand, drawn in front of the camera (its model:
+## item_models.gd), swinging as it hits and swaying as it digs; held across
+## while blocking.
+func _update_held_view(delta: float) -> void:
+	var slot := inventory.held()
+	var show := survival and slot.has("item") and not gui_hidden and (vr == null) and carrying.body == null
+	held_view.visible = show
+	if not show:
+		return
+	held_view.mesh = item_models.mesh(slot, true)
+	_swing = maxf(_swing - delta * 3.0, 0.0)
+	_sway = _sway + delta * 12.0 if _digging_now else 0.0
+	var hs := player_height / 16.0
+	var cell := 0.036 * hs
+	var at := Vector3(0.55, -0.45, -1.1) * hs
+	var turn := Basis(Vector3.BACK, 0.45) * Basis(Vector3.UP, -1.0)  # (leaning in, head up, side on)
+	var swing := sin(_swing * PI) * 1.1 + (sin(_sway) * 0.25 if _digging_now else 0.0)
+	turn = Basis(Vector3.RIGHT, -swing) * turn
+	if survival_blocking:
+		at = Vector3(0.1, -0.35, -1.0) * hs
+		turn = Basis(Vector3.BACK, PI * 0.5 - 0.15) * Basis(Vector3.UP, -0.3)
+	held_view.transform = Transform3D(turn.scaled(Vector3.ONE * cell), at)
+
+## Q in survival: throws the material in hand (DROP_COUNT of it; Ctrl: the
+## whole stack) or the tool in hand, ahead.
+func survival_drop(p_all: bool) -> void:
+	var slot := inventory.held()
+	if slot.is_empty():
+		return
+	if slot.has("item"):
+		inventory.slots[inventory.selected] = {}
+		throw_out(slot)
+		inventory.changed.emit()
+		return
+	else:
+		var count := int(slot.count) if p_all else mini(DROP_COUNT, int(slot.count))
+		slot.count = int(slot.count) - count
+		if int(slot.count) <= 0:
+			inventory.slots[inventory.selected] = {}
+		throw_out({"material": slot.material, "count": count})
+	inventory.changed.emit()
+
+## Throws a slot's worth (taken out of the inventory already) ahead of the
+## player, onto the ground (material_drops.gd).
+func throw_out(p_slot: Dictionary) -> void:
+	var look := -camera.global_basis.z
+	var at := camera.global_position + look * player_height * 0.3
+	var velocity := look * player_height * 1.5 + Vector3.UP * player_height * 0.5
+	if p_slot.get("item", "") == "thing":
+		# (a creature or object: itself again, thrown)
+		var made := carrying.bring_out(p_slot, at)
+		if made != null:
+			made.linear_velocity = velocity
+		return
+	if p_slot.has("item"):
+		drops.drop_item(at, p_slot, velocity, MaterialDrops.THROW_WAIT)
+	elif int(p_slot.get("count", 0)) > 0:
+		drops.drop(at, int(p_slot.material), float(p_slot.count), velocity, MaterialDrops.THROW_WAIT)
+
+## Survival's mouse buttons: the wheel picks the slot in hand (Ctrl: the
+## dig's size), middle click the slot with the material under the
+## crosshair. Returns whether it took the button.
+func _survival_button(event: InputEventMouseButton) -> bool:
+	match event.button_index:
+		MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN:
+			if event.shift_pressed:
+				return true  # (the player's size: creative's)
+			var up := event.button_index == MOUSE_BUTTON_WHEEL_UP
+			if event.ctrl_pressed:
+				var step := maxf(0.5, snappedf(survival_dig_radius() * 0.1, 0.5))
+				survival_radius = clampf(survival_dig_radius() + (step if up else -step), SurvivalTools.MIN_RADIUS, survival_tool().max_radius)
+			else:
+				inventory.select(inventory.selected + (-1 if up else 1))
+			return true
+		MOUSE_BUTTON_MIDDLE:
+			var picked := _material_under_crosshair()
+			if picked >= 0 and inventory.count_of(picked) > 0:
+				inventory.build_material = picked  # (what a shovel builds with)
+			for i in Inventory.HOTBAR:
+				if picked >= 0 and inventory.slots[i].get("material", -1) == picked:
+					inventory.select(i)
+			return true
+	return false
+
+## Survival's keys: 1-9 pick the slot in hand; creative's tool keys do
+## nothing. Returns whether it took the key.
+func _survival_key(event: InputEventKey) -> bool:
+	var key := _key_of(event)
+	if key == KEY_E and not inventory_screen.visible:
+		# E: puts down what's carried, picks up what's aimed at (small
+		# enough), else the inventory (carrying.gd).
+		if carrying.body != null:
+			carrying.put_down()
+			return true
+		if survival_aimed != null and is_instance_valid(survival_aimed) and carrying.can_carry(survival_aimed):
+			carrying.pick_up(survival_aimed)
+			return true
+	if key == KEY_E or (key == KEY_ESCAPE and inventory_screen.visible):
+		toggle_inventory_screen()
+		return true
+	if inventory_screen.visible:
+		if key == KEY_Q:
+			inventory_screen.drop_hovered(event.ctrl_pressed)
+			return true
+		return key not in [KEY_F1, KEY_H]  # (the screen's open: keys are its)
+	if key == KEY_Q:
+		survival_drop(event.ctrl_pressed)
+		return true
+	if key >= KEY_1 and key <= KEY_9:
+		inventory.select(key - KEY_1)
+		return true
+	if key == KEY_0:
+		return true
+	return key in SURVIVAL_BLOCKED_KEYS
+
 ## The player's size (shift + wheel, K / L): its capsule, speed, jump and
 ## step all scale with its height.
 func _set_player_height(p_height: float) -> void:
@@ -2930,11 +3741,44 @@ func _tool_hint() -> String:
 func _key_hint() -> String:
 	if Time.get_ticks_msec() < notice_until:
 		return notice
+	if survival:
+		if carrying.body != null:
+			var wind := " (winding up: %d%%)" % roundi(carrying.charge * 100.0) if carrying.charge >= 0.0 else ""
+			return "Carrying %s: hold the left button and let go to throw it%s, right button puts it in the inventory, Tab + mouse turns it, E puts it down" % [
+				carrying.thing_name(carrying.body).to_lower(), wind]
+		var aimed_text := ""
+		if survival_aimed != null and is_instance_valid(survival_aimed):
+			var what := carrying.thing_name(survival_aimed)
+			if survival_aimed.get("hp") != null:
+				what += " (%d / %d)" % [ceili(float(survival_aimed.hp)), roundi(float(survival_aimed.max_hp))]
+			if survival_aimed.get("asleep") == true:
+				what += ", asleep"
+			aimed_text = what + (": E picks it up. " if carrying.can_carry(survival_aimed) else ". ")
+		var slot_now := inventory.held()
+		if slot_now.get("item", "") == "thing":
+			return aimed_text + "Holding %s (picked up): right button takes it out to carry, Q throws it" % str(slot_now.get("name", "a thing")).to_lower()
+		if hoog.in_hand():
+			var building_now := inventory.chosen_material()
+			var tether := "right button on nothing lets go of the tether, hold it to reel in" if hoog.tether_body != null else "right button ties a tether to a creature or object"
+			return aimed_text + "Queschig hoog: left button draws %s out of the ground (size %.1f: Ctrl+wheel), %s. Q: throw, E: inventory" % [
+				_material_label(building_now) if building_now >= 0 else "material (none yet)", survival_dig_radius(), tether]
+		var held := inventory.held_material()
+		if held >= 0:
+			return aimed_text + "Survival: left button digs (by hand), right builds with %s (%d left). 1-9 / wheel: slot, Ctrl+wheel: size, Q: throw, E: inventory and crafting" % [_material_label(held), inventory.count_of(held)]
+		var action := survival_right_action()
+		var right := "right blocks" if action == "block" else "right %s" % SurvivalTools.RIGHT_NAMES.get(action, action)
+		if action == "build":
+			var building := survival_build_material()
+			right += " " + (("%s (middle click: another)" % _material_label(building)) if building >= 0 else "material (none yet)")
+		return aimed_text + "Survival: %s: left button digs, %s (size %.1f of %.1f: Ctrl+wheel). Q: throw, E: inventory and crafting" % [
+			str(survival_tool().name), right, survival_dig_radius(), survival_tool().max_radius]
 	match tool:
 		Tool.EXTRUDE:
 			if terrain.has_selection():
 				return "Extrude: drag on the selection, out or back in (within the brush radius; Shift: all of it; strength %.0f: how straight-sided)" % brush_strength
 			return "Extrude: drag the ground under the brush out (a column; low strength: a cone) or back in (strength %.0f)" % brush_strength
+		Tool.PHYSICS_GUN:
+			return "Physics gun: LMB hold and drag (wheel: nearer / farther, Tab: turn it), RMB freeze / unfreeze, U on a frozen creature: rest pose / back"
 		Tool.SNAKE_HOOK:
 			return "Snake hook: Shift + click pulls a straight one from where the last ended"
 		Tool.FLATTEN:
@@ -3064,7 +3908,9 @@ func _make_floating(p_shape: DensityShape, p_position: Vector3) -> void:
 func _apply_floating() -> void:
 	if floating == null:
 		return
-	terrain.stamp_shape(floating.shape, floating.global_transform, -1, true)
+	# On whole voxels (and square turns, whole sizes, when near them), so it
+	# goes back point for point, as it was copied.
+	terrain.stamp_shape(floating.shape, _snapped_transform(floating), -1, true)
 	floating.queue_free()
 	floating = null
 	_forget_floating_moves()
@@ -3679,11 +4525,32 @@ func _shape_placement() -> Array:
 func _shape_thickness() -> float:
 	return shape_thickness if shape_hollow else 0.0
 
+## The shape's placement under each symmetry copy (the shape's own first),
+## leaving out copies that land on an earlier one. A mirror copy turns the
+## frame inside out: its own x is flipped back, so it's a plain turn (every
+## shape kind is the same either side of its x: the mirror image is itself).
+func _shape_copy_placements(p_place: Transform3D) -> Array[Transform3D]:
+	var copies := _symmetry_copies()
+	var out: Array[Transform3D] = []
+	for i in _distinct_copies(copies, p_place.origin):
+		var t: Transform3D = copies[i] * p_place
+		if t.basis.determinant() < 0.0:
+			t.basis.x = -t.basis.x
+		out.append(t)
+	return out
+
 func _apply_box(p_cut: bool) -> void:
 	var placed := _shape_placement()
-	terrain.begin_stroke()
-	terrain.stamp_primitive(shape_kind, placed[0], placed[1], _shape_thickness(), _current_material(), p_cut)
+	terrain.begin_stroke()  # (one undo step, copies and all)
+	for place in _shape_copy_placements(placed[0]):
+		terrain.stamp_primitive(shape_kind, place, placed[1], _shape_thickness(), _current_material(), p_cut)
 	terrain.end_stroke()
+
+func _free_shape_copy_previews() -> void:
+	for b in shape_copy_previews:
+		if is_instance_valid(b):
+			b.queue_free()
+	shape_copy_previews.clear()
 
 ## Select box, let go: the ground inside the box selected (p_add) or not
 ## any more. Bodies whose middles are inside are selected instead when no
@@ -3723,6 +4590,7 @@ func _update_box() -> void:
 			box_preview = null
 			box_shown = PackedVector3Array()
 			shape_shown = ""
+		_free_shape_copy_previews()
 		return
 	var corners := _box_corners()
 	# (Select box: shown as a selection would be, or red taking away.)
@@ -3757,7 +4625,10 @@ func _update_shape_preview(p_cut: bool) -> void:
 	var placed := _shape_placement()
 	var place: Transform3D = placed[0]
 	var size: Vector3 = placed[1]
+	var places := _shape_copy_placements(place)
 	var key := "%s|%s|%d|%.2f|%s|%d" % [place.origin.snapped(Vector3.ONE * 0.1), size.snapped(Vector3.ONE * 0.1), shape_kind, _shape_thickness(), shape_rotation, int(p_cut) * 1000 + _current_material()]
+	for t in places:  # (symmetry changing moves the copies)
+		key += "|%s" % t.origin.snapped(Vector3.ONE * 0.1)
 	if key == shape_shown:
 		return
 	shape_shown = key
@@ -3771,3 +4642,17 @@ func _update_shape_preview(p_cut: bool) -> void:
 	var material := SculptTerrain.color_to_material(Color(0.95, 0.25, 0.2)) if p_cut else _current_material()
 	box_preview.shape = DensityShape.make_primitive(shape_kind, size, _shape_thickness(), material)
 	box_preview.global_transform = place
+	# The symmetry copies, the same shape where each puts it.
+	while shape_copy_previews.size() < places.size() - 1:
+		var b := DensityBody3D.new()
+		b.drawn = true
+		b.freeze = true
+		b.collide_with_bodies = false
+		b.pickable = false
+		camera.get_parent().add_child(b)
+		shape_copy_previews.append(b)
+	while shape_copy_previews.size() > places.size() - 1:
+		shape_copy_previews.pop_back().queue_free()
+	for i in shape_copy_previews.size():
+		shape_copy_previews[i].shape = box_preview.shape
+		shape_copy_previews[i].global_transform = places[i + 1]

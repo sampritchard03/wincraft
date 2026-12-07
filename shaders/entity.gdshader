@@ -27,6 +27,8 @@ uniform vec3 sun_color : source_color = vec3(1.0, 0.94, 0.82);
 uniform vec3 sky_color : source_color = vec3(0.45, 0.62, 0.88);
 uniform vec3 horizon_color : source_color = vec3(0.78, 0.84, 0.9);
 uniform float ambient_strength : hint_range(0.0, 1.0) = 0.45;
+uniform float shade_light : hint_range(0.0, 1.0) = 0.0; // (terrain.gdshader's)
+uniform vec4 block_looks[20]; // (terrain.gdshader's: shine, its power, facets, glow)
 uniform bool shadows_on = true;
 uniform bool sun_shadows_on = true; // (graphics settings: terrain.gdshader's)
 // Haze: fully the horizon's colour at this distance (the terrain's view distance).
@@ -46,7 +48,19 @@ varying vec3 world_normal;
 varying vec3 rest_position; // texture space: world units at rest
 varying flat vec4 face_paint;
 
+// Dying (death_effect.gd): the mesh decimated by snapping its vertices to
+// a grid this coarse (its own units; faces that collapse vanish), and
+// shrunk to nothing by vanish (0 .. 1). Free on the GPU.
+instance uniform float decimate = 0.0;
+instance uniform float vanish = 0.0;
+instance uniform vec4 tint = vec4(0.0);
+instance uniform float angry = 0.0;
+
 void vertex() {
+	if (decimate > 0.0) {
+		VERTEX = floor(VERTEX / decimate + 0.5) * decimate;
+	}
+	VERTEX *= 1.0 - vanish;
 	world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	world_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 	rest_position = CUSTOM1.xyz * length(MODEL_MATRIX[0].xyz);
@@ -65,6 +79,17 @@ void fragment() {
 		vec2 uv = a.x >= a.y && a.x >= a.z ? vec2(p.z, -p.y) : (a.y >= a.z ? vec2(p.x, p.z) : vec2(-p.x, -p.y));
 		albedo = texture(block_textures, vec3(uv, float(kind))).rgb;
 	}
+	// Tinted (creatures: a baby chig's yellow, chiggin.gd): towards tint's
+	// colour by its alpha, keeping how light it was (black eyes stay black).
+	if (tint.a > 0.0) {
+		float light = dot(albedo, vec3(0.299, 0.587, 0.114));
+		albedo = mix(albedo, tint.rgb * mix(0.15, 1.0, smoothstep(0.01, 0.12, light)), tint.a);
+	}
+	// Angry (a creature with no angry shape key or animation of its own yet:
+	// creature.gd): a red flush, pulsing.
+	if (angry > 0.0) {
+		albedo = mix(albedo, vec3(0.9, 0.05, 0.02) * (0.5 + 0.5 * dot(albedo, vec3(0.333))), angry * (0.3 + 0.12 * sin(TIME * 9.0)));
+	}
 	if (highlight > 0.0) {
 		albedo = mix(albedo, selection_tint, (0.45 + 0.12 * sin(TIME * 4.0)) * highlight);
 	}
@@ -77,17 +102,31 @@ void fragment() {
 		vec3 p = world_position + n * 0.3;
 		bool covered;
 		float texel0 = sun_map_extent0 / sun_map_size;
-		shadow = sun_map_lookup(0, sun_map_origin0, sun_map_extent0, sun_map_depth0, p, sun, texel0 * (1.0 + slope) + 0.5, covered);
+		shadow = sun_map_lookup(0, sun_map_origin0, sun_map_extent0, sun_map_depth0, p, sun, texel0 * (1.0 + slope) + 0.5, true, covered);
 		if (!covered) {
 			float texel1 = sun_map_extent1 / sun_map_size;
-			shadow = sun_map_lookup(1, sun_map_origin1, sun_map_extent1, sun_map_depth1, p, sun, texel1 * (1.0 + slope) + 0.5, covered);
+			shadow = sun_map_lookup(1, sun_map_origin1, sun_map_extent1, sun_map_depth1, p, sun, texel1 * (1.0 + slope) + 0.5, true, covered);
 		}
 	}
+	shadow = mix(shadow, 1.0, shade_light);
 	vec3 sky_light = mix(horizon_color * 0.5, sky_color, 0.5 + 0.5 * n.y) * ambient_strength;
-	vec3 glow_light = glow_light_count > 0 ? glow_light_at(world_position, n) : vec3(0.0);
+	vec3 glow_light = glow_light_at(world_position, n);
 	vec3 color = albedo * (sun_color * diffuse * shadow + sky_light + glow_light);
+	vec4 look = kind >= 0 ? block_looks[clamp(kind, 0, 19)] : vec4(0.0);
+	if (look.x > 0.0) {
+		// Shine (as the terrain's).
+		vec3 v = normalize(CAMERA_POSITION_WORLD - world_position);
+		float facing = max(dot(n, v), 0.0);
+		float sun_spot = diffuse > 0.0 ? pow(max(dot(n, normalize(sun + v)), 0.0), look.y) * diffuse * shadow : 0.0;
+		color += look.x * (sun_color * sun_spot + flashlight_at(world_position, n) * pow(facing, look.y * 0.5) + sky_light * pow(1.0 - facing, 4.0) * 1.5);
+	}
+	vec3 emitted = vec3(0.0);
 	if (kind == MAT_STAR) {
-		color += albedo * STAR_SELF;
+		emitted = albedo * STAR_SELF;
+		color += emitted;
+	} else if (look.w > 0.0) {
+		emitted = albedo * look.w;
+		color += emitted;
 	} else if (kind == MAT_SKY) {
 		// As terrain.gdshader's sky(): what's behind it, without the haze.
 		vec3 rd = normalize(world_position - CAMERA_POSITION_WORLD);
@@ -99,5 +138,5 @@ void fragment() {
 		}
 	}
 	float distance = length(world_position - CAMERA_POSITION_WORLD);
-	ALBEDO = kind == MAT_SKY ? color : mix(color, horizon_color, smoothstep(0.5 * haze_far, haze_far, distance));
+	ALBEDO = kind == MAT_SKY ? color : mix(color - emitted, horizon_color, smoothstep(0.5 * haze_far, haze_far, distance)) + emitted * (1.0 - smoothstep(0.85 * haze_far, haze_far, distance));
 }

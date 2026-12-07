@@ -43,6 +43,10 @@ uniform float view_distance_limit = 3488.0; // SculptTerrain.view_distance
 
 const float CLAMP = 127.0 / 16.0; // DENSITY_CLAMP, in texels of the level
 const float BRICK = 8.0; // Clipmap::BRICK
+// Leaves (VoxelWorld's MAT_LEAVES) let some sunlight through: what's left
+// after each voxel of them, exp(-LEAF_ABSORB): a soft shade under a tree.
+const float LEAF_MATERIAL = 19.0;
+const float LEAF_ABSORB = 0.2;
 const float STEP_CONE = 1.5; // smallest step, in pixel widths
 const float BLEND = 16.0; // texels over which a level hands over to the next
 // Rays skimming low over bumpy ground or past cloud edges need hundreds of
@@ -223,6 +227,7 @@ vec4 material_at(vec3 p) {
 	vec4 kinds1 = vec4(0.0);
 	vec4 kinds2 = vec4(0.0);
 	vec4 kinds3 = vec4(0.0);
+	vec4 kinds4 = vec4(0.0); // (16 .. 19)
 	float painted = 0.0;
 	vec3 nearest = vec3(0.0);
 	float nearest_vote = -1.0;
@@ -239,6 +244,7 @@ vec4 material_at(vec3 p) {
 			kinds1 += vote * step(abs(kind - vec4(4.0, 5.0, 6.0, 7.0)), vec4(0.5));
 			kinds2 += vote * step(abs(kind - vec4(8.0, 9.0, 10.0, 11.0)), vec4(0.5));
 			kinds3 += vote * step(abs(kind - vec4(12.0, 13.0, 14.0, 15.0)), vec4(0.5));
+			kinds4 += vote * step(abs(kind - vec4(16.0, 17.0, 18.0, 19.0)), vec4(0.5));
 		} else {
 			painted += vote;
 			if (vote > nearest_vote) {
@@ -254,7 +260,12 @@ vec4 material_at(vec3 p) {
 	heaviest_kind(kinds1, 4.0, best, best_votes);
 	heaviest_kind(kinds2, 8.0, best, best_votes);
 	heaviest_kind(kinds3, 12.0, best, best_votes);
+	heaviest_kind(kinds4, 16.0, best, best_votes);
 	return best >= 0.0 ? vec4(best, 0.0, 0.0, 0.0) : vec4(-1.0, nearest);
+}
+
+bool is_leaves(vec3 q) {
+	return abs(material_at(q).x - LEAF_MATERIAL) < 0.5;
 }
 
 // Which level a point uses depends only on its distance from the camera:

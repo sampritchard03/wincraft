@@ -3,7 +3,6 @@
 [ext_resource type="Script" uid="uid://cf1fglmiv57xt" path="res://scripts/world/world.gd" id="1_tlwt5"]
 [ext_resource type="Shader" uid="uid://cu75sf0yohhpb" path="res://shaders/terrain.gdshader" id="2_terrain"]
 [ext_resource type="Shader" uid="uid://brg3fiekapihb" path="res://shaders/terrain_prepass.gdshader" id="3_prepass"]
-[ext_resource type="PackedScene" path="res://scenes/entities/forg.tscn" id="4_aqk2v"]
 
 [sub_resource type="ShaderMaterial" id="TerrainMaterial"]
 render_priority = 0
@@ -41,6 +40,9 @@ shader_parameter/sun_map_size = 512.0
 shader_parameter/glow_light_count = 0
 shader_parameter/glow_lights = PackedVector4Array(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 shader_parameter/glow_light_colors = PackedVector4Array(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+shader_parameter/flashlight_color = Vector3(0, 0, 0)
+shader_parameter/flashlight = Vector4(0, 0, 0, 0)
+shader_parameter/flashlight_dir = Vector4(0, 0, -1, 0.9)
 shader_parameter/sun_direction = Vector3(0.45, 0.75, 0.35)
 shader_parameter/sun_color = Color(1, 0.94, 0.82, 1)
 shader_parameter/sky_color = Color(0.45, 0.62, 0.88, 1)
@@ -50,7 +52,12 @@ shader_parameter/sea_level = 0.0
 shader_parameter/water_tint = Color(0.24, 0.42, 0.86, 1)
 shader_parameter/water_clarity = 7.0
 shader_parameter/ambient_strength = 0.45
+shader_parameter/shade_light = 0.0
+shader_parameter/block_looks = PackedVector4Array(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 shader_parameter/shadows_on = true
+shader_parameter/sun_shadows_on = true
+shader_parameter/ao_on = true
+shader_parameter/star_shadows_on = true
 shader_parameter/selection_on = false
 shader_parameter/selection_origin = Vector3(0, 0, 0)
 shader_parameter/selection_cell = 1.0
@@ -87,7 +94,6 @@ script = ExtResource("1_tlwt5")
 terrain = NodePath("Terrain")
 screen = NodePath("Screen")
 camera = NodePath("Screen/Viewport/Camera")
-forg_scene = ExtResource("4_aqk2v")
 prepass_viewport = NodePath("Screen/Viewport/Prepass")
 prepass_camera = NodePath("Screen/Viewport/Prepass/Camera")
 brush_preview = NodePath("Screen/Viewport/BrushPreview")

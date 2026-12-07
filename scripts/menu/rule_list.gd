@@ -3,8 +3,11 @@ extends VBoxContainer
 ## tabs (main_menu.gd): each rule a kind (picked from a dropdown when it's
 ## added) and its settings, in a box of its own with a Remove button. The
 ## settings are described like world_settings.gd's SETTINGS (FEATURE_FIELDS,
-## ENTITY_FIELDS): kinds "float", "int", "bool", "enum", and "blocks" (a
-## list of block names; none: any).
+## ENTITY_FIELDS, PHASE_FIELDS): kinds "float", "int", "bool", "enum", "flags" (any of
+## its options ticked; none: its "none" text), "color", "text" (a line of
+## text; "only" [key, "set"]: shown once that's filled in), "blocks" (a
+## list of block names; none: any) and "biomes" (a list of biome ids, of
+## set_biomes()'s; none: everywhere. Hidden while there are no biomes).
 ##
 ## The rules are edited in place (the Array given to setup()).
 
@@ -19,6 +22,9 @@ var _list: VBoxContainer
 var _add: OptionButton
 var _bar: HBoxContainer
 var _empty_text := ""
+var _biomes: Array = []  # [[name, id]...]: the world's own (id 0) first
+## The Up and Down buttons' tip (what the order means).
+var move_tip := "Earlier ones get first pick of the ground."
 
 
 ## p_rules: the list to edit (in place). p_make_rule(kind): a new rule's
@@ -71,6 +77,12 @@ func set_kinds(p_kinds: Array, p_select := "") -> void:
 	_rebuild()
 
 
+## The biomes a rule can be limited to ([[name, id]...]).
+func set_biomes(p_biomes: Array) -> void:
+	_biomes = p_biomes
+	_rebuild()
+
+
 ## A different list (Defaults made a new one).
 func set_rules(p_rules: Array) -> void:
 	_rules = p_rules
@@ -112,7 +124,7 @@ func _card(p_rule: Dictionary) -> Control:
 	for move in [[-1, "Up"], [1, "Down"]]:
 		var b := Button.new()
 		b.text = move[1]
-		b.tooltip_text = "Earlier ones get first pick of the ground."
+		b.tooltip_text = move_tip
 		b.pressed.connect(func() -> void:
 			var at := _rules.find(p_rule)
 			var to: int = at + move[0]
@@ -135,7 +147,7 @@ func _card(p_rule: Dictionary) -> Control:
 	var rows := []  # [field, label, holder]
 	var refresh := func() -> void:
 		for row in rows:
-			var shown := WorldSettings.field_applies(row[0], p_rule)
+			var shown: bool = WorldSettings.field_applies(row[0], p_rule) and (row[0].kind != "biomes" or _biomes.size() > 1)
 			row[1].visible = shown
 			row[2].visible = shown
 	for field in _fields:
@@ -178,7 +190,7 @@ func _field_row(p_grid: GridContainer, p_field: Dictionary, p_rule: Dictionary, 
 			spin.allow_greater = true
 			spin.allow_lesser = true
 			spin.custom_minimum_size.x = 110
-			var v := float(p_rule.get(key, p_field.min))
+			var v := float(p_rule.get(key, p_field.get("default", p_field.min)))  # (a rule from before the field: its default)
 			slider.set_value_no_signal(v)
 			spin.set_value_no_signal(v)
 			slider.value_changed.connect(func(x: float) -> void:
@@ -189,6 +201,13 @@ func _field_row(p_grid: GridContainer, p_field: Dictionary, p_rule: Dictionary, 
 				set_value.call(int(x) if is_int else x))
 			holder.add_child(slider)
 			holder.add_child(spin)
+		"text":
+			var edit := LineEdit.new()
+			edit.custom_minimum_size.x = 260
+			edit.text = str(p_rule.get(key, p_field.get("default", "")))
+			edit.placeholder_text = "(none)"
+			edit.text_changed.connect(func(t: String) -> void: set_value.call(t.strip_edges()))
+			holder.add_child(edit)
 		"bool":
 			var check := CheckBox.new()
 			check.text = "On"
@@ -203,6 +222,13 @@ func _field_row(p_grid: GridContainer, p_field: Dictionary, p_rule: Dictionary, 
 					option.select(option.item_count - 1)
 			option.item_selected.connect(func(i: int) -> void: set_value.call(p_field.options[i][1]))
 			holder.add_child(option)
+		"color":
+			var picker := ColorPickerButton.new()
+			picker.edit_alpha = false
+			picker.custom_minimum_size = Vector2(120, 30)
+			picker.color = p_rule.get(key, Color.WHITE) if p_rule.get(key) is Color else Color.WHITE
+			picker.color_changed.connect(func(c: Color) -> void: set_value.call(c))
+			holder.add_child(picker)
 		"blocks":
 			var button := MenuButton.new()
 			button.flat = false
@@ -232,6 +258,63 @@ func _field_row(p_grid: GridContainer, p_field: Dictionary, p_rule: Dictionary, 
 				for j in names.size():
 					if popup.is_item_checked(j):
 						list.append(names[j])
+				set_value.call(list)
+				describe.call())
+			holder.add_child(button)
+		"biomes":
+			var button := MenuButton.new()
+			button.flat = false
+			button.custom_minimum_size.x = 260
+			var popup := button.get_popup()
+			popup.hide_on_checkable_item_selection = false
+			var chosen: Array = p_rule.get(key, [])
+			for b in _biomes:
+				popup.add_check_item(b[0], b[1])
+				popup.set_item_checked(popup.item_count - 1, chosen.has(b[1]))
+			var describe := func() -> void:
+				var shown := []
+				for b in _biomes:
+					if (p_rule.get(key, []) as Array).has(b[1]):
+						shown.append(b[0])
+				button.text = "Everywhere" if shown.is_empty() else ", ".join(shown)
+			describe.call()
+			popup.id_pressed.connect(func(id: int) -> void:
+				var at := popup.get_item_index(id)
+				popup.set_item_checked(at, not popup.is_item_checked(at))
+				var list := []
+				for j in popup.item_count:
+					if popup.is_item_checked(j):
+						list.append(popup.get_item_id(j))
+				set_value.call(list)
+				describe.call())
+			holder.add_child(button)
+		"flags":
+			# Any of the field's options ([[label, value]...]) ticked; none:
+			# its "none" text.
+			var button := MenuButton.new()
+			button.flat = false
+			button.custom_minimum_size.x = 260
+			var popup := button.get_popup()
+			popup.hide_on_checkable_item_selection = false
+			var options: Array = p_field.options
+			var chosen: Array = p_rule.get(key, [])
+			for i in options.size():
+				popup.add_check_item(options[i][0], i)
+				popup.set_item_checked(i, chosen.has(options[i][1]))
+			var describe := func() -> void:
+				var shown := []
+				for o in options:
+					if (p_rule.get(key, []) as Array).has(o[1]):
+						shown.append(o[0])
+				button.text = str(p_field.get("none", "Any")) if shown.is_empty() else ", ".join(shown)
+			describe.call()
+			popup.id_pressed.connect(func(id: int) -> void:
+				var at := popup.get_item_index(id)
+				popup.set_item_checked(at, not popup.is_item_checked(at))
+				var list := []
+				for j in options.size():
+					if popup.is_item_checked(j):
+						list.append(options[j][1])
 				set_value.call(list)
 				describe.call())
 			holder.add_child(button)

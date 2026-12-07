@@ -16,6 +16,8 @@ const VR := preload("res://scripts/world/vr.gd")
 const Features := preload("res://scripts/features/features.gd")
 const Spawner := preload("res://scripts/objects/entities/spawner.gd")
 const RuleList := preload("res://scripts/menu/rule_list.gd")
+const OrbitEditor := preload("res://scripts/menu/orbit_editor.gd")
+const Biomes := preload("res://scripts/world/biomes.gd")
 const GAME_SCENE := "res://scenes/game.tscn"
 
 var _screen: Control  # the one shown
@@ -27,7 +29,14 @@ var _editing := ""
 var _settings := {}
 var _extras := {}
 var _name_edit: LineEdit
-var _rows: Array = []  # [entry, row control, setter(value)]
+var _rows: Array = []  # [entry, label, holder, setter(value), reset button, locked]
+# The biome being edited: -1 the world's own settings, else its place in
+# _extras.biomes (its rows show its values: the world's where it has none).
+var _biome := -1
+var _biome_pick: OptionButton
+var _biome_bar: Control
+var _biome_box: VBoxContainer
+var _edit_markers: Array = []  # each tab's "Editing: <biome>" (PanelContainer)
 
 
 func _ready() -> void:
@@ -291,7 +300,10 @@ func _show_editor(p_dir: String) -> void:
 		WorldSettings.upgrade_extras(saved)  # (its trees and mushrooms switches: Features list entries)
 		_extras.merge(saved, true)
 		name_text = Worlds.read_info(p_dir).name
+	WorldSettings.upgrade_extras(_extras)
 	_rows.clear()
+	_edit_markers.clear()
+	_biome = -1
 
 	var margin := MarginContainer.new()
 	for side in ["left", "right", "top", "bottom"]:
@@ -308,11 +320,42 @@ func _show_editor(p_dir: String) -> void:
 	_name_edit.text = name_text
 	_name_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	name_row.add_child(_name_edit)
+	# A template: every tab set for one kind of world (WorldSettings.TEMPLATES).
+	var template_label := _label(name_row, "Template")
+	template_label.custom_minimum_size.x = 100
+	template_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	var templates := OptionButton.new()
+	templates.add_item("Pick one...")
+	for t in WorldSettings.TEMPLATES:
+		templates.add_item(t)
+	templates.tooltip_text = "Every tab set for one kind of world (Sculptica: the usual). Then change what you like."
+	templates.item_selected.connect(func(p_index: int) -> void:
+		if p_index > 0:
+			_apply_template(templates.get_item_text(p_index))
+			templates.select(0))
+	name_row.add_child(templates)
 
 	if not p_dir.is_empty():
 		var note := _label(column, "Changes reshape the ground you haven't edited; edited ground stays as it is (Reset terrain edits makes it all new).")
 		note.theme_type_variation = "SmallLabel"
 		note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+
+	# Which settings the tabs show: the world's own, or a biome's.
+	var biome_bar := HBoxContainer.new()
+	biome_bar.add_theme_constant_override("separation", 10)
+	column.add_child(biome_bar)
+	_biome_bar = biome_bar
+	_label(biome_bar, "Editing").custom_minimum_size.x = 80
+	_biome_pick = OptionButton.new()
+	_biome_pick.custom_minimum_size.x = 280
+	_biome_pick.tooltip_text = "The world's own settings, or a biome's: a biome has the world's settings but for what you change while it's picked here (marked; Reset puts one back)."
+	_biome_pick.item_selected.connect(func(p_index: int) -> void: _edit_biome(p_index - 1))
+	biome_bar.add_child(_biome_pick)
+	var biome_note := _label(biome_bar, "")
+	biome_note.theme_type_variation = "SmallLabel"
+	biome_note.name = "Note"
+	biome_note.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	biome_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 
 	var tabs := TabContainer.new()
 	tabs.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -328,6 +371,25 @@ func _show_editor(p_dir: String) -> void:
 		holder.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		holder.add_theme_constant_override("separation", 12)
 		scroll.add_child(holder)
+		# Top of the tab: which biome is being edited (hidden for the
+		# world's own), and its Randomize.
+		var bar := HBoxContainer.new()
+		bar.add_theme_constant_override("separation", 10)
+		holder.add_child(bar)
+		var marker := PanelContainer.new()
+		marker.tooltip_text = "This tab shows the biome's settings: changes go to it only. Pick the world's own under Editing to change the whole world's."
+		var marker_label := Label.new()
+		marker_label.name = "Text"
+		marker.add_child(marker_label)
+		bar.add_child(marker)
+		_edit_markers.append(marker)
+		var bar_spacer := Control.new()
+		bar_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		bar.add_child(bar_spacer)
+		if not group in WorldSettings.LIST_GROUPS and group != "World":
+			# Just this tab's settings somewhere random (Surprise me: all of them).
+			var randomize_button := _button(bar, "Randomize " + group.to_lower(), _surprise.bind(group), 0)
+			randomize_button.tooltip_text = "This tab's settings somewhere random; the other tabs stay as they are."
 		var grid := GridContainer.new()
 		grid.columns = 2
 		grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -335,7 +397,12 @@ func _show_editor(p_dir: String) -> void:
 		grid.add_theme_constant_override("v_separation", 8)
 		holder.add_child(grid)
 		grids[group] = grid
-		if group == "Features":
+		if group == "Biomes":
+			_biome_box = VBoxContainer.new()
+			_biome_box.add_theme_constant_override("separation", 8)
+			holder.add_child(_biome_box)
+			holder.move_child(_biome_box, grid.get_index())
+		elif group == "Features":
 			_feature_list = RuleList.new()
 			holder.add_child(_feature_list)
 			_feature_list.setup("Add feature", "No features: the ground as it's generated. Pick one above and Add it.",
@@ -346,8 +413,25 @@ func _show_editor(p_dir: String) -> void:
 			holder.add_child(_entity_list)
 			_entity_list.setup("Add entity", "No entities spawn: only what you drop (G). Pick one above and Add it.",
 					Spawner.KINDS, WorldSettings.ENTITY_FIELDS, _extras.entities, Spawner.new_rule, _block_icon)
+		elif group == "Sky":
+			# Day and night's phases (day_cycle.gd), under the tab's rows.
+			_phase_box = VBoxContainer.new()
+			_phase_box.add_theme_constant_override("separation", 8)
+			holder.add_child(_phase_box)
+			_label(_phase_box, "Day and night: the phases, in order, round and round", 22)
+			_phase_list = RuleList.new()
+			_phase_list.move_tip = "The phases come in this order, then start again from the top."
+			_phase_box.add_child(_phase_list)
+			_phase_list.setup("Add phase", "No phases: a day, then a night.",
+					WorldSettings.PHASE_KINDS, WorldSettings.PHASE_FIELDS, _extras.day_phases, WorldSettings.new_phase, _block_icon)
+		elif group == "Orbits":
+			# The map of suns, planets and moons (orbit_editor.gd), under the tab's rows.
+			_orbit_editor = OrbitEditor.new()
+			holder.add_child(_orbit_editor)
+			_orbit_editor.setup(_extras)
 	for entry in WorldSettings.SETTINGS:
 		_add_row(grids[entry.group], entry)
+	_rebuild_biomes()
 	_refresh_rows()
 
 	var bottom := HBoxContainer.new()
@@ -358,7 +442,7 @@ func _show_editor(p_dir: String) -> void:
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	bottom.add_child(spacer)
-	_button(bottom, "Surprise me", _surprise, 150).tooltip_text = "Every setting somewhere random (try it a few times)."
+	_button(bottom, "Surprise me", _surprise.bind(""), 150).tooltip_text = "Every setting on every tab somewhere random (try it a few times; each tab's Randomize does just that tab)."
 	_button(bottom, "Defaults", _reset_defaults, 120).tooltip_text = "Every setting back to the usual for this kind of world (keeps the seed and the kind)."
 	if not p_dir.is_empty():
 		var reset := _button(bottom, "Reset terrain edits", _reset_edits, 200)
@@ -370,6 +454,9 @@ func _show_editor(p_dir: String) -> void:
 var _tabs: TabContainer  # the editor's (a tab with nothing that applies is hidden)
 var _feature_list: RuleList
 var _entity_list: RuleList
+var _phase_list: RuleList  # the Sky tab's day and night
+var _orbit_editor: OrbitEditor  # the Orbits tab's map
+var _phase_box: VBoxContainer  # it and its heading (only with day and night on, editing the world's own)
 var _import_dialog: FileDialog
 
 
@@ -397,11 +484,48 @@ func _import_feature() -> void:
 
 
 func _value(p_entry: Dictionary):
+	var own = _biome_changes(p_entry)
+	if own != null and own.has(p_entry.key):
+		return own[p_entry.key]
+	return _base_value(p_entry)
+
+
+## The world's own value (what a biome follows).
+func _base_value(p_entry: Dictionary):
 	var target: Dictionary = _settings if p_entry.store == "gen" else _extras
 	return target.get(p_entry.key, p_entry.default)
 
 
+## The edited biome's changes where p_entry's would be (null: the world's
+## own are being edited, or it's one of the whole world's).
+func _biome_changes(p_entry: Dictionary):
+	if _biome < 0 or _biome >= _biome_list().size() or WorldSettings.is_world_wide(p_entry):
+		return null
+	var b: Dictionary = _biome_list()[_biome]
+	var store := "gen" if p_entry.store == "gen" else "extra"
+	if not b.get(store) is Dictionary:
+		b[store] = {}
+	return b[store]
+
+
+func _biome_list() -> Array:
+	if not _extras.get("biomes") is Array:
+		_extras["biomes"] = []
+	return _extras.biomes
+
+
 func _set_value(p_entry: Dictionary, p_value) -> void:
+	var own = _biome_changes(p_entry)
+	if own != null:
+		# A biome keeps only what differs from the world's.
+		if p_value == _base_value(p_entry):
+			own.erase(p_entry.key)
+		else:
+			own[p_entry.key] = p_value
+		_mark_rows.call_deferred()
+		if p_entry.key in WorldSettings.deciding_keys():
+			_refresh_rows.call_deferred()
+		return
 	var target: Dictionary = _settings if p_entry.store == "gen" else _extras
 	target[p_entry.key] = p_value
 	if p_entry.key == "world_type":
@@ -523,17 +647,33 @@ func _add_row(p_grid: GridContainer, p_entry: Dictionary) -> void:
 			setter = func(v): picker.color = v if v is Color else Color(v.x, v.y, v.z)
 			picker.color_changed.connect(func(c): _set_value(p_entry, c))
 	setter.call(_value(p_entry))
-	_rows.append([p_entry, label, holder, setter])
+	# (A biome's: back to the world's own.)
+	var reset := Button.new()
+	reset.text = "Reset"
+	reset.tooltip_text = "Back to the world's own setting."
+	reset.visible = false
+	reset.pressed.connect(func() -> void:
+		var own = _biome_changes(p_entry)
+		if own != null:
+			own.erase(p_entry.key)
+		setter.call(_value(p_entry))
+		_refresh_rows())
+	holder.add_child(reset)
+	_rows.append([p_entry, label, holder, setter, reset, locked])
 
 
 ## Shows only the rows that apply (a ground world's or the islands', a
 ## feature's when it's on).
 func _refresh_rows() -> void:
+	var has_biomes := not _biome_list().is_empty()
 	for row in _rows:
 		var entry: Dictionary = row[0]
-		var shown := WorldSettings.applies(entry, _value)
+		var shown: bool = WorldSettings.applies(entry, _value) and (entry.group != "Biomes" or has_biomes)
 		row[1].visible = shown
 		row[2].visible = shown
+	if _phase_box != null and is_instance_valid(_phase_box):
+		_phase_box.visible = bool(_extras.get("day_cycle", false)) and int(_extras.get("sky_mode", 0)) == 0 and _biome < 0
+	_mark_rows()
 	if _tabs != null and is_instance_valid(_tabs):
 		for i in _tabs.get_tab_count():
 			if _tabs.get_tab_control(i).name in WorldSettings.LIST_GROUPS:
@@ -543,6 +683,158 @@ func _refresh_rows() -> void:
 				if row[0].group == _tabs.get_tab_control(i).name and row[1].visible:
 					any = true
 			_tabs.set_tab_hidden(i, not any)
+
+
+## Marks the edited biome's changes (and greys out what's the whole
+## world's while a biome is being edited).
+func _mark_rows() -> void:
+	_update_edit_markers()
+	for row in _rows:
+		var entry: Dictionary = row[0]
+		var own = _biome_changes(entry)
+		var changed: bool = own != null and own.has(entry.key)
+		row[1].text = ("* " if changed else "") + entry.label
+		row[1].modulate = Color(1.0, 0.85, 0.45) if changed else Color.WHITE
+		row[4].visible = changed
+		var shared := _biome >= 0 and WorldSettings.is_world_wide(entry)
+		_set_enabled(row[2], not row[5] and not shared)
+		row[2].modulate.a = 0.45 if shared else 1.0
+
+
+## Each tab's marker: the biome being edited, in its colour (none for the
+## world's own).
+func _update_edit_markers() -> void:
+	var list := _biome_list()
+	var b: Dictionary = list[_biome] if _biome >= 0 and _biome < list.size() else {}
+	var color: Color = b.get("color", Color.WHITE) if b.get("color") is Color else Color.WHITE
+	for marker in _edit_markers:
+		if not is_instance_valid(marker):
+			continue
+		marker.visible = not b.is_empty()
+		if b.is_empty():
+			continue
+		var style := StyleBoxFlat.new()
+		style.bg_color = Color(color, 0.3)
+		style.border_color = color
+		style.set_border_width_all(2)
+		style.set_corner_radius_all(6)
+		style.content_margin_left = 12
+		style.content_margin_right = 12
+		style.content_margin_top = 4
+		style.content_margin_bottom = 4
+		marker.add_theme_stylebox_override("panel", style)
+		marker.get_node("Text").text = "Editing biome: %s" % str(b.get("name", "Biome"))
+
+
+## Turns a row's controls on or off.
+func _set_enabled(p_holder: Control, p_on: bool) -> void:
+	for c in p_holder.get_children():
+		if c is BaseButton:
+			c.disabled = not p_on
+		elif c is Range:
+			c.editable = p_on
+		elif c is LineEdit:
+			c.editable = p_on
+
+
+## Edits a biome's settings (p_index in _extras.biomes; -1: the world's own).
+func _edit_biome(p_index: int) -> void:
+	_biome = p_index if p_index < _biome_list().size() else -1
+	if _biome_pick != null:
+		_biome_pick.select(_biome + 1)
+	var note: Label = _biome_bar.get_node("Note")
+	note.text = "" if _biome < 0 else "Changes go to this biome only (marked). Greyed out: the whole world's."
+	_reload_rows()
+
+
+## The Biomes tab's list, the Editing picker and the lists' "In biomes".
+func _rebuild_biomes() -> void:
+	var list := _biome_list()
+	if _biome >= list.size():
+		_biome = -1
+	for child in _biome_box.get_children():
+		child.queue_free()
+	var bar := HBoxContainer.new()
+	bar.add_theme_constant_override("separation", 10)
+	_biome_box.add_child(bar)
+	var add := _button(bar, "Add biome", func() -> void:
+		var hue := randf()
+		var b := Biomes.new_biome(list, "Biome %d" % (list.size() + 1), Color.from_hsv(hue, 0.55, 0.85))
+		list.append(b)
+		_rebuild_biomes()
+		_edit_biome(list.size() - 1), 160)
+	add.disabled = list.size() >= Biomes.MAX
+	add.tooltip_text = "A new biome: the world's settings to start with; then change what you like on any tab while it's picked under Editing (up to %d)." % Biomes.MAX
+	var help := _label(bar, "No biomes: the world is all one. A biome is a part of the world with its own ground, blocks, sky, features and creatures." if list.is_empty()
+			else "Each biome follows the world's own settings but for what it changes. Pick one under Editing (above) to change it.")
+	help.theme_type_variation = "SmallLabel"
+	help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	help.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	for i in list.size():
+		var b: Dictionary = list[i]
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 10)
+		_biome_box.add_child(row)
+		var swatch := ColorPickerButton.new()
+		swatch.custom_minimum_size = Vector2(48, 32)
+		swatch.edit_alpha = false
+		swatch.color = b.get("color", Color.WHITE) if b.get("color") is Color else Color.WHITE
+		swatch.color_changed.connect(func(c: Color) -> void:
+			b.color = c
+			_biome_pick.set_item_icon(i + 1, _swatch(c))
+			_update_edit_markers())
+		row.add_child(swatch)
+		var name_edit := LineEdit.new()
+		name_edit.text = str(b.get("name", "Biome"))
+		name_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		name_edit.text_changed.connect(func(t: String) -> void:
+			b.name = t
+			_biome_pick.set_item_text(i + 1, t)
+			_update_edit_markers())
+		name_edit.focus_exited.connect(_update_rule_biomes)
+		row.add_child(name_edit)
+		_button(row, "Edit", _edit_biome.bind(i), 90).tooltip_text = "Show this biome's settings on the tabs."
+		var copy := _button(row, "Copy", func() -> void:
+			var c: Dictionary = Biomes.new_biome(list, str(b.get("name", "Biome")) + " copy", b.color)
+			c.gen = (b.get("gen", {}) as Dictionary).duplicate(true)
+			c.extra = (b.get("extra", {}) as Dictionary).duplicate(true)
+			list.append(c)
+			_rebuild_biomes(), 90)
+		copy.disabled = list.size() >= Biomes.MAX
+		_button(row, "Remove", func() -> void:
+			_ask("Remove the biome \"%s\"?" % str(b.get("name", "")), "Remove", func() -> void:
+				var at := list.find(b)
+				if at < 0:
+					return
+				list.remove_at(at)
+				if _biome == at:
+					_biome = -1
+				elif _biome > at:
+					_biome -= 1
+				_rebuild_biomes()
+				_edit_biome(_biome)), 110)
+	# The picker.
+	_biome_pick.clear()
+	_biome_pick.add_item(Biomes.BASE_NAME)
+	for b in list:
+		_biome_pick.add_icon_item(_swatch(b.get("color", Color.WHITE) if b.get("color") is Color else Color.WHITE), str(b.get("name", "Biome")))
+	_biome_pick.select(_biome + 1)
+	_biome_bar.visible = not list.is_empty()
+	_update_rule_biomes()
+	_refresh_rows()
+
+
+func _update_rule_biomes() -> void:
+	var choices := Biomes.choices(_extras)
+	for list in [_feature_list, _entity_list]:
+		if list != null and is_instance_valid(list):
+			list.set_biomes(choices)
+
+
+func _swatch(p_color: Color) -> Texture2D:
+	var image := Image.create(16, 16, false, Image.FORMAT_RGB8)
+	image.fill(p_color)
+	return ImageTexture.create_from_image(image)
 
 
 ## Every control from the values (after Surprise me or Defaults).
@@ -559,19 +851,79 @@ func _block_icon(p_name: String) -> Texture2D:
 	return null
 
 
-func _surprise() -> void:
+## Surprise me (every tab), or a tab's Randomize (p_group: just it).
+func _surprise(p_group := "") -> void:
 	var rng := RandomNumberGenerator.new()
 	rng.randomize()
+	if _biome >= 0:
+		# A biome's: its settings somewhere random, kept as its changes.
+		var gen := _settings.duplicate(true)
+		var extra := _extras.duplicate(true)
+		for entry in WorldSettings.SETTINGS:
+			var into: Dictionary = gen if entry.store == "gen" else extra
+			into[entry.key] = _value(entry)
+		WorldSettings.surprise(gen, extra, rng, p_group)
+		for entry in WorldSettings.SETTINGS:
+			if WorldSettings.is_world_wide(entry) or entry.get("create_only", false):
+				continue
+			var from: Dictionary = gen if entry.store == "gen" else extra
+			_set_value(entry, from.get(entry.key, entry.default))
+		_reload_rows()
+		return
 	var keep := {}
 	for entry in WorldSettings.SETTINGS:
 		if entry.get("create_only", false) or entry.key == "world_type":
 			keep[entry.key] = _value(entry)
-	WorldSettings.surprise(_settings, _extras, rng)
+	WorldSettings.surprise(_settings, _extras, rng, p_group)
 	_settings.merge(keep, true)
 	_reload_rows()
 
 
+## A template's settings (WorldSettings.TEMPLATES) over the defaults,
+## keeping the seed (and an existing world's size and height).
+func _apply_template(p_name: String) -> void:
+	var template: Dictionary = WorldSettings.TEMPLATES[p_name]
+	var seed_value = _settings.get("seed", 1)
+	var keep := {}
+	if not _editing.is_empty():
+		for entry in WorldSettings.SETTINGS:
+			if entry.get("create_only", false):
+				keep[entry.key] = _value(entry)
+	_settings.merge(WorldSettings.default_settings(), true)
+	var kind := int(template.gen.get("world_type", WorldSettings.TERRAIN))
+	_settings.world_type = kind
+	WorldSettings.apply_kind_defaults(_settings, kind)
+	_settings.merge(template.gen, true)
+	_settings.merge(keep, true)
+	_settings.seed = seed_value
+	var features: Array = _extras.get("features", [])
+	var entities: Array = _extras.get("entities", [])
+	var biomes: Array = _biome_list()
+	var phases: Array = _extras.get("day_phases", WorldSettings.default_phases())
+	var orbit_keep := {}
+	for key in ["orbit_bodies", "orbit_home"]:
+		if _extras.has(key):
+			orbit_keep[key] = _extras[key]
+	_extras = WorldSettings.default_extras()
+	_extras.merge(template.extra, true)
+	_extras.features = features  # (the lists stay)
+	_extras.entities = entities
+	_extras.biomes = biomes
+	_extras.day_phases = phases
+	_extras.merge(orbit_keep, true)  # (the map stays too)
+	if _orbit_editor != null and is_instance_valid(_orbit_editor):
+		_orbit_editor.set_extras(_extras)
+	_reload_rows()
+
+
 func _reset_defaults() -> void:
+	if _biome >= 0:
+		# A biome's: all of it the world's own again.
+		var b: Dictionary = _biome_list()[_biome]
+		b.gen = {}
+		b.extra = {}
+		_reload_rows()
+		return
 	var seed_value = _settings.get("seed", 1)
 	var kind := int(_settings.get("world_type", WorldSettings.TERRAIN))
 	var keep := {"world_type": kind}
@@ -587,7 +939,11 @@ func _reset_defaults() -> void:
 	if _feature_list != null:
 		_feature_list.set_rules(_extras.features)
 		_entity_list.set_rules(_extras.entities)
-	_reload_rows()
+		_phase_list.set_rules(_extras.day_phases)
+		_orbit_editor.set_extras(_extras)
+	_biome = -1
+	_rebuild_biomes()
+	_edit_biome(-1)
 
 
 func _save_editor() -> void:

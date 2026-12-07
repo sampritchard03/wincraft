@@ -1524,6 +1524,26 @@ double DensityBody3D::get_density_at(const Vector3 &p_point) {
 }
 
 int DensityBody3D::get_material_at(const Vector3 &p_point) {
+	if (mesh_mode()) {
+		// A model: its face nearest the point (painted, or as the file has it).
+		int found = -1;
+		float nearest = 1e30f;
+		for (size_t k = 0; k < meshes.size(); k++) {
+			Transform3D to_mesh, from_mesh;
+			float s;
+			if (!mesh_space((int)k, to_mesh, from_mesh, s)) {
+				continue;
+			}
+			meshes[k]->set_pose(mesh_skin((int)k, false));
+			float d = 0.0f;
+			const int m = meshes[k]->material_near(to_mesh.xform(p_point), d);
+			if (m >= 0 && d * s < nearest) {
+				nearest = d * s;
+				found = m;
+			}
+		}
+		return found >= 0 ? found : material;
+	}
 	if (shape.is_null()) {
 		return material;
 	}

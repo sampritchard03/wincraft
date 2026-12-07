@@ -1,6 +1,7 @@
 #include "sculpt_mesh.h"
 
 #include "brush_options.h"
+#include "sculpt_terrain.h"
 
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/material.hpp>
@@ -25,17 +26,6 @@ namespace {
 
 // SculptTerrain::BrushMode.
 enum { ADD = 0, SUBTRACT = 1, SMOOTH = 2, FLATTEN = 3, PAINT = 4, INFLATE = 5, PINCH = 6, LAYER = 7, CLAY = 8, CLONE = 9, SCRAPE = 10, FILL = 11, CLAY_ROUND = 12 };
-
-// A vertex's own random number in [0, 1) for a paint seed (scatter).
-float scatter_hash(int p_vertex, int p_seed) {
-	uint32_t h = (uint32_t)p_vertex * 0x9E3779B1u ^ (uint32_t)p_seed * 0x85EBCA77u;
-	h ^= h >> 15;
-	h *= 0x2C1B3C6Du;
-	h ^= h >> 12;
-	h *= 0x297A2D39u;
-	h ^= h >> 15;
-	return (float)(h & 0xffffff) / 16777216.0f;
-}
 
 } // namespace
 
@@ -731,6 +721,22 @@ bool SculptMesh::brush(const Vector3 &p_center, double p_radius, double p_streng
 	return !changed.empty();
 }
 
+Color SculptMesh::scatter_face(const Color &p_color, double p_scatter, int p_face, int p_seed) {
+	if (p_scatter <= 0.0) {
+		return p_color;
+	}
+	// (Each face is one of the terrain's points: its own variation.)
+	return SculptTerrain::scatter_color(p_color.linear_to_srgb(), p_scatter, p_face, p_face >> 16, 0x5ca7, p_seed).srgb_to_linear();
+}
+
+// p_from blended towards p_to (both linear) by p_weight in sRGB, as the
+// terrain blends its colours (so half opacity looks the same on both).
+static Color blend_srgb(const Color &p_from, const Color &p_to, float p_weight) {
+	Color out = p_from.linear_to_srgb().lerp(p_to.linear_to_srgb(), p_weight).srgb_to_linear();
+	out.a = 1.0f;
+	return out;
+}
+
 bool SculptMesh::paint(const Vector3 &p_center, double p_radius, const Color &p_color, double p_opacity, double p_hardness, double p_scatter, int p_seed) {
 	if (point_rest.empty() || p_radius <= 0.0) {
 		return false;
@@ -738,17 +744,31 @@ bool SculptMesh::paint(const Vector3 &p_center, double p_radius, const Color &p_
 	begin_edit();
 	const float r = (float)p_radius;
 	const float opacity = std::clamp((float)p_opacity, 0.0f, 1.0f);
-	bool any = false;
+	const float hard = std::clamp((float)p_hardness, 0.0f, 0.999f);
 	const int tris = (int)triangles.size() / 3;
+	// A new stroke: nothing covered yet.
+	const uint32_t serial = brush_options().stroke_serial;
+	if (paint_serial != serial || (int)paint_cover.size() != tris) {
+		paint_serial = serial;
+		paint_cover.assign(tris, 0);
+		paint_from.assign(tris, Color());
+	}
+	bool any = false;
 	for (int t = 0; t < tris; t++) {
 		const float d = brush_distance(face_nearest(t, p_center) - p_center) / r;
-		const float wt = paint_weight(d, (float)p_hardness) * opacity;
-		if (wt <= 0.0f || (p_scatter > 0.0 && scatter_hash(t, p_seed) < p_scatter)) {
+		if (d > 1.0f) {
 			continue;
 		}
-		Color after = face_colors[t].lerp(p_color, wt);
-		after.a = 1.0f;
-		face_colors[t] = after;
+		const uint8_t want = (uint8_t)std::lround(paint_weight(d, hard) * 255.0f);
+		uint8_t &had = paint_cover[t];
+		if (want <= had) {
+			continue;
+		}
+		if (had == 0) {
+			paint_from[t] = face_colors[t]; // (as the stroke found it)
+		}
+		had = want;
+		face_colors[t] = blend_srgb(paint_from[t], scatter_face(p_color, p_scatter, t, p_seed), opacity * want / 255.0f);
 		face_blocks[t] = (int8_t)FACE_COLOR;
 		any = true;
 	}
@@ -831,9 +851,6 @@ int SculptMesh::fill(const Vector3 &p_center, double p_threshold, const Color &p
 				stack.push_back(q);
 			}
 		}
-		if (p_scatter > 0.0 && scatter_hash(t, p_seed) < p_scatter) {
-			continue;
-		}
 		if (p_layer >= 0 && p_layer <= 127) {
 			if (face_blocks[t] == p_layer) {
 				continue; // (already)
@@ -841,9 +858,7 @@ int SculptMesh::fill(const Vector3 &p_center, double p_threshold, const Color &p
 			face_blocks[t] = (int8_t)p_layer;
 			face_colors[t] = Color(p_color.r, p_color.g, p_color.b, 1.0f);
 		} else {
-			Color after = face_colors[t].lerp(p_color, opacity);
-			after.a = 1.0f;
-			face_colors[t] = after;
+			face_colors[t] = blend_srgb(face_colors[t], scatter_face(p_color, p_scatter, t, p_seed), opacity);
 			face_blocks[t] = (int8_t)FACE_COLOR;
 		}
 		count++;
@@ -854,6 +869,33 @@ int SculptMesh::fill(const Vector3 &p_center, double p_threshold, const Color &p
 		version++;
 	}
 	return count;
+}
+
+int SculptMesh::material_near(const Vector3 &p_point, float &r_distance) {
+	if (point_rest.empty()) {
+		return -1;
+	}
+	if (!posed_valid) {
+		update_posed();
+	}
+	int best = -1;
+	float nearest = 1e30f;
+	const int tris = (int)triangles.size() / 3;
+	for (int t = 0; t < tris; t++) {
+		const float d = face_nearest(t, p_point).distance_squared_to(p_point);
+		if (d < nearest) {
+			nearest = d;
+			best = t;
+		}
+	}
+	if (best < 0) {
+		return -1;
+	}
+	r_distance = std::sqrt(nearest);
+	if (face_blocks[best] >= 0) {
+		return face_blocks[best];
+	}
+	return SculptTerrain::color_to_material(face_colors[best].linear_to_srgb());
 }
 
 void SculptMesh::begin_grab() {
