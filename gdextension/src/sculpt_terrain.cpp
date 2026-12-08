@@ -466,6 +466,19 @@ void SculptTerrain::bind_glow_lights(const Vector3 &p_camera) {
 		// (Its rough radius: the shaders' shadow rays stop short of it.)
 		lights.push_back({ g.position, color, intensity, range, intensity / (1.0f + near * near), lump_reach[i] });
 	}
+	for (int64_t i = 0; i < std::min(script_lights.size(), script_light_colors.size()); i++) {
+		const Vector4 l = script_lights[i];
+		const Color col = script_light_colors[i];
+		const Vector3 at(l.x, l.y, l.z);
+		const float range = std::max(l.w, 1.0f);
+		const float intensity = std::max(std::max(col.r, col.g), std::max(col.b, 0.001f));
+		const float d = at.distance_to(p_camera);
+		if (d > range + reach_far) {
+			continue;
+		}
+		const float near = std::max(d - range, 0.0f) / range;
+		lights.push_back({ at, Vector3(col.r, col.g, col.b) / intensity, intensity, range, intensity / (1.0f + near * near), 0.5f });
+	}
 	const size_t count = std::min<size_t>(lights.size(), MAX_GLOW_LIGHTS);
 	std::partial_sort(lights.begin(), lights.begin() + count, lights.end(), [](const Light &a, const Light &b) { return a.score > b.score; });
 	PackedVector4Array positions, colors;
@@ -479,6 +492,11 @@ void SculptTerrain::bind_glow_lights(const Vector3 &p_camera) {
 	set_body_parameter("glow_lights", positions);
 	set_body_parameter("glow_light_colors", colors);
 	set_body_parameter("glow_light_count", (int)count);
+}
+
+void SculptTerrain::set_script_lights(const PackedVector4Array &p_lights, const PackedColorArray &p_colors) {
+	script_lights = p_lights;
+	script_light_colors = p_colors;
 }
 
 void SculptTerrain::set_extra_materials(const Array &p_materials) {
@@ -1856,6 +1874,7 @@ void SculptTerrain::paint_color(const Vector3 &p_center, double p_radius, const 
 	world.read_points(lo, hi, before.data(), worker_count(), materials_before.data());
 	std::vector<MaterialId> materials_after = materials_before;
 	const int C = VoxelWorld::CHUNK;
+	const bool layer = brush_options().paint_layer;
 	size_t i = 0;
 	bool any = false;
 	for (int z = lo.z; z <= hi.z; z++) {
@@ -1864,6 +1883,11 @@ void SculptTerrain::paint_color(const Vector3 &p_center, double p_radius, const 
 				// The surface skin (both sides) within the radius, as Paint.
 				const float dist = brush_distance(Vector3((float)x, (float)y, (float)z) - p_center) / r;
 				if (dist > 1.0f || std::abs(before[i]) >= 2.5f) {
+					continue;
+				}
+				// A coat (paint_layer): the ground under it keeps its own,
+				// unless it's paint already.
+				if (layer && before[i] > 0.0f && !is_color_material(materials_before[i])) {
 					continue;
 				}
 				if (selected_count > 0 && !is_selected(x, y, z) &&
@@ -3866,6 +3890,7 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_body_material", "material"), &SculptTerrain::set_body_material);
 	ClassDB::bind_method(D_METHOD("get_body_material"), &SculptTerrain::get_body_material);
 	ClassDB::bind_method(D_METHOD("set_extra_materials", "materials"), &SculptTerrain::set_extra_materials);
+	ClassDB::bind_method(D_METHOD("set_script_lights", "lights", "colors"), &SculptTerrain::set_script_lights);
 	ClassDB::bind_method(D_METHOD("get_extra_materials"), &SculptTerrain::get_extra_materials);
 	ClassDB::bind_method(D_METHOD("get_edit_serial"), &SculptTerrain::get_edit_serial);
 	ClassDB::bind_method(D_METHOD("set_clip_size", "size"), &SculptTerrain::set_clip_size);
@@ -3889,6 +3914,8 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_brush_shape_with_material"), &SculptTerrain::get_brush_shape_with_material);
 	ClassDB::bind_method(D_METHOD("set_brush_keep_materials", "on"), &SculptTerrain::set_brush_keep_materials);
 	ClassDB::bind_method(D_METHOD("get_brush_keep_materials"), &SculptTerrain::get_brush_keep_materials);
+	ClassDB::bind_method(D_METHOD("set_brush_paint_layer", "on"), &SculptTerrain::set_brush_paint_layer);
+	ClassDB::bind_method(D_METHOD("get_brush_paint_layer"), &SculptTerrain::get_brush_paint_layer);
 	ClassDB::bind_method(D_METHOD("set_brush_material", "material"), &SculptTerrain::set_brush_material);
 	ClassDB::bind_method(D_METHOD("get_brush_material"), &SculptTerrain::get_brush_material);
 	ClassDB::bind_method(D_METHOD("get_brush_stroke_direction"), &SculptTerrain::get_brush_stroke_direction);
@@ -4019,6 +4046,7 @@ void SculptTerrain::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "brush_stroke_direction"), "set_brush_stroke_direction", "get_brush_stroke_direction");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "brush_shape_with_material"), "set_brush_shape_with_material", "get_brush_shape_with_material");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "brush_keep_materials"), "set_brush_keep_materials", "get_brush_keep_materials");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "brush_paint_layer"), "set_brush_paint_layer", "get_brush_paint_layer");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "brush_material"), "set_brush_material", "get_brush_material");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "gpu_generation"), "set_gpu_generation", "get_gpu_generation");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "gpu_brushes"), "set_gpu_brushes", "get_gpu_brushes");

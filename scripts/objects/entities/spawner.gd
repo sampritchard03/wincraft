@@ -108,7 +108,9 @@ func _process(p_delta: float) -> void:
 		if body.get_meta("spawned", false) and _offset(centre, body.global_position).length() < reach:
 			around += 1
 	for rule in rules:
-		if rule is Dictionary and around < cap:
+		if rule is Dictionary and Creatures.is_critter(str(rule.get("kind", ""))):
+			_try_critters(rule, centre, scale)  # (critters: not counted in the cap)
+		elif rule is Dictionary and around < cap:
 			around += _try_rule(rule, bodies, centre, scale, cap - around)
 
 
@@ -206,6 +208,35 @@ func _try_rule(p_rule: Dictionary, p_bodies: Array, p_centre: Vector3, p_scale: 
 			made += 1
 		return made
 	return 0
+
+
+## Maybe spawns a group of critters for p_rule (critters.gd: birds,
+## worms, starfolk), as _try_rule() does creatures.
+func _try_critters(p_rule: Dictionary, p_centre: Vector3, p_scale: float) -> void:
+	if world.critters == null:
+		return
+	var kind := str(p_rule.get("kind", ""))
+	var near_reach := float(p_rule.get("max_distance", 140.0)) * 2.0 * p_scale
+	var room: int = int(p_rule.get("max_nearby", 0)) - world.critters.count_near(kind, p_centre, near_reach)
+	if room <= 0 or not allowed_now(p_rule) or _rng.randf() >= float(p_rule.get("rate", 0.0)) / 60.0 * TICK:
+		return
+	for i in SPOT_TRIES:
+		var spot = _find_spot(p_rule, p_centre, p_scale)
+		if spot != null:
+			var group := mini(_rng.randi_range(int(p_rule.get("group_min", 1)), maxi(int(p_rule.get("group_min", 1)), int(p_rule.get("group_max", 1)))), room)
+			world.critters.spawn_kind(kind, spot, group)
+			return
+
+
+## How far from every player a critter of p_kind goes (its rules'
+## despawn_distance, the farthest; p_default with none).
+func critter_despawn(p_kind: String, p_default: float) -> float:
+	var reach := -1.0
+	var scale := float(world.terrain.get_world_settings().get("world_scale", 1.0)) if world.terrain != null else 1.0
+	for rule in rules:
+		if rule is Dictionary and str(rule.get("kind", "")) == p_kind:
+			reach = maxf(reach, float(rule.get("despawn_distance", float(rule.get("max_distance", 140.0)) * 2.0)) * scale)
+	return reach if reach > 0.0 else p_default
 
 
 ## Whether p_rule may spawn at this time of day (its "time": by day, at

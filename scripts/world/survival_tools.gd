@@ -25,6 +25,13 @@ extends RefCounted
 ##   digging: "hook" (the hoog: draws the chosen material out, as a snake
 ##   hook, paid for from the inventory).
 ## - model: (optional) a .glb its model is (item_models.gd), not crafted.
+## - brick: (trowels) the brick its right button lays (bricks.gd SHAPES), a
+##   crafted one's "unit" (its grid, voxels) going by its blade's size.
+## - head_material: (optional) the head has to be of this (a brush's
+##   bristles: chiggin feathers); crafting.gd won't make it of anything else.
+## - left "paint": (the brush) the left button paints the chosen paint or
+##   material over the ground as a coat (world.gd _survival_paint()), or
+##   onto a creature.
 ## No tool in hand (an empty slot, or material): the hand, HAND.
 ##
 ## How fast a dig goes: VOLUME voxels a second at power / hardness 1 and
@@ -54,6 +61,14 @@ const TOOLS := {
 		"damage": 6.0, "hit_time": 0.9, "push": 2.5, "gash": [], "squash": [1.0, 0.45], "right": "smooth"},
 	"sword": {"name": "Sword", "max_radius": 1.5, "power": {"soil": 0.6, "wood": 0.25, "rock": 0.0},
 		"damage": 7.0, "hit_time": 0.45, "push": 1.0, "gash": [4.0, 0.7, 0.9], "right": "block"},
+	"trowel": {"name": "Trowel", "max_radius": 2.0, "power": {"soil": 0.8, "wood": 0.3, "rock": 0.0},
+		"damage": 1.5, "hit_time": 0.4, "push": 1.0, "gash": [0.8, 0.4, 0.3], "right": "brick", "brick": "brick", "unit": 4},
+	"square_trowel": {"name": "Square trowel", "max_radius": 2.0, "power": {"soil": 0.8, "wood": 0.3, "rock": 0.0},
+		"damage": 1.5, "hit_time": 0.4, "push": 1.0, "gash": [], "right": "brick", "brick": "block", "unit": 4},
+	"step_trowel": {"name": "Step trowel", "max_radius": 2.0, "power": {"soil": 0.8, "wood": 0.3, "rock": 0.0},
+		"damage": 1.5, "hit_time": 0.4, "push": 1.0, "gash": [], "right": "brick", "brick": "stair", "unit": 4},
+	"brush": {"name": "Brush", "max_radius": 4.0, "power": {"soil": 0.4, "wood": 0.1, "rock": 0.0},
+		"damage": 0.5, "hit_time": 0.4, "push": 0.5, "gash": [], "right": "pick_paint", "left": "paint", "head_material": "chiggin"},
 	# (from a queschig, not crafted: survival_hoog.gd; its model is its .glb)
 	"queschig_hoog": {"name": "Queschig hoog", "max_radius": 6.0, "power": {"soil": 0.6, "wood": 0.25, "rock": 0.0},
 		"damage": 2.0, "hit_time": 0.5, "push": 1.0, "gash": [], "right": "tether", "left": "hook",
@@ -61,7 +76,18 @@ const TOOLS := {
 }
 ## What each right-button action is called, for hints.
 const RIGHT_NAMES := {"build": "builds with", "scrape": "scrapes flat", "smooth": "smooths",
-	"flatten": "flattens onto a face", "block": "blocks", "tether": "ties a tether (hold: reel in)"}
+	"flatten": "flattens onto a face", "block": "blocks", "tether": "ties a tether (hold: reel in)",
+	"brick": "lays a brick of", "pick_paint": "picks up the paint under it, if you have some"}
+## Items that stack (a slot of them has a "count", up to STACK_OF), and
+## aren't tools: glow sticks, thrown with the right button (glow_sticks.gd);
+## critters picked up with E (critters.gd ITEMS: a night worm, a
+## starchild), let go with the right button. "use": what the right button
+## does, for its description.
+const STACKING := {
+	"glow_stick": {"name": "Glow stick", "stack": 64, "use": "right button throws one (it sticks where it lands, and glows); E on one picks it back up"},
+	"night_worm": {"name": "Night worm", "stack": 64, "use": "right button lets one go on the ground where you aim; E on one picks it up"},
+	"starchild": {"name": "Starchild", "stack": 64, "use": "right button lets one go where you aim; E on one picks it up"},
+}
 
 ## Each block's class and hardness (by its name: SculptTerrain.get_material_names()).
 ## Blocks not listed, and painted colors: DEFAULT.
@@ -72,6 +98,7 @@ const MATERIALS := {
 	"stone": ["rock", 2.0], "cobblestone": ["rock", 2.2], "white_bricks": ["rock", 2.5], "black_bricks": ["rock", 2.5],
 	"checkerboard": ["rock", 2.0], "star": ["rock", 2.0], "sky": ["rock", 2.0],
 	"crystal": ["rock", 3.0], "heated_crystal": ["rock", 3.2], "superheated_crystal": ["rock", 3.5],
+	"coal_ore": ["rock", 1.8], "iron_ore": ["rock", 2.6], "gold_ore": ["rock", 2.3], "slime": ["soil", 0.5],
 }
 const DEFAULT := ["rock", 2.0]
 
@@ -86,7 +113,7 @@ static func of_slot(p_slot: Dictionary) -> Dictionary:
 	if not p_slot.has("quality"):
 		return TOOLS[kind]
 	var tool := (TOOLS[kind] as Dictionary).duplicate(true)
-	for key in ["max_radius", "power", "damage"]:
+	for key in ["max_radius", "power", "damage", "unit"]:
 		if p_slot.has(key):
 			tool[key] = p_slot[key]
 	return tool

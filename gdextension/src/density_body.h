@@ -72,6 +72,10 @@ public:
 	double get_mass() const { return mass; }
 	void set_bounce(double p_value) { bounce = p_value; }
 	double get_bounce() const { return bounce; }
+	// How much more its star lights round it than its size would (a glow
+	// stick's: glow_patches()).
+	void set_glow_boost(double p_value) { glow_boost = (float)p_value; }
+	double get_glow_boost() const { return glow_boost; }
 	void set_friction(double p_value) { friction = p_value; }
 	double get_friction() const { return friction; }
 	void set_gravity_scale(double p_value) { gravity_scale = p_value; }
@@ -276,6 +280,7 @@ protected:
 	PackedVector4Array spheres;
 	double mass = 1.0;
 	double bounce = 0.5;
+	float glow_boost = 1.0f;
 	double friction = 0.5;
 	double gravity_scale = 1.0;
 	double linear_damp = 0.0;

@@ -16,7 +16,8 @@ using namespace godot;
 
 const char *const godot::MATERIAL_NAMES[MATERIAL_COUNT] = {
 	"grass", "dirt", "stone", "sand", "wood", "cobblestone", "cloth", "sponge", "star", "sky", "chiggin", "flesh",
-	"crystal", "heated_crystal", "superheated_crystal", "checkerboard", "white_bricks", "black_bricks", "log", "leaves"
+	"crystal", "heated_crystal", "superheated_crystal", "checkerboard", "white_bricks", "black_bricks", "log", "leaves",
+	"coal_ore", "iron_ore", "gold_ore", "slime"
 };
 
 namespace {
@@ -204,6 +205,7 @@ void VoxelWorld::configure(const IslandSettings &p_settings) {
 	s.depth_stretch = std::clamp(s.depth_stretch, 0.0f, 4.0f);
 	s.depth_melt = std::clamp(s.depth_melt, 0.0f, 1.0f);
 	s.depth_blocks_on = s.depth_blocks_on != 0 ? 1 : 0;
+	s.ores_on = s.ores_on != 0 ? 1 : 0;
 	s.floor_on = s.floor_on != 0 ? 1 : 0;
 	s.floor_bump_size = std::clamp(s.floor_bump_size, 8.0f, 2000.0f);
 	s.floor_bumps = std::clamp(s.floor_bumps, 0.0f, 400.0f);
@@ -415,6 +417,9 @@ float VoxelWorld::generate_ground_self(int x, int y, int z, int p_octaves, float
 	if (r_material != nullptr && settings.depth_blocks_on) {
 		*r_material = depth_block(x, y, z, *r_material);
 	}
+	if (r_material != nullptr) {
+		*r_material = add_ores(x, y, z, *r_material);
+	}
 	return add_floor(x, y, z, d, r_material);
 }
 
@@ -469,6 +474,66 @@ MaterialId VoxelWorld::depth_block(int x, int y, int z, MaterialId p_material) c
 	const float jitter = tiled_noise(perlin, (float)x, fy, (float)z, s.depth_jitter_size(), 1.0f);
 	const float t = ((float)y_max() - fy) / std::max((float)y_max() - bottom, 1.0f) + IslandSettings::DEPTH_JITTER * jitter;
 	return t > 2.0f / 3.0f ? (MaterialId)s.depth_deep_material : (t > 1.0f / 3.0f ? (MaterialId)s.depth_middle_material : p_material);
+}
+
+// --- Ores ------------------------------------------------------------------------------
+//
+// Veins of coal, iron and gold in the stone: each ore has a grid of cells
+// (ORE_CELL voxels), and a hash of a cell (and the seed) picks whether it
+// has a vein, and where in it its two blobs are (ORE_RADIUS each, kept
+// inside the cell, so a point needs only its own cell's). Integer hashes
+// and the same float steps as the GPU's (clip_generate.cpp add_ores()):
+// both make the same veins.
+
+namespace {
+
+const int ORE_CELL[3] = { 12, 16, 22 };
+const uint32_t ORE_CHANCE[3] = { 150u, 120u, 90u }; // of 256
+const float ORE_RADIUS[3] = { 2.4f, 2.4f, 2.0f };
+const int ORE_OFFSET = 1 << 20; // (coordinates made positive for the cells)
+
+inline uint32_t ore_hash(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+	uint32_t h = a * 0x8da6b343u ^ b * 0xd8163841u ^ c * 0xcb1ab31fu ^ d * 0x165667b1u;
+	h ^= h >> 15;
+	h *= 0x2c1b3c6du;
+	h ^= h >> 12;
+	h *= 0x297a2d39u;
+	h ^= h >> 15;
+	return h;
+}
+
+} // namespace
+
+MaterialId VoxelWorld::add_ores(int x, int y, int z, MaterialId p_material) const {
+	if (!settings.ores_on || p_material != MAT_STONE) {
+		return p_material;
+	}
+	const uint32_t seed = (uint32_t)settings.seed;
+	const int ux = x + ORE_OFFSET, uy = y + ORE_OFFSET, uz = z + ORE_OFFSET;
+	for (int k = 0; k < 3; k++) {
+		const int C = ORE_CELL[k];
+		const int cx = ux / C, cy = uy / C, cz = uz / C;
+		const uint32_t h = ore_hash((uint32_t)cx, (uint32_t)cy, (uint32_t)cz, seed * 3u + (uint32_t)k);
+		if ((h & 255u) >= ORE_CHANCE[k]) {
+			continue;
+		}
+		const uint32_t h2 = ore_hash(h, 0x51u, (uint32_t)k, seed);
+		const float r = ORE_RADIUS[k];
+		const float room = (float)C - 4.0f * r;
+		const float ax = 2.0f * r + room * (float)((h >> 8) & 63u) / 63.0f;
+		const float ay = 2.0f * r + room * (float)((h >> 14) & 63u) / 63.0f;
+		const float az = 2.0f * r + room * (float)((h >> 20) & 63u) / 63.0f;
+		const float bx = ax + r * ((float)(h2 & 63u) / 31.5f - 1.0f);
+		const float by = ay + r * ((float)((h2 >> 6) & 63u) / 31.5f - 1.0f);
+		const float bz = az + r * ((float)((h2 >> 12) & 63u) / 31.5f - 1.0f);
+		const float lx = (float)(ux - cx * C), ly = (float)(uy - cy * C), lz = (float)(uz - cz * C);
+		const float da = (lx - ax) * (lx - ax) + (ly - ay) * (ly - ay) + (lz - az) * (lz - az);
+		const float db = (lx - bx) * (lx - bx) + (ly - by) * (ly - by) + (lz - bz) * (lz - bz);
+		if (da < r * r || db < r * r * 0.7f) {
+			return (MaterialId)(MAT_COAL_ORE + k);
+		}
+	}
+	return p_material;
 }
 
 // --- Structures --------------------------------------------------------------------
@@ -1934,6 +1999,7 @@ float VoxelWorld::terrain_value(int x, int y, int z, const TerrainColumn &p_colu
 	if (settings.depth_blocks_on) {
 		*r_material = depth_block(x, y, z, *r_material);
 	}
+	*r_material = add_ores(x, y, z, *r_material);
 	return d;
 }
 
@@ -1968,16 +2034,35 @@ void VoxelWorld::generate_terrain_chunk(const Vector3i &p_chunk, const ColumnInf
 		r_chunk.uniform_material = MAT_STONE; // (as store_chunk() makes far air)
 		return;
 	}
-	if (y1 < p_info.low - deep && y1 < structure_low - DENSITY_CLAMP - 1.0f) {
-		r_chunk.uniform_density = DENSITY_LIMIT; // rock below the deepest tunnels
-		r_chunk.uniform_material = MAT_STONE;
-		return;
-	}
 	thread_local std::vector<int8_t> density;
 	thread_local std::vector<MaterialId> materials;
+	const Vector3i o = wrap_chunk(p_chunk) * CHUNK;
+	if (y1 < p_info.low - deep && y1 < structure_low - DENSITY_CLAMP - 1.0f) {
+		// Rock below the deepest tunnels: all stone, but for its ores.
+		bool ores = false;
+		if (settings.ores_on) {
+			density.assign(CHUNK_POINTS, (int8_t)DENSITY_LIMIT);
+			materials.resize(CHUNK_POINTS);
+			size_t n = 0;
+			for (int z = 0; z < CHUNK; z++) {
+				for (int y = 0; y < CHUNK; y++) {
+					for (int x = 0; x < CHUNK; x++, n++) {
+						materials[n] = add_ores(o.x + x, o.y + y, o.z + z, MAT_STONE);
+						ores = ores || materials[n] != MAT_STONE;
+					}
+				}
+			}
+		}
+		if (!ores) {
+			r_chunk.uniform_density = DENSITY_LIMIT;
+			r_chunk.uniform_material = MAT_STONE;
+			return;
+		}
+		store_chunk(density, materials, r_chunk);
+		return;
+	}
 	density.resize(CHUNK_POINTS);
 	materials.resize(CHUNK_POINTS);
-	const Vector3i o = wrap_chunk(p_chunk) * CHUNK;
 	size_t n = 0;
 	for (int z = 0; z < CHUNK; z++) {
 		for (int y = 0; y < CHUNK; y++) {
@@ -3223,6 +3308,8 @@ void VoxelWorld::update_mips(const Vector3i &p_chunk) {
 					MaterialId material = chunk->full_materials[corner];
 					int nearest = DENSITY_LIMIT + 1;
 					bool star = false;
+					MaterialId coat = 0; // (a coat of paint on the air over it: brush_options().paint_layer)
+					bool coated = false;
 					// The skin's materials and how many points of each.
 					constexpr int KINDS = 8;
 					MaterialId kinds[KINDS];
@@ -3237,6 +3324,11 @@ void VoxelWorld::update_mips(const Vector3i &p_chunk) {
 							for (int bx = x0; bx < x1; bx++) {
 								const int v = chunk->full[row + bx];
 								if (v < 0) {
+									const MaterialId am = chunk->full_materials[row + bx];
+									if (!coated && v >= -MIP_SKIN && is_color_material(am)) {
+										coat = am;
+										coated = true;
+									}
 									continue;
 								}
 								const MaterialId pm = chunk->full_materials[row + bx];
@@ -3270,6 +3362,9 @@ void VoxelWorld::update_mips(const Vector3i &p_chunk) {
 							most = counts[k];
 							material = kinds[k];
 						}
+					}
+					if (coated && !is_color_material(material)) {
+						material = coat; // (painted over: the paint shows from far off)
 					}
 					mip_materials[(z * n + y) * n + x] = star ? (MaterialId)MAT_STAR : material;
 				}
@@ -3365,6 +3460,7 @@ void for_each_tuning(F p_visit) {
 	p_visit("depth_blocks_on", &IslandSettings::depth_blocks_on);
 	p_visit("depth_middle_material", &IslandSettings::depth_middle_material);
 	p_visit("depth_deep_material", &IslandSettings::depth_deep_material);
+	p_visit("ores_on", &IslandSettings::ores_on);
 	p_visit("floor_on", &IslandSettings::floor_on);
 	p_visit("floor_material", &IslandSettings::floor_material);
 	p_visit("structure_block_on", &IslandSettings::structure_block_on);

@@ -31,8 +31,13 @@ extends "res://scripts/objects/entities/creature.gd"
 ## Its model is assets/entities/chiggin/chiggin.glb, the hoog on it. Its
 ## shape keys, baked into the mesh as it loads (meshes here don't show
 ## shape keys: SculptMesh):
-##   hookless  it without its hoog (chigs)
+##   hookless  it without its hoog (chigs). With no such key, the vertices
+##             weighted to its hoog's bones (named hoog... or hook...: the
+##             HOOG_BONES) are the hoog: pulled into its head the same way.
 ##   angry     (optional) how it looks angry: red eyes, feathers up
+## Saved from the game (Ctrl+P: export_model()), it's saved as a queschig
+## (its hoog on), not angry, with these keys put back on (a .glb saved
+## before that has none: add them again in Blender).
 ## Not rigged yet: it holds still and slides about until it has a skeleton
 ## and animations. Its animation slots, once the .glb has them:
 ##   chiggin_idle       standing about
@@ -63,10 +68,15 @@ const ATTACK := "attack"
 const ANGRY := "angry"
 const HEAD_TURN := "head_turn"
 
+const ModelExport := preload("res://scripts/objects/model_export.gd")
+
 const HOOKLESS_SHAPE := "hookless"
 const ANGRY_SHAPE := "angry"
 ## A vertex the hookless key moves further than this (of the mesh's size) is the hoog's.
 const HOOG_MOVE := 0.04
+## A rigged model with no hookless key: the bones whose names start with
+## one of these are its hoog's (a vertex mostly theirs is the hoog's).
+const HOOG_BONES := ["hoog", "hook"]
 ## One in this many chiggins made (spawned, dropped, hatched) is a queschig.
 const HOOK_CHANCE := 0.15
 ## Queschigs: how far (player heights) they see a fellow chiggin hurt; how
@@ -143,6 +153,9 @@ var _angry_baked := false
 ## move)}; and each mesh's hoog box (its space, at rest: AABB()).
 static var _bakes := {}
 static var _hoog_boxes := {}
+## Each rigged mesh's hoog bones: mesh -> {"hoog": its skin's bind indices
+## of HOOG_BONES, "head": the bind index of the bone they hang from}.
+static var _hoog_binds := {}
 
 
 func _base_animations() -> Array:
@@ -254,6 +267,7 @@ func load_model(p_root: Node3D) -> void:
 	if hooked == false or _angry_baked:
 		for mesh: MeshInstance3D in p_root.find_children("*", "MeshInstance3D", true, false):
 			if mesh.mesh is ArrayMesh:
+				_note_hoog_binds(mesh)
 				mesh.mesh = _bake(mesh.mesh, hooked == false, _angry_baked).mesh
 	super(p_root)
 
@@ -293,6 +307,21 @@ func _rebake(p_hooked: bool, p_angry: bool) -> void:
 	set_model_edits(edits)
 
 
+## Its model for saving (Ctrl+P: world.gd, model_export.gd): as a
+## queschig, not angry, whatever it is now (a chig's would have its hoog
+## pulled in for good), with the file's shape keys put back on.
+func export_model() -> Node3D:
+	var was_hooked: bool = hooked == true
+	var was_angry := _angry_baked
+	if not was_hooked or was_angry:
+		_rebake(true, false)
+	var root := ModelExport.scene_from_model(self)
+	ModelExport.restore_keys(root, _source_meshes())
+	if not was_hooked or was_angry:
+		_rebake(was_hooked, was_angry)
+	return root
+
+
 ## The angry key shown or not (when it has one: else creature.gd's).
 func _show_angry(p_amount: float) -> void:
 	if not _has_key(ANGRY_SHAPE):
@@ -323,9 +352,83 @@ func _source_meshes() -> Array:
 		var root := model.instantiate()
 		for mesh: MeshInstance3D in root.find_children("*", "MeshInstance3D", true, false):
 			list.append(mesh.mesh if mesh.mesh is ArrayMesh else null)
+			if mesh.mesh is ArrayMesh:
+				_note_hoog_binds(mesh)
 		root.free()
 		_sources[model] = list
 	return _sources[model]
+
+
+## Notes which of a rigged mesh's skin binds are its hoog's (_hoog_binds).
+static func _note_hoog_binds(p_instance: MeshInstance3D) -> void:
+	if _hoog_binds.has(p_instance.mesh) or p_instance.skin == null:
+		return
+	var skeleton := p_instance.get_node_or_null(p_instance.skeleton) as Skeleton3D
+	var skin := p_instance.skin
+	var hoog := PackedInt32Array()
+	var bone_of := func(b: int) -> int:
+		var bind_name := str(skin.get_bind_name(b))
+		if bind_name != "" and skeleton != null:
+			return skeleton.find_bone(bind_name)
+		return skin.get_bind_bone(b)
+	var name_of := func(bone: int) -> String:
+		return skeleton.get_bone_name(bone).to_lower() if skeleton != null and bone >= 0 else ""
+	var head_bone := -1
+	for b in skin.get_bind_count():
+		var bone: int = bone_of.call(b)
+		var bone_name: String = name_of.call(bone)
+		if HOOG_BONES.any(func(prefix: String) -> bool: return bone_name.begins_with(prefix)):
+			hoog.append(b)
+			var parent := skeleton.get_bone_parent(bone)
+			if parent >= 0 and not HOOG_BONES.any(func(prefix: String) -> bool: return name_of.call(parent).begins_with(prefix)):
+				head_bone = parent
+	if hoog.is_empty():
+		return
+	var head := -1
+	for b in skin.get_bind_count():
+		if bone_of.call(b) == head_bone:
+			head = b
+	_hoog_binds[p_instance.mesh] = {"hoog": hoog, "head": head}
+
+
+## Which vertices of p_mesh are its hoog's, by its bones (_hoog_binds):
+## surface after surface, PackedByteArray (1: the hoog's); empty if it
+## isn't rigged so.
+static func _hoog_by_bones(p_mesh: ArrayMesh) -> Array:
+	var binds: Dictionary = _hoog_binds.get(p_mesh, {})
+	if binds.is_empty():
+		return []
+	var out := []
+	for s in p_mesh.get_surface_count():
+		var arrays := p_mesh.surface_get_arrays(s)
+		var count := (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+		var mask := PackedByteArray()
+		mask.resize(count)
+		if arrays[Mesh.ARRAY_BONES] != null and arrays[Mesh.ARRAY_WEIGHTS] != null and count > 0:
+			var bones = arrays[Mesh.ARRAY_BONES]
+			var weights = arrays[Mesh.ARRAY_WEIGHTS]
+			var per: int = bones.size() / count
+			for v in count:
+				var w := 0.0
+				for k in per:
+					if int(bones[v * per + k]) in binds.hoog:
+						w += float(weights[v * per + k])
+				mask[v] = 1 if w > 0.5 else 0
+		out.append(mask)
+	return out
+
+
+## p_arrays' bone weights with its hoog's (_hoog_binds) given to the bone it
+## hangs from (a hoog pulled in: it no longer moves as the hoog would).
+static func _unrig_hoog(p_mesh: ArrayMesh, p_arrays: Array) -> void:
+	var binds: Dictionary = _hoog_binds.get(p_mesh, {})
+	if binds.is_empty() or int(binds.head) < 0 or p_arrays[Mesh.ARRAY_BONES] == null or p_arrays[Mesh.ARRAY_WEIGHTS] == null:
+		return
+	var bones = p_arrays[Mesh.ARRAY_BONES]
+	for i in bones.size():
+		if int(bones[i]) in binds.hoog:
+			bones[i] = binds.head
+	p_arrays[Mesh.ARRAY_BONES] = bones
 
 
 ## Where a shape key has each vertex of p_mesh, surface after surface
@@ -366,9 +469,24 @@ static func _bake(p_mesh: ArrayMesh, p_hookless: bool, p_angry: bool) -> Diction
 	for b in base:
 		now.append(PackedVector3Array(b))
 	var reach := HOOG_MOVE * p_mesh.get_aabb().get_longest_axis_size()
+	var by_bones := false
 	if p_hookless:
+		# Which vertices are the hoog's: the ones its key moves far, or
+		# (no key) the ones its bones carry.
 		var hookless := _key_targets(p_mesh, HOOKLESS_SHAPE)
-		if not hookless.is_empty():
+		var mask := []
+		if hookless.is_empty():
+			mask = _hoog_by_bones(p_mesh)
+			by_bones = not mask.is_empty()
+			hookless = base
+		else:
+			for s in base.size():
+				var m := PackedByteArray()
+				m.resize((base[s] as PackedVector3Array).size())
+				for v in m.size():
+					m[v] = 1 if (hookless[s][v] as Vector3).distance_to(base[s][v]) > reach else 0
+				mask.append(m)
+		if not mask.is_empty():
 			var top := -INF
 			var middle := Vector3.ZERO
 			var count := 0
@@ -377,7 +495,7 @@ static func _bake(p_mesh: ArrayMesh, p_hookless: bool, p_angry: bool) -> Diction
 				for v in (base[s] as PackedVector3Array).size():
 					var from: Vector3 = base[s][v]
 					var to: Vector3 = hookless[s][v]
-					if to.distance_to(from) > reach:
+					if mask[s][v] == 1:
 						middle += to
 						box = box.expand(from) if count > 0 else AABB(from, Vector3.ZERO)
 						count += 1
@@ -389,8 +507,7 @@ static func _bake(p_mesh: ArrayMesh, p_hookless: bool, p_angry: bool) -> Diction
 			var inside := Vector3(middle.x, minf(middle.y, top) - reach, middle.z)
 			for s in base.size():
 				for v in (base[s] as PackedVector3Array).size():
-					var to: Vector3 = hookless[s][v]
-					now[s][v] = inside if to.distance_to(base[s][v]) > reach else to
+					now[s][v] = inside if mask[s][v] == 1 else hookless[s][v]
 	if p_angry:
 		var angry := _key_targets(p_mesh, ANGRY_SHAPE)
 		for s in mini(base.size(), angry.size()):
@@ -407,6 +524,8 @@ static func _bake(p_mesh: ArrayMesh, p_hookless: bool, p_angry: bool) -> Diction
 				bake.moved.append(offset + v)
 		bake.verts.append_array(verts)
 		arrays[Mesh.ARRAY_VERTEX] = verts
+		if by_bones:
+			_unrig_hoog(p_mesh, arrays)
 		out.add_surface_from_arrays(p_mesh.surface_get_primitive_type(s), arrays)
 		out.surface_set_material(s, p_mesh.surface_get_material(s))
 		out.surface_set_name(s, p_mesh.surface_get_name(s))
@@ -454,10 +573,33 @@ func hoog_box() -> AABB:
 		if sources[k] == null:
 			continue
 		_bake(sources[k], true, false)  # (works the box out)
+		var bones := _hoog_bone_box(meshes[k])
+		if bones.size != Vector3.ZERO:
+			return bones
 		var box: AABB = _hoog_boxes.get(sources[k], AABB())
 		if box.size != Vector3.ZERO:
 			return (meshes[k] as MeshInstance3D).global_transform * box
 	return AABB()
+
+
+## A rigged hoog's box (world space): round its bones, as they are now
+## (AABB() if it has none).
+func _hoog_bone_box(p_instance: MeshInstance3D) -> AABB:
+	var skeleton := p_instance.get_node_or_null(p_instance.skeleton) as Skeleton3D
+	if skeleton == null:
+		return AABB()
+	var box := AABB()
+	var any := false
+	for b in skeleton.get_bone_count():
+		var bone_name := skeleton.get_bone_name(b).to_lower()
+		if not HOOG_BONES.any(func(prefix: String) -> bool: return bone_name.begins_with(prefix)):
+			continue
+		var at := skeleton.global_transform * skeleton.get_bone_global_pose(b).origin
+		box = box.expand(at) if any else AABB(at, Vector3.ZERO)
+		any = true
+	if not any:
+		return AABB()
+	return box.grow(maxf(box.get_longest_axis_size() * 0.3, get_bound_radius() * 0.25))
 
 
 ## Cut (survival: a tool's gash, along p_points, p_radius wide): cut where

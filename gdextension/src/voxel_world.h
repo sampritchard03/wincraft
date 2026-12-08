@@ -70,6 +70,10 @@ enum BlockMaterial : MaterialId {
 	MAT_BLACK_BRICKS,
 	MAT_LOG,
 	MAT_LEAVES, // see-through where its texture is (terrain.gdshader's leaf_resolve())
+	MAT_COAL_ORE, // ores: veins in the stone (VoxelWorld::add_ores())
+	MAT_IRON_ORE,
+	MAT_GOLD_ORE,
+	MAT_SLIME, // shiny green: frogs' (survival)
 	MATERIAL_COUNT,
 };
 extern const char *const MATERIAL_NAMES[MATERIAL_COUNT];
@@ -84,10 +88,10 @@ inline MaterialId color_material(int p_red, int p_green, int p_blue) {
 }
 
 // The texture layer the GPU gets for a block (unknown ids show as stone for
-// now). Under 20: the shaders tell apart that many (terrain_common.gdshaderinc's
+// now). Under 24: the shaders tell apart that many (terrain_common.gdshaderinc's
 // material_at(), block_looks), and the GPU's byte keeps its top bit for colors.
 inline uint8_t render_layer(MaterialId p_material) {
-	return p_material < MATERIAL_COUNT && p_material < 20 ? (uint8_t)p_material : (uint8_t)MAT_STONE;
+	return p_material < MATERIAL_COUNT && p_material < 24 ? (uint8_t)p_material : (uint8_t)MAT_STONE;
 }
 
 // What the GPU gets for a point's material, two bytes: a block's texture
@@ -248,6 +252,9 @@ struct IslandSettings {
 	int depth_blocks_on = 0;
 	int depth_middle_material = 13; // MAT_HEATED_CRYSTAL
 	int depth_deep_material = 14; // MAT_SUPERHEATED_CRYSTAL
+	// Every world: veins of ore (coal, iron, gold) in its stone
+	// (VoxelWorld::add_ores()).
+	int ores_on = 1;
 	// A floor at the bottom of the world: lumpy (3D bumps, so blobs bulge
 	// and hang over), of its own block.
 	int floor_on = 0;
@@ -967,6 +974,8 @@ public:
 	void structures_span(float p_x0, float p_z0, float p_x1, float p_z1, float &r_low, float &r_high) const;
 private:
 	MaterialId depth_block(int x, int y, int z, MaterialId p_material) const;
+	// Ore veins in the stone (ores_on): p_material, or the ore there.
+	MaterialId add_ores(int x, int y, int z, MaterialId p_material) const;
 	float generate_caves(int x, int y, int z, float p_accuracy, int p_spacing, MaterialId *r_material) const;
 	// Tunnels: a distance to the nearest (> 0 rock), or p_far if farther.
 	float tunnels(int x, int y, int z, float p_far) const;

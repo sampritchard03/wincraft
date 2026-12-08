@@ -1,0 +1,22 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://scripts/objects/entities/frez.gd" id="1_script"]
+[ext_resource type="PackedScene" uid="uid://bodeq4a7as8yl" path="res://assets/entities/frez/frez.glb" id="2_model"]
+
+[node name="Frez" type="DensityBody3D"]
+bounce = 0.1
+friction = 0.05
+gravity_scale = 0.212
+angular_damp = 1.0
+auto_material_properties = false
+auto_center_of_mass = false
+center_of_mass = Vector3(0, -6, 0)
+script = ExtResource("1_script")
+balance_strength = 16.0
+balance_damping = 6.0
+max_hp = 30.0
+drops = Dictionary[String, float]({
+"flesh": 30.0
+})
+model = ExtResource("2_model")
+model_scale = 0.75

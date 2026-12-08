@@ -232,6 +232,8 @@ const SETTINGS := [
 	{"key": "cloud_block_on", "store": "gen", "group": "Blocks", "label": "Clouds: their own block", "kind": "bool", "default": false, "when": "clouds",
 		"tip": "The clouds (and their supports) all of one block of their own (off: the blocks above, as the ground)."},
 	{"key": "cloud_material", "store": "gen", "group": "Blocks", "label": "Clouds: block", "kind": "block", "default": 6, "when": "clouds", "only": ["cloud_block_on", true]},
+	{"key": "ores_on", "store": "gen", "group": "Blocks", "label": "Ores in the stone", "kind": "bool", "default": true,
+		"tip": "Veins of coal, iron and gold here and there in the stone."},
 	{"key": "depth_blocks_on", "store": "gen", "group": "Blocks", "label": "Deeper blocks", "kind": "bool", "default": false,
 		"tip": "The middle and bottom thirds of the world's height (down to its floor) all of their own blocks, raggedly between."},
 	{"key": "depth_middle_material", "store": "gen", "group": "Blocks", "label": "Deeper: middle third", "kind": "block", "default": 13, "only": ["depth_blocks_on", true]},
@@ -484,7 +486,7 @@ static func field_applies(p_field: Dictionary, p_rule: Dictionary) -> bool:
 		return true
 	var v = p_rule.get(p_field.only[0])
 	if p_field.only[1] is String and p_field.only[1] == "positive":
-		return float(v) > 0.0
+		return (v is int or v is float) and float(v) > 0.0  # (not set yet: no)
 	if p_field.only[1] is String and p_field.only[1] == "set":
 		return v != null and str(v).strip_edges() != ""
 	return v == p_field.only[1]

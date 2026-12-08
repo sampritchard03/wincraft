@@ -28,7 +28,33 @@ const KINDS := [
 	{"name": "Chig", "scene": "res://scenes/entities/chiggin.tscn",
 		"spawn": {"max_nearby": 3, "rate": 3.0, "group_max": 2, "spawns_on": ["grass"]}},
 	{"name": "Doggle", "scene": "res://scenes/entities/doggle.tscn"},
+	{"name": "Frez", "scene": "res://scenes/entities/frez.tscn",
+		"spawn": {"max_nearby": 2, "rate": 2.0, "group_max": 1, "time": 2, "spawns_on": ["grass", "dirt", "stone"]}},
+	{"name": "Humbleweed", "scene": "res://scenes/entities/humbleweed.tscn",
+		"spawn": {"max_nearby": 3, "rate": 2.0, "group_max": 2, "time": 1, "spawns_on": ["grass", "sand", "dirt"]}},
+	{"name": "Blob", "scene": "res://scenes/entities/blob.tscn",
+		"spawn": {"max_nearby": 6, "rate": 1.5, "group_max": 3, "spawns_on": ["dirt", "stone", "grass"]}},
+	{"name": "Worm", "scene": "res://scenes/entities/worm.tscn",
+		"spawn": {"max_nearby": 1, "rate": 0.5, "group_max": 1, "spawns_on": ["dirt", "stone", "sand"]}},
+	# Critters (critters.gd): not scenes, but spawned and dropped the same.
+	{"name": "Birds", "scene": "critter:bird",
+		"spawn": {"max_nearby": 24, "rate": 20.0, "group_min": 4, "group_max": 10, "time": 1, "spawns_on": ["grass", "dirt", "sand", "leaves"],
+			"min_distance": 160.0, "max_distance": 600.0, "despawn_distance": 1400.0}},
+	{"name": "Night worm", "scene": "critter:night_worm",
+		"spawn": {"max_nearby": 16, "rate": 120.0, "group_min": 1, "group_max": 3, "time": 2, "spawns_on": ["grass", "dirt", "sand"],
+			"min_distance": 40.0, "max_distance": 360.0, "despawn_distance": 560.0}},
+	{"name": "Starman", "scene": "critter:starman",
+		"spawn": {"max_nearby": 5, "rate": 10.0, "group_min": 1, "group_max": 2, "time": 2, "spawns_on": [],
+			"min_distance": 480.0, "max_distance": 1100.0, "despawn_distance": 1800.0}},
+	{"name": "Starchild", "scene": "critter:starchild",
+		"spawn": {"max_nearby": 22, "rate": 120.0, "group_min": 2, "group_max": 5, "time": 2, "spawns_on": [],
+			"min_distance": 64.0, "max_distance": 330.0, "despawn_distance": 540.0}},
 ]
+
+
+## Whether a kind (its "scene") is a critter (critters.gd), not a scene.
+static func is_critter(p_scene: String) -> bool:
+	return p_scene.begins_with("critter:")
 
 
 ## KINDS as the menu lists them: [[name, scene]...].

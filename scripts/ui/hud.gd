@@ -14,6 +14,7 @@ extends Control
 ##
 ## Laid out for a 720-pixel-high window and scaled to the real one.
 
+const Workbench := preload("res://scripts/world/workbench.gd")
 const UiSkin := preload("res://scripts/ui/ui_skin.gd")
 const RadialMenu := preload("res://scripts/ui/radial_menu.gd")
 const Inventory := preload("res://scripts/world/inventory.gd")
@@ -54,6 +55,7 @@ var slots := {}
 var hotbar: HBoxContainer
 var hotbar_slots: Array[Dictionary] = []  # each {panel, icon: TextureRect, count: Label}
 var dig_size_label: Label
+var paint_swatch: ColorRect  # the brush's paint (a brush in hand)
 ## Survival: the player's hit points (player_health.gd), over the hotbar,
 ## and the screen's red flash as they're hurt.
 var health_row: HBoxContainer
@@ -176,11 +178,18 @@ func _refresh_hotbar() -> void:
 			icon.self_modulate = Color.WHITE
 		else:
 			icon.texture = null
-		(shown.count as Label).text = str(slot.count) if material >= 0 else ""
+		(shown.count as Label).text = str(slot.count) if slot.has("count") else ""
 		var lit := i == inventory.selected
 		(shown.panel as Control).modulate = Color.WHITE if lit else Color(1, 1, 1, 0.6)
 		(shown.panel as Control).scale = Vector2.ONE * (1.12 if lit else 1.0)
 	dig_size_label.text = "Size %.1f" % world.survival_dig_radius()
+	var brush_in_hand := str(world.survival_tool().get("left", "")) == "paint"
+	var paint: int = world.survival_build_material() if brush_in_hand else -1
+	paint_swatch.visible = brush_in_hand
+	if brush_in_hand:
+		paint_swatch.color = Color(0, 0, 0, 0) if paint < 0 else (Workbench.color_of(paint) if Workbench.is_color(paint) else world.terrain.get_material_color(paint))
+		paint_swatch.color.a = 0.0 if paint < 0 else world.paint_opacity
+		paint_swatch.tooltip_text = world._material_label(paint) if paint >= 0 else "No paint"
 	var health = world.health
 	health_bar.max_value = health.MAX_HP
 	health_bar.value = health.hp
@@ -270,6 +279,11 @@ func _make_hotbar() -> void:
 	dig_size_label = Label.new()
 	dig_size_label.custom_minimum_size.x = 64
 	column.add_child(dig_size_label)
+	paint_swatch = ColorRect.new()
+	paint_swatch.custom_minimum_size = Vector2(64, 6)
+	paint_swatch.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	paint_swatch.visible = false
+	column.add_child(paint_swatch)
 	var caption := Label.new()
 	caption.theme_type_variation = "SmallLabel"
 	caption.text = "Ctrl+wheel"

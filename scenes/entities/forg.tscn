@@ -8,5 +8,8 @@ script = ExtResource("2_5crkg")
 hop_crouch = 1.0
 hop_up = 20.0
 leap_speed = 40.0
+drops = Dictionary[String, float]({
+"slime": 20.0
+})
 model = ExtResource("2_vp4l2")
 model_scale = 0.333

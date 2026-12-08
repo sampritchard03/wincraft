@@ -86,7 +86,7 @@ uniform float water_light = 1.0;
 // texture layer): x shine (0..1), y how tight the highlight (its power),
 // z facets (0: smooth; > 0: gem-cut facets about this many voxels across;
 // < 0: square facets on a grid this big), w how bright it glows by itself.
-uniform vec4 block_looks[20];
+uniform vec4 block_looks[24];
 // Off (J in the game, for painting): no sun shadows or ambient occlusion,
 // so colours read as they are.
 uniform bool shadows_on = true;

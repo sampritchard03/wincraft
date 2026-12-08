@@ -1,0 +1,17 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://scripts/objects/entities/worm.gd" id="1_script"]
+
+[node name="Worm" type="DensityBody3D"]
+mass = 3.0
+gravity_scale = 0.0
+auto_material_properties = false
+script = ExtResource("1_script")
+balance_strength = 0.0
+balance_damping = 0.0
+fall_angle = 181.0
+max_hp = 60.0
+regen = 0.3
+drops = Dictionary[String, float]({
+"flesh": 60.0
+})

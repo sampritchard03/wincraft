@@ -38,6 +38,12 @@ extends "res://scripts/objects/entities/entity.gd"
 ## only the tree's own work and the joints' few transforms.
 
 const HEAD_PART := "head"
+const Sounds := preload("res://scripts/world/sounds.gd")
+## Footsteps (sounds.gd): one each time it's gone this much of its size
+## along the ground on its feet. A creature with feet of its own to step
+## with (frez.gd) plays them as its feet land instead (_own_footsteps()).
+const STEP_EVERY := 0.6
+var _step_walked := 0.0
 
 ## Keeping upright: how hard it leans back (per radian of tilt) and how much
 ## that's damped. Gentle, so a shove can still knock it over.
@@ -622,6 +628,32 @@ func _physics_process(delta: float) -> void:
 			tilt = _forward().cross(Vector3.UP)  # (upside down: any way over)
 		angular_velocity += (tilt.normalized() * deg_to_rad(tilt_angle) * righting_strength - spin * righting_damping) * delta
 	_move(delta, on_feet())
+	_footsteps(delta)
+
+
+## Whether it plays its own footsteps (as its feet land: frez.gd).
+func _own_footsteps() -> bool:
+	return false
+
+
+func _footsteps(p_delta: float) -> void:
+	if _own_footsteps() or not touching or not on_feet():
+		return
+	var radius := get_bound_radius()
+	_step_walked += Vector2(linear_velocity.x, linear_velocity.z).length() * p_delta
+	if _step_walked < maxf(radius * 2.0 * STEP_EVERY, 1.0):
+		return
+	_step_walked = 0.0
+	var w := get_tree().get_first_node_in_group("world")
+	if w != null:
+		play_step(global_position - _up() * radius * 0.8)
+
+
+## A footstep at p_feet (by what's there), as loud and deep as it's big.
+func play_step(p_feet: Vector3) -> void:
+	var w := get_tree().get_first_node_in_group("world")
+	if w != null:
+		Sounds.step(w, p_feet, get_bound_radius() * 2.0 / _player_height())
 
 
 func _process(delta: float) -> void:

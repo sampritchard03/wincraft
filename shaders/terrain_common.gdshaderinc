@@ -228,16 +228,30 @@ vec4 material_at(vec3 p) {
 	vec4 kinds2 = vec4(0.0);
 	vec4 kinds3 = vec4(0.0);
 	vec4 kinds4 = vec4(0.0); // (16 .. 19)
+	vec4 kinds5 = vec4(0.0); // (20 .. 23)
 	float painted = 0.0;
 	vec3 nearest = vec3(0.0);
 	float nearest_vote = -1.0;
+	// Painted air is a coat over the ground it faces (survival's brush,
+	// SculptTerrain's brush_paint_layer): any of it round p covers the
+	// ground, whatever's under it. (Outvoting the ground instead left the
+	// ground showing in rings where it sat low between grid points.)
+	float coat = 0.0;
+	vec3 coat_color = vec3(0.0);
 	for (int k = 0; k < 8; k++) {
 		vec3 o = vec3(float(k & 1), float((k >> 1) & 1), float((k >> 2) & 1));
 		vec4 texel = texel_at(level, ivec3(mod(b + o, clip_size)));
 		vec3 tw = mix(1.0 - f, f, o);
-		float solid = texel.r * 255.0 > 128.5 ? 1.0 : 0.15;
-		float vote = tw.x * tw.y * tw.z * solid;
+		bool is_solid = texel.r * 255.0 > 128.5;
+		float solid = is_solid ? 1.0 : 0.15;
 		int g = int(texel.g * 255.0 + 0.5);
+		float weight = tw.x * tw.y * tw.z;
+		float vote = weight * solid;
+		if (g >= 128 && !is_solid && weight > coat) {
+			coat = weight;
+			int coat_bits = (g & 127) * 256 + int(texel.b * 255.0 + 0.5);
+			coat_color = vec3(float((coat_bits >> 10) & 31), float((coat_bits >> 5) & 31), float(coat_bits & 31)) / 31.0;
+		}
 		if (g < 128) {
 			vec4 kind = vec4(float(g));
 			kinds0 += vote * step(abs(kind - vec4(0.0, 1.0, 2.0, 3.0)), vec4(0.5));
@@ -245,6 +259,7 @@ vec4 material_at(vec3 p) {
 			kinds2 += vote * step(abs(kind - vec4(8.0, 9.0, 10.0, 11.0)), vec4(0.5));
 			kinds3 += vote * step(abs(kind - vec4(12.0, 13.0, 14.0, 15.0)), vec4(0.5));
 			kinds4 += vote * step(abs(kind - vec4(16.0, 17.0, 18.0, 19.0)), vec4(0.5));
+			kinds5 += vote * step(abs(kind - vec4(20.0, 21.0, 22.0, 23.0)), vec4(0.5));
 		} else {
 			painted += vote;
 			if (vote > nearest_vote) {
@@ -254,6 +269,9 @@ vec4 material_at(vec3 p) {
 			}
 		}
 	}
+	if (coat > 0.01) {
+		return vec4(-1.0, coat_color);
+	}
 	float best = -1.0;
 	float best_votes = painted > 0.0 ? painted : -1.0;
 	heaviest_kind(kinds0, 0.0, best, best_votes);
@@ -261,6 +279,7 @@ vec4 material_at(vec3 p) {
 	heaviest_kind(kinds2, 8.0, best, best_votes);
 	heaviest_kind(kinds3, 12.0, best, best_votes);
 	heaviest_kind(kinds4, 16.0, best, best_votes);
+	heaviest_kind(kinds5, 20.0, best, best_votes);
 	return best >= 0.0 ? vec4(best, 0.0, 0.0, 0.0) : vec4(-1.0, nearest);
 }
 

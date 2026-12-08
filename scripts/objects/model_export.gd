@@ -173,6 +173,54 @@ static func scene_from_model(p_body: DensityBody3D) -> Node3D:
 	return root
 
 
+## Puts p_sources' shape keys (the file's own meshes, in its meshes'
+## order) back on the meshes of p_root (scene_from_model(): SculptMesh's
+## export has none), each key moving a vertex as far from where it is now
+## as it moved it from where the file had it. A mesh whose vertices don't
+## match its source's (one for one) is left without.
+static func restore_keys(p_root: Node3D, p_sources: Array) -> void:
+	var meshes := p_root.find_children("*", "MeshInstance3D", true, false)
+	for k in mini(meshes.size(), p_sources.size()):
+		var source := p_sources[k] as ArrayMesh
+		var instance := meshes[k] as MeshInstance3D
+		var now := instance.mesh as ArrayMesh
+		if source == null or now == null or source.get_blend_shape_count() == 0 or now.get_surface_count() != source.get_surface_count():
+			continue
+		var keyed := ArrayMesh.new()
+		keyed.blend_shape_mode = Mesh.BLEND_SHAPE_MODE_NORMALIZED
+		for i in source.get_blend_shape_count():
+			keyed.add_blend_shape(source.get_blend_shape_name(i))
+		var ok := true
+		for s in now.get_surface_count():
+			var arrays := now.surface_get_arrays(s)
+			var base := source.surface_get_arrays(s)
+			var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+			var base_vertices: PackedVector3Array = base[Mesh.ARRAY_VERTEX]
+			if vertices.size() != base_vertices.size():
+				ok = false
+				break
+			var keys := []
+			for key in source.surface_get_blend_shape_arrays(s):
+				var target: PackedVector3Array = key[Mesh.ARRAY_VERTEX]
+				if source.blend_shape_mode == Mesh.BLEND_SHAPE_MODE_RELATIVE:
+					target = target.duplicate()
+					for v in target.size():
+						target[v] += base_vertices[v]
+				var moved := vertices.duplicate()
+				for v in mini(moved.size(), target.size()):
+					moved[v] += target[v] - base_vertices[v]
+				var shape := []
+				shape.resize(Mesh.ARRAY_MAX)
+				shape[Mesh.ARRAY_VERTEX] = moved
+				shape[Mesh.ARRAY_NORMAL] = arrays[Mesh.ARRAY_NORMAL]
+				shape[Mesh.ARRAY_TANGENT] = arrays[Mesh.ARRAY_TANGENT]
+				keys.append(shape)
+			keyed.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, keys)
+			keyed.surface_set_material(s, now.surface_get_material(s))
+		if ok:
+			instance.mesh = keyed
+
+
 static func _own(p_node: Node, p_root: Node) -> void:
 	for child in p_node.get_children():
 		child.owner = p_root

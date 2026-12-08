@@ -53,6 +53,12 @@ struct BrushOptions {
 	// shape_with_material) lay it only where there was air: ground already
 	// there keeps its own (draw leaves over a tree, its logs stay logs).
 	bool keep_materials = false;
+	// Color paint (SculptTerrain::paint_color()) as a coat: only the skin of
+	// air over the ground is painted, so what's under it stays its own
+	// material (dug, it's that again), except ground already a plain color,
+	// which is painted over. The shaders let painted air show over the
+	// ground it faces (terrain_common.gdshaderinc material_at()).
+	bool paint_layer = false;
 	// The brush's material for the tools that take none in their call
 	// (warp(), twist()): world.gd sets it; -1 none.
 	int material = -1;

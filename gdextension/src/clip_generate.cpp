@@ -51,7 +51,7 @@ struct GpuSettings {
 	float q[4]; // cloud bottom, cavern threshold, cavern change per voxel, cavern y scale
 	float su[4]; // supports: amount, radius, square's side, flare
 	float sw[4]; // supports' floor, the ground's offset, structure_follow, -
-	int32_t sn[4]; // supports' squares across, the clouds' block (-1: the ground's), the seed, -
+	int32_t sn[4]; // supports' squares across, the clouds' block (-1: the ground's), the seed, ores on
 	float dp[4]; // depth: fill, stretch, melt, the caverns' change per voxel with them
 	float fl[4]; // floor: middle height, bumps, lipschitz, the depth blocks' bottom
 	int32_t dn[4]; // depth blocks on, middle block, deep block, the floor's block (-1: no floor)
@@ -173,7 +173,7 @@ layout(push_constant, std430) uniform Params {
 } p;
 
 const float DENSITY_CLAMP = 127.0 / 16.0;
-const uint MAT_GRASS = 0u, MAT_DIRT = 1u, MAT_STONE = 2u, MAT_SAND = 3u, MATERIAL_COUNT = 20u;
+const uint MAT_GRASS = 0u, MAT_DIRT = 1u, MAT_STONE = 2u, MAT_SAND = 3u, MAT_COAL_ORE = 20u, MATERIAL_COUNT = 24u;
 const int PERLIN = 512, CAVES = 1024;
 // voxel_world.cpp's terrain constants.
 // (The rest are per world: the settings.)
@@ -1268,7 +1268,51 @@ uvec2 render_bytes(uint m) {
 	if ((m & 0x8000u) != 0u) {
 		return uvec2(0x80u | ((m >> 8) & 0x7Fu), m & 0xFFu);
 	}
-	return uvec2(m < MATERIAL_COUNT && m < 20u ? m : MAT_STONE, 0u);
+	return uvec2(m < MATERIAL_COUNT && m < 24u ? m : MAT_STONE, 0u);
+}
+// VoxelWorld::add_ores() (the same steps: the same veins).
+uint ore_hash(uint a, uint b, uint c, uint d) {
+	uint h = a * 0x8da6b343u ^ b * 0xd8163841u ^ c * 0xcb1ab31fu ^ d * 0x165667b1u;
+	h ^= h >> 15u;
+	h *= 0x2c1b3c6du;
+	h ^= h >> 12u;
+	h *= 0x297a2d39u;
+	h ^= h >> 15u;
+	return h;
+}
+uint add_ores(int x, int y, int z, uint m) {
+	if (S.sn.w == 0 || m != MAT_STONE) {
+		return m;
+	}
+	const int ORE_CELL[3] = int[3](12, 16, 22);
+	const uint ORE_CHANCE[3] = uint[3](150u, 120u, 90u);
+	const float ORE_RADIUS[3] = float[3](2.4, 2.4, 2.0);
+	uint seed = uint(S.sn.z);
+	int ux = x + (1 << 20), uy = y + (1 << 20), uz = z + (1 << 20);
+	for (int k = 0; k < 3; k++) {
+		int C = ORE_CELL[k];
+		int cx = ux / C, cy = uy / C, cz = uz / C;
+		uint h = ore_hash(uint(cx), uint(cy), uint(cz), seed * 3u + uint(k));
+		if ((h & 255u) >= ORE_CHANCE[k]) {
+			continue;
+		}
+		uint h2 = ore_hash(h, 0x51u, uint(k), seed);
+		float r = ORE_RADIUS[k];
+		float room = float(C) - 4.0 * r;
+		float ax = 2.0 * r + room * float((h >> 8u) & 63u) / 63.0;
+		float ay = 2.0 * r + room * float((h >> 14u) & 63u) / 63.0;
+		float az = 2.0 * r + room * float((h >> 20u) & 63u) / 63.0;
+		float bx = ax + r * (float(h2 & 63u) / 31.5 - 1.0);
+		float by = ay + r * (float((h2 >> 6u) & 63u) / 31.5 - 1.0);
+		float bz = az + r * (float((h2 >> 12u) & 63u) / 31.5 - 1.0);
+		float lx = float(ux - cx * C), ly = float(uy - cy * C), lz = float(uz - cz * C);
+		float da = (lx - ax) * (lx - ax) + (ly - ay) * (ly - ay) + (lz - az) * (lz - az);
+		float db = (lx - bx) * (lx - bx) + (ly - by) * (ly - by) + (lz - bz) * (lz - bz);
+		if (da < r * r || db < r * r * 0.7) {
+			return MAT_COAL_ORE + uint(k);
+		}
+	}
+	return m;
 }
 
 // A column's ground height and slope, and the same before the terraces
@@ -1408,6 +1452,7 @@ void main() {
 		} else {
 			d = generate(g, x, (g.world.y + ly) * s, z, S.b.y, DENSITY_CLAMP * float(s), s, col, cloud, material);
 		}
+		material = add_ores(x, (g.world.y + ly) * s, z, material);
 		int q = int(clamp(roundEven(d * 16.0 / float(s)), -127.0, 127.0));
 		uvec2 bytes = render_bytes(material);
 		vec4 texel = vec4(float(q + 128), float(bytes.x), float(bytes.y), 0.0) / 255.0;
@@ -1588,6 +1633,7 @@ bool ClipGpu::prepare_generation() {
 		gs.sn[0] = st.support_cells;
 		gs.sn[1] = st.cloud_block_on ? st.cloud_material : -1;
 		gs.sn[2] = (int32_t)(uint32_t)st.seed;
+		gs.sn[3] = st.ores_on;
 		if (!st.clouds_on()) {
 			gs.sn[1] = -1;
 		}

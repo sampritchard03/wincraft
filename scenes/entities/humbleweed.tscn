@@ -1,0 +1,20 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://scripts/objects/entities/humbleweed.gd" id="1_script"]
+
+[node name="Humbleweed" type="DensityBody3D"]
+mass = 0.3
+bounce = 0.35
+friction = 1.0
+gravity_scale = 0.212
+angular_damp = 0.3
+auto_material_properties = false
+script = ExtResource("1_script")
+balance_strength = 0.0
+balance_damping = 0.0
+fall_angle = 181.0
+max_hp = 8.0
+regen = 0.3
+drops = Dictionary[String, float]({
+"wood": 10.0
+})

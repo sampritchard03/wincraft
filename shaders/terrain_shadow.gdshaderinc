@@ -228,6 +228,7 @@ vec4 grid_material(int j, vec3 q_point) {
 	vec4 kinds2 = vec4(0.0);
 	vec4 kinds3 = vec4(0.0);
 	vec4 kinds4 = vec4(0.0); // (16 .. 19)
+	vec4 kinds5 = vec4(0.0); // (20 .. 23)
 	float painted = 0.0;
 	vec3 nearest = vec3(0.0);
 	float nearest_vote = -1.0;
@@ -247,6 +248,7 @@ vec4 grid_material(int j, vec3 q_point) {
 			kinds2 += vote * step(abs(kind - vec4(8.0, 9.0, 10.0, 11.0)), vec4(0.5));
 			kinds3 += vote * step(abs(kind - vec4(12.0, 13.0, 14.0, 15.0)), vec4(0.5));
 			kinds4 += vote * step(abs(kind - vec4(16.0, 17.0, 18.0, 19.0)), vec4(0.5));
+			kinds5 += vote * step(abs(kind - vec4(20.0, 21.0, 22.0, 23.0)), vec4(0.5));
 		} else {
 			painted += vote;
 			if (vote > nearest_vote) {
@@ -263,6 +265,7 @@ vec4 grid_material(int j, vec3 q_point) {
 	heaviest_kind(kinds2, 8.0, best, best_votes);
 	heaviest_kind(kinds3, 12.0, best, best_votes);
 	heaviest_kind(kinds4, 16.0, best, best_votes);
+	heaviest_kind(kinds5, 20.0, best, best_votes);
 	return best >= 0.0 ? vec4(best, 0.0, 0.0, 0.0) : vec4(-1.0, nearest);
 }
 

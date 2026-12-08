@@ -18,7 +18,10 @@ extends RefCounted
 ## - max_radius: the head's size (more head cells, a bigger dig, up to MAX_RADIUS);
 ## - power, damage: the head's material (harder, better: soft heads barely
 ##   scratch rock) and the quality;
-## - a handle of wood is best; any other, a little worse.
+## - a handle of wood is best; any other, a little worse;
+## - a trowel's unit (its bricks' size, bricks.gd): its blade's size.
+## A cell can have a coat of paint over it (inventory.gd canvas_paint): it
+## shows on the model (item_models.gd), and changes nothing else.
 
 const SurvivalTools := preload("res://scripts/world/survival_tools.gd")
 
@@ -77,11 +80,52 @@ const TEMPLATES := {
 		"..h..",
 		"..h..",
 	],
+	# Trowels: the blade's shape is the brick's (bricks.gd).
+	"trowel": [
+		"..h..",
+		"..h..",
+		"..h..",
+		"HHHHH",
+		"HHHHH",
+		".HHH.",
+		".HHH.",
+		"..H..",
+	],
+	"square_trowel": [
+		"..h..",
+		"..h..",
+		"HHHHH",
+		"HHHHH",
+		"HHHHH",
+		"HHHHH",
+	],
+	"step_trowel": [
+		"..h...",
+		"..h...",
+		"HHH...",
+		"HHH...",
+		"HHHHHH",
+		"HHHHHH",
+	],
+	# Bristles (of chiggin: survival_tools.gd head_material) on a long handle.
+	"brush": [
+		"..h..",
+		"..h..",
+		"..h..",
+		"..h..",
+		".HHH.",
+		"HHHHH",
+		"HHHHH",
+	],
 }
+## A head of a kind's own head_material (survival_tools.gd: a brush's
+## chiggin bristles) makes it this much better a match: it's what it's for.
+const MATERIAL_BONUS := 0.12
 ## Head cells (on the canvas) a tool's max_radius (survival_tools.gd) is
 ## for: more, a bigger dig; fewer, smaller. (Its template drawn twice its
 ## size: four cells for each of its head's.)
-const REFERENCE_HEAD := {"pickaxe": 44.0, "shovel": 64.0, "axe": 40.0, "hammer": 84.0, "sword": 20.0}
+const REFERENCE_HEAD := {"pickaxe": 44.0, "shovel": 64.0, "axe": 40.0, "hammer": 84.0, "sword": 20.0,
+	"trowel": 68.0, "square_trowel": 80.0, "step_trowel": 72.0, "brush": 52.0}
 ## The biggest dig a crafted tool can have.
 const MAX_RADIUS := 24.0
 
@@ -92,7 +136,7 @@ const MAX_RADIUS := 24.0
 ## them can be made of it (inventory_screen.gd lets you pick).
 ## roles: for each drawn cell (in canvas order), 1 if it's the head, 2 the
 ## handle, 0 neither (crafting's model: item_models.gd).
-static func judge(p_canvas: PackedInt32Array) -> Dictionary:
+static func judge(p_canvas: PackedInt32Array, p_names := PackedStringArray()) -> Dictionary:
 	var points: Array[Vector2] = []
 	var materials: PackedInt32Array = []
 	for i in p_canvas.size():
@@ -112,6 +156,15 @@ static func judge(p_canvas: PackedInt32Array) -> Dictionary:
 				if result.quality > kind_best.quality:
 					kind_best = result
 		kind_best.kind = kind
+		# A kind whose head has to be of something (a brush's bristles):
+		# not of it, it's not one; of it, all the more one.
+		var wants: String = (SurvivalTools.TOOLS.get(kind, {}) as Dictionary).get("head_material", "")
+		if wants != "":
+			var head: int = kind_best.get("head", -1)
+			if head >= 0 and head < p_names.size() and p_names[head] == wants:
+				kind_best.quality = minf(kind_best.quality + MATERIAL_BONUS, 1.0)
+			else:
+				kind_best.quality = 0.0
 		if kind_best.quality >= MIN_QUALITY:
 			choices.append(kind_best)
 		if kind_best.quality > best.quality:
@@ -207,7 +260,7 @@ static func _most(p_tally: Dictionary) -> int:
 ## its own (survival_tools.gd of_slot() reads them over its kind's), and
 ## its shape (p_canvas cut down to what's drawn: item_models.gd makes its
 ## model of it).
-static func make_item(p_judged: Dictionary, p_names: PackedStringArray, p_canvas := PackedInt32Array()) -> Dictionary:
+static func make_item(p_judged: Dictionary, p_names: PackedStringArray, p_canvas := PackedInt32Array(), p_paint := PackedInt32Array()) -> Dictionary:
 	var kind: String = p_judged.get("kind", "")
 	if kind.is_empty() or not SurvivalTools.TOOLS.has(kind):
 		return {}
@@ -234,13 +287,16 @@ static func make_item(p_judged: Dictionary, p_names: PackedStringArray, p_canvas
 		"power": power,
 		"damage": snappedf(float(base.damage) * strength, 0.1),
 	}
+	if base.has("unit"):
+		# A trowel's bricks: as big as its blade (2 to 8 voxels a unit, even).
+		item.unit = clampi(roundi(2.0 * head_size), 1, 4) * 2
 	if p_canvas.size() == SIZE * SIZE:
-		item.shape = shape_of(p_canvas, p_judged.get("roles", PackedByteArray()))
+		item.shape = shape_of(p_canvas, p_judged.get("roles", PackedByteArray()), p_paint)
 	return item
 
 ## A drawing cut down to its bounding box: {w, h, cells (material ids, -1
 ## empty, row by row), roles (judge()'s, the same way)}.
-static func shape_of(p_canvas: PackedInt32Array, p_roles: PackedByteArray) -> Dictionary:
+static func shape_of(p_canvas: PackedInt32Array, p_roles: PackedByteArray, p_paint := PackedInt32Array()) -> Dictionary:
 	var lo := Vector2i(SIZE, SIZE)
 	var hi := Vector2i(-1, -1)
 	for i in p_canvas.size():
@@ -256,6 +312,10 @@ static func shape_of(p_canvas: PackedInt32Array, p_roles: PackedByteArray) -> Di
 	cells.fill(-1)
 	var roles := PackedByteArray()
 	roles.resize(w * h)
+	var paint := PackedInt32Array()
+	paint.resize(w * h)
+	paint.fill(-1)
+	var painted := false
 	var n := 0  # (the drawn cell's index: roles go in canvas order)
 	for i in p_canvas.size():
 		if p_canvas[i] < 0:
@@ -263,8 +323,14 @@ static func shape_of(p_canvas: PackedInt32Array, p_roles: PackedByteArray) -> Di
 		var at := (i / SIZE - lo.y) * w + (i % SIZE - lo.x)
 		cells[at] = p_canvas[i]
 		roles[at] = p_roles[n] if n < p_roles.size() else 0
+		if i < p_paint.size() and p_paint[i] >= 0:
+			paint[at] = p_paint[i]
+			painted = true
 		n += 1
-	return {"w": w, "h": h, "cells": cells, "roles": roles}
+	var out := {"w": w, "h": h, "cells": cells, "roles": roles}
+	if painted:
+		out.paint = paint  # (a coat of paint over a cell: its color material, -1 none)
+	return out
 
 ## A tool's template drawn twice its size as a shape (shape_of()), its head
 ## p_head and handle p_handle: the model of a tool not drawn (the starting

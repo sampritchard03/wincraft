@@ -42,6 +42,8 @@ func _init(p_world: Node) -> void:
 
 ## Whether p_body can be picked up (small enough: size()).
 func can_carry(p_body: DensityBody3D) -> bool:
+	if p_body != null and is_instance_valid(p_body) and p_body.get("uncarriable") == true:
+		return false  # (a big worm: more of it than its head)
 	return p_body != null and is_instance_valid(p_body) and not p_body is DensityCharacter3D 			and size(p_body) <= world.player_height * MAX_SIZE
 
 

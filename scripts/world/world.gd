@@ -98,6 +98,21 @@ var health := PlayerHealth.new(self)  # survival: the player's hit points (made 
 const Carrying := preload("res://scripts/world/carrying.gd")
 var carrying: Carrying  # survival: E picks up small creatures and objects
 const SurvivalHoog := preload("res://scripts/world/survival_hoog.gd")
+## Survival: glow sticks thrown (they stick in the ground and glow), bricks
+## a trowel lays (and their outline), the workbench's paints.
+const GlowSticks := preload("res://scripts/world/glow_sticks.gd")
+const Critters := preload("res://scripts/world/critters.gd")
+const Sounds := preload("res://scripts/world/sounds.gd")
+const Bricks := preload("res://scripts/world/bricks.gd")
+const Workbench := preload("res://scripts/world/workbench.gd")
+var glow_sticks: GlowSticks
+var critters: Critters  # birds, little worms, starfolk: about by themselves (critters.gd)
+var brick_outline: MeshInstance3D
+var _brick_right_was := false  # (a trowel in hand: the right button's last frame)
+var _paint_debt := 0.0  # painting's part of a unit of paint not taken yet
+## How much paint a brush uses: units a second for each voxel squared of its
+## size.
+const PAINT_RATE := 0.1
 var hoog: SurvivalHoog  # survival: the queschig hoog in hand (its hook, its tether)
 const DeathEffect := preload("res://scripts/objects/entities/death_effect.gd")
 const Creature := preload("res://scripts/objects/entities/creature.gd")
@@ -558,6 +573,8 @@ func _ready() -> void:
 	add_child(carrying)
 	hoog = SurvivalHoog.new(self)
 	add_child(hoog)
+	glow_sticks = GlowSticks.new(self)
+	add_child(glow_sticks)
 	item_models = ItemModels.new(self)
 	add_child(item_models)
 	drops = MaterialDrops.new(self)
@@ -567,11 +584,24 @@ func _ready() -> void:
 	held_view.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	held_view.visible = false
 	camera.add_child(held_view)
+	brick_outline = MeshInstance3D.new()
+	brick_outline.name = "BrickOutline"
+	brick_outline.mesh = ImmediateMesh.new()
+	brick_outline.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var outline_look := StandardMaterial3D.new()
+	outline_look.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	outline_look.albedo_color = Color(1, 1, 1, 0.9)
+	outline_look.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	brick_outline.material_override = outline_look
+	brick_outline.visible = false
+	camera.get_parent().add_child(brick_outline)
 	set_survival(survival)
 	objects = PhysicsObjects.new(terrain)
 	camera.get_parent().add_child(objects)
 	creatures = Creatures.new(self)
 	add_child(creatures)
+	critters = Critters.new(self)
+	camera.get_parent().add_child(critters)
 	spawner = Spawner.new(self, world_extras.get("entities", []))
 	add_child(spawner)
 	if not terrain.save_path.is_empty():
@@ -723,12 +753,16 @@ const BLOCK_LOOKS := {
 	"crystal": [0.8, 80.0, 20.0, 0.0],
 	"heated_crystal": [0.6, 40.0, 36.0, 0.3],
 	"superheated_crystal": [0.5, 20.0, 0.0, 0.85],
+	"iron_ore": [0.25, 24.0, 7.0, 0.0],
+	"gold_ore": [0.55, 40.0, 7.0, 0.0],
+	"coal_ore": [0.05, 6.0, 7.0, 0.0],
+	"slime": [0.85, 60.0, 0.0, 0.05],
 }
 
 func _block_looks() -> PackedVector4Array:
 	var looks := PackedVector4Array()
-	looks.resize(20)  # (as many as the shaders tell apart: terrain_common.gdshaderinc's material_at())
-	for i in mini(material_names.size(), 20):
+	looks.resize(24)  # (as many as the shaders tell apart: terrain_common.gdshaderinc's material_at())
+	for i in mini(material_names.size(), 24):
 		var l: Array = BLOCK_LOOKS.get(material_names[i], [0.0, 1.0, 0.0, 0.0])
 		looks[i] = Vector4(l[0], l[1], l[2], l[3])
 	return looks
@@ -1691,12 +1725,37 @@ func _walk(delta: float) -> void:
 	var feet_before := player.global_position.y
 	var falling := player.velocity.y
 	player.move_and_slide()
+	_footsteps(size_scale)
 	if survival:
 		health.step(delta, player.is_on_floor(), falling)
 	# The camera keeps its height for a moment when the feet jump (see _process).
 	camera_lag -= player.global_position.y - feet_before
 	if not player.is_on_floor():
 		camera_lag = 0.0
+
+## Footsteps: one each STEP_LENGTH player heights walked on the ground
+## (sounds.gd: by what's underfoot), and one landing from a fall. Sprinting
+## (4x as fast), longer strides: SPRINT_STEP_LENGTH (steps 1.5x as often).
+const STEP_LENGTH := 0.45
+const SPRINT_STEP_LENGTH := 1.2
+var _step_walked := 0.0
+var _was_on_floor := true
+var _step_from := Vector3.INF  # (the feet last frame)
+
+func _footsteps(p_size: float) -> void:
+	var on_floor := player.is_on_floor()
+	var feet := player.global_position
+	if on_floor:
+		if _step_from != Vector3.INF:
+			_step_walked += Vector2(feet.x - _step_from.x, feet.z - _step_from.z).length()
+		var stride := player_height * (SPRINT_STEP_LENGTH if Input.is_action_pressed("sprint") else STEP_LENGTH)
+		if _step_walked >= stride or not _was_on_floor:
+			_step_walked = 0.0
+			Sounds.step(self, feet, p_size)
+	else:
+		_step_walked = player_height * STEP_LENGTH * 0.6  # (the first step after landing comes soon)
+	_was_on_floor = on_floor
+	_step_from = feet
 
 ## Shift held (walking, not dragging the hoist): crouching, the eye and
 ## capsule eased down to CROUCH_HEIGHT; let go, back up, if there's room
@@ -2083,7 +2142,13 @@ func _toggle_rest_pose() -> void:
 func _spawn_frog() -> void:
 	var hit = terrain.raycast(camera.global_position, aim_dir(), reach)
 	var spawn: Vector3 = hit + Vector3.UP * 20.0 if hit != null else camera.global_position + aim_dir() * 30.0
-	var scene := load(Creatures.KINDS[creature % Creatures.KINDS.size()].scene) as PackedScene
+	var kind: String = Creatures.KINDS[creature % Creatures.KINDS.size()].scene
+	if Creatures.is_critter(kind):
+		# (a critter: critters.gd; a bird's a little flock)
+		if hit != null:
+			critters.spawn_kind(kind, hit, 3 if kind == "critter:bird" else 1, true)
+		return
+	var scene := load(kind) as PackedScene
 	if scene != null:
 		creatures.spawn(scene, spawn, randf() * TAU)
 
@@ -3171,7 +3236,9 @@ func _ask_export_kind(p_chosen: Callable) -> void:
 ## p_body's animations, if it's an old density creature that has them).
 func _export_glb(p_body: DensityBody3D, p_shape: DensityShape) -> void:
 	var root: Node3D
-	if p_body != null and p_body.is_mesh_model():
+	if p_body != null and p_body.has_method("export_model"):
+		root = p_body.export_model()  # (a chiggin: its hoog and shape keys kept)
+	elif p_body != null and p_body.is_mesh_model():
 		root = ModelExport.scene_from_model(p_body)
 	else:
 		var animator: AnimationPlayer = p_body.get_node_or_null("AnimationPlayer") if p_body != null else null
@@ -3249,6 +3316,8 @@ func _survival_too_hard() -> void:
 
 ## A material's name, for hints: a block's, or "Color".
 func _material_label(p_material: int) -> String:
+	if Workbench.is_color(p_material):
+		return Workbench.paint_name(p_material) + " paint"
 	return material_names[p_material].capitalize() if p_material >= 0 and p_material < material_names.size() else "Color"
 
 ## Survival's inventory screen (E): on or off, freeing the mouse for it.
@@ -3292,6 +3361,8 @@ func set_survival(p_on: bool) -> void:
 		hoog.let_go()
 		if held_view != null:
 			held_view.visible = false
+		if brick_outline != null:
+			brick_outline.visible = false
 	if not survival and inventory_screen.visible:
 		toggle_inventory_screen()
 
@@ -3312,8 +3383,17 @@ func _survival_aim(p_look: Vector3):
 	var aimed := DensityBody3D.raycast_bodies(camera.global_position, p_look, nearest)
 	survival_target = null
 	survival_aimed = null
+	survival_critter = {}
 	if carrying.body != null and not aimed.is_empty() and aimed.body == carrying.body:
 		aimed = {}  # (what's carried doesn't get in the way)
+	# Creatures with parts that aren't bodies (a big worm's segments:
+	# hit_spheres()) are aimed at by those too.
+	var sphere_hit := aim_spheres(camera.global_position, p_look, nearest if aimed.is_empty() else camera.global_position.distance_to(aimed.position))
+	if not sphere_hit.is_empty():
+		aimed = sphere_hit
+	# A little critter in front of it all: E picks it up (critters.gd).
+	if critters != null:
+		survival_critter = critters.aimed(camera.global_position, p_look, nearest if aimed.is_empty() else camera.global_position.distance_to(aimed.position))
 	if not aimed.is_empty():
 		survival_aimed = aimed.body  # (any body: E picks it up, the hoog tethers it)
 		survival_aimed_point = aimed.position
@@ -3323,11 +3403,36 @@ func _survival_aim(p_look: Vector3):
 		return null
 	return hit
 
+## The nearest of the "hit_spheres" group's spheres (each node's
+## hit_spheres(): [middle, radius] each) along p_dir from p_from within
+## p_reach: {"body": its node, "position": where}, or {}.
+func aim_spheres(p_from: Vector3, p_dir: Vector3, p_reach: float) -> Dictionary:
+	var best := p_reach
+	var out := {}
+	for node in get_tree().get_nodes_in_group("hit_spheres"):
+		if not node.has_method("hit_spheres") or node == carrying.body:
+			continue
+		for sphere in node.hit_spheres():
+			var to: Vector3 = sphere[0] - p_from
+			var along := to.dot(p_dir)
+			if along < 0.0 or along - sphere[1] > best:
+				continue
+			var off2 := to.length_squared() - along * along
+			var r2: float = sphere[1] * sphere[1]
+			if off2 > r2:
+				continue
+			var t := along - sqrt(r2 - off2)
+			if t < best and t >= 0.0:
+				best = t
+				out = {"body": node, "position": p_from + p_dir * t}
+	return out
+
 ## Survival: the creature the crosshair is on, within reach (null: none),
 ## and where on it.
 var survival_target: DensityBody3D = null
 var survival_target_point := Vector3.ZERO
 var survival_aimed: DensityBody3D = null  # any body the crosshair's on (a creature or an object)
+var survival_critter := {}  # a little critter the crosshair's on (critters.gd aimed()): E picks it up
 var survival_aimed_point := Vector3.ZERO
 var _hit_wait := 0.0  # till the tool in hand can hit again
 
@@ -3431,6 +3536,7 @@ func _survival_sculpt(p_hit, p_sculpting: bool, delta: float) -> void:
 	var right := p_sculpting and not left and _button(MOUSE_BUTTON_RIGHT)
 	var action := survival_right_action()
 	hoog.draw_rope()
+	brick_outline.visible = false  # (shown again below while a trowel's aimed)
 	if carrying.body != null:
 		# Carrying: the buttons throw it or put it away (carrying.gd).
 		carrying.update(p_sculpting and _button(MOUSE_BUTTON_LEFT), p_sculpting and _button(MOUSE_BUTTON_RIGHT), delta)
@@ -3445,6 +3551,28 @@ func _survival_sculpt(p_hit, p_sculpting: bool, delta: float) -> void:
 		_update_held_view(delta)
 		return
 	_thing_right_was = raw_right
+	# A critter in hand (a night worm, a starchild): the right button lets
+	# one go where you aim (critters.gd).
+	var held_kind := str(inventory.held().get("item", ""))
+	if Critters.ITEMS.has(held_kind):
+		if raw_right and not _critter_right_was:
+			_let_go_critter(held_kind, p_hit)
+		_critter_right_was = raw_right
+		_update_held_view(delta)
+		return
+	_critter_right_was = raw_right
+	# A glow stick in hand: the right button throws one (glow_sticks.gd).
+	glow_sticks.update(raw_right and glow_sticks.in_hand())
+	if glow_sticks.in_hand():
+		right = false
+	# A trowel: the right button lays a brick where its outline shows (bricks.gd).
+	_update_brick_outline(p_hit if action == "brick" else null)
+	if action == "brick":
+		if raw_right and not _brick_right_was and p_hit != null:
+			_lay_brick(p_hit)
+		_brick_right_was = raw_right
+		right = false
+	var paints := str(survival_tool().get("left", "")) == "paint"
 	if hoog.in_hand():
 		# The hoog: hits creatures, hooks the ground, tethers (survival_hoog.gd).
 		var hit_now := left and survival_target != null
@@ -3458,24 +3586,162 @@ func _survival_sculpt(p_hit, p_sculpting: bool, delta: float) -> void:
 		survival_blocking = true
 		_survival_block(delta)
 	elif survival_target != null and left:
-		if _hit_wait <= 0.0:
+		if paints:
+			_paint_body(survival_target, survival_target_point, delta)
+		elif _hit_wait <= 0.0:
 			_survival_hit(survival_target, survival_target_point)
 	elif p_hit != null and stroking and (left or right):
 		_digging_now = true
-		if left:
+		if left and paints:
+			_survival_paint(p_hit, delta)
+		elif left:
 			_survival_dab(p_hit, true, delta)
 		elif action == "build":
 			_survival_dab(p_hit, false, delta, survival_build_material())
+		elif action == "pick_paint":
+			_pick_paint(p_hit)
 		else:
 			_survival_shape(p_hit, action, delta)
 	_update_held_view(delta)
 	_digging_now = false
+
+## Where a brick would go now (bricks.gd place(), or {} with nothing aimed
+## at), for the trowel in hand.
+func brick_placement(p_hit) -> Dictionary:
+	if p_hit == null:
+		return {}
+	var tool_now := survival_tool()
+	var unit := float(tool_now.get("unit", 4))
+	return Bricks.place(str(tool_now.get("brick", "brick")), p_hit, terrain.get_normal(p_hit, 1.0), aim_dir(), unit)
+
+## The outline of where a brick would go (p_hit null: none).
+func _update_brick_outline(p_hit) -> void:
+	var placed := brick_placement(p_hit)
+	brick_outline.visible = not placed.is_empty() and not gui_hidden
+	if placed.is_empty():
+		return
+	brush_preview.visible = false  # (the outline shows instead)
+	var lines: ImmediateMesh = brick_outline.mesh
+	lines.clear_surfaces()
+	lines.surface_begin(Mesh.PRIMITIVE_LINES)
+	for p in Bricks.outline(placed):
+		lines.surface_add_vertex(p)
+	lines.surface_end()
+	(brick_outline.material_override as StandardMaterial3D).albedo_color = Color(1, 1, 1, 0.9) if _can_lay(placed) else Color(1, 0.35, 0.3, 0.9)
+
+## Whether a brick placed so could be laid: material enough for it, and
+## nobody in the way.
+func _can_lay(p_placed: Dictionary) -> bool:
+	var material := survival_build_material()
+	if material < 0 or inventory.count_of(material) < ceili(p_placed.volume):
+		return false
+	var feet := player.global_position
+	var me := AABB(feet - Vector3(player.radius, 0.0, player.radius), Vector3(player.radius * 2.0, player.height, player.radius * 2.0))
+	return not me.intersects((p_placed.bounds as AABB).grow(-0.2))
+
+## A trowel's right button: a brick laid where its outline shows, of the
+## chosen material, paid for (what it really added).
+func _lay_brick(p_hit: Vector3) -> bool:
+	var placed := brick_placement(p_hit)
+	if placed.is_empty():
+		return false
+	var material := survival_build_material()
+	if material < 0:
+		_notify("Nothing to lay bricks of: pick a material (right click it in the inventory)")
+		return false
+	if inventory.count_of(material) < ceili(placed.volume):
+		_notify("Not enough %s for a brick: it takes %d" % [_material_label(material), ceili(placed.volume)])
+		return false
+	if not _can_lay(placed):
+		_notify("You're in the way")
+		return false
+	var center: Vector3 = (placed.bounds as AABB).get_center()
+	var reach_out: float = (placed.bounds as AABB).size.length() * 0.5 + 2.0
+	var before: Dictionary = terrain.measure_solid(center, reach_out)
+	Bricks.lay(terrain, placed, material)
+	var after: Dictionary = terrain.measure_solid(center, reach_out)
+	var added := 0.0
+	for id in after:
+		added += float(after[id])
+	for id in before:
+		added -= float(before[id])
+	inventory.take_material(material, ceili(maxf(added, 0.0)))
+	_swing = 1.0
+	return true
+
+## The brush's paint: the chosen material (a paint, or any material: its
+## color), and its color.
+func _brush_paint() -> Array:
+	var paint := survival_build_material()
+	if paint < 0:
+		return [-1, Color.WHITE]
+	return [paint, Workbench.color_of(paint) if Workbench.is_color(paint) else terrain.get_material_color(paint)]
+
+## Pays for p_delta seconds of painting at the brush's size. False: no
+## paint left.
+func _pay_paint(p_paint: int, p_delta: float) -> bool:
+	if p_paint < 0 or inventory.count_of(p_paint) <= 0:
+		if Time.get_ticks_msec() >= notice_until:
+			_notify("No paint: make some at the workbench (E), and right click it to paint with it")
+		return false
+	var radius := survival_dig_radius()
+	_paint_debt += PAINT_RATE * radius * radius * p_delta * paint_opacity
+	var whole := int(floor(_paint_debt))
+	if whole > 0:
+		inventory.take_material(p_paint, whole)
+		_paint_debt -= whole
+	return true
+
+## A brush's left button on the ground: a coat of the paint over it (the
+## ground under it stays what it is: brush_paint_layer).
+func _survival_paint(p_at: Vector3, delta: float) -> void:
+	var paint := _brush_paint()
+	if not _pay_paint(paint[0], delta):
+		return
+	terrain.brush_paint_layer = true
+	terrain.paint_color(p_at, survival_dig_radius(), paint[1], paint_opacity, 0.5, maxf(paint_scatter, 0.04), paint_seed)
+	terrain.brush_paint_layer = false
+
+## A brush's left button on a creature or object: painted there.
+func _paint_body(p_body: DensityBody3D, p_at: Vector3, delta: float) -> void:
+	var paint := _brush_paint()
+	if not _pay_paint(paint[0], delta):
+		return
+	var radius := survival_dig_radius()
+	if p_body.is_mesh_model():
+		network.use(p_body)
+		var k := _voxel_scale(p_body)
+		p_body.apply_brush(p_at, radius * k, 8.0 * k, SculptTerrain.BRUSH_PAINT, int(paint[0]))
+	else:
+		p_body.paint_color(p_at, radius, paint[1], paint_opacity, 0.5, paint_scatter, paint_seed)
+
+## A brush's right button: the paint under it picked up (the coat over the
+## ground, else the ground's own), if there's some of it in the inventory.
+func _pick_paint(p_at: Vector3) -> void:
+	var look := aim_dir()
+	var found := -1
+	for k in [1.2, 0.8, 0.4]:
+		var m := terrain.get_block_material(p_at - look * k)
+		if Workbench.is_color(m):
+			found = m
+			break
+	if found < 0:
+		found = terrain.get_block_material(p_at + look * 0.5)
+	if found < 0 or found == inventory.build_material:
+		return
+	if inventory.count_of(found) > 0:
+		inventory.build_material = found
+		_notify("Painting with %s" % ("this paint" if Workbench.is_color(found) else _material_label(found)))
+	elif Time.get_ticks_msec() >= notice_until:
+		_notify("You've none of that %s" % ("paint" if Workbench.is_color(found) else _material_label(found).to_lower()))
 
 ## What the right button does now: survival_tools.gd's "right" for the
 ## tool in hand ("build" with material in hand).
 func survival_right_action() -> String:
 	if inventory.held_material() >= 0:
 		return "build"
+	if glow_sticks != null and glow_sticks.in_hand():
+		return "throw"
 	return str(survival_tool().get("right", "build"))
 
 ## What building lays: the material in hand, else the one chosen
@@ -3486,6 +3752,7 @@ func survival_build_material() -> int:
 
 func _survival_dab(p_at: Vector3, p_digging: bool, delta: float, p_material := -1) -> void:
 	var digging := p_digging
+	var dug_block := -1
 	var material := -1 if digging else p_material
 	if not digging and (material < 0 or inventory.count_of(material) <= 0):
 		return
@@ -3496,7 +3763,8 @@ func _survival_dab(p_at: Vector3, p_digging: bool, delta: float, p_material := -
 		# How fast the tool in hand gets through what's there; centred a
 		# little inside the surface, so holding the button tunnels on in.
 		var look := (at - camera.global_position).normalized()
-		var rate := SurvivalTools.dig_rate(survival_tool(), terrain.get_block_material(at + look * 0.5), material_names)
+		dug_block = terrain.get_block_material(at + look * 0.5)
+		var rate := SurvivalTools.dig_rate(survival_tool(), dug_block, material_names)
 		if rate <= 0.0:
 			_survival_too_hard()
 			return
@@ -3527,6 +3795,7 @@ func _survival_dab(p_at: Vector3, p_digging: bool, delta: float, p_material := -
 			_dig_budget -= took
 			if took < 0.01:
 				break  # (nothing more to take here)
+			Sounds.dig(self, at, material_names[dug_block] if dug_block >= 0 and dug_block < material_names.size() else "")
 	else:
 		var before: Dictionary = terrain.measure_solid(at, radius + 1.0)
 		terrain.apply_brush(at, radius, strength * delta, SculptTerrain.BRUSH_ADD, material)
@@ -3544,6 +3813,25 @@ func _survival_dab(p_at: Vector3, p_digging: bool, delta: float, p_material := -
 			inventory.take_material(material, whole)
 			_build_debt -= whole
 var _thing_right_was := false  # (a thing in hand: the right button's last frame)
+var _critter_right_was := false  # (a critter in hand: the same)
+
+## Lets one p_kind critter go from the stack in hand: on the ground where
+## the crosshair is (p_hit), else a little ahead.
+func _let_go_critter(p_kind: String, p_hit) -> void:
+	var at: Vector3
+	if p_hit is Vector3:
+		at = p_hit
+	else:
+		at = camera.global_position + aim_dir() * player_height * 1.5
+		var below = terrain.raycast(at, Vector3.DOWN, player_height * 3.0)
+		if below == null and p_kind == "night_worm":
+			_notify("Aim at the ground to let it go")
+			return
+		if below != null and p_kind == "night_worm":
+			at = below
+	if inventory.remove_items(p_kind, 1) <= 0:
+		return
+	critters.spawn_kind(p_kind, at, 1, true)
 var _dig_budget := 0.0  # voxels the tool in hand may dig yet (_survival_dab())
 var _build_debt := 0.0  # building's part of a unit not taken from the inventory yet
 var _shape_debt := {}  # material -> shaping's part of a unit not taken yet (_survival_shape())
@@ -3677,6 +3965,16 @@ func _survival_button(event: InputEventMouseButton) -> bool:
 			if event.shift_pressed:
 				return true  # (the player's size: creative's)
 			var up := event.button_index == MOUSE_BUTTON_WHEEL_UP
+			if event.alt_pressed and str(survival_tool().get("left", "")) == "paint":
+				# A brush: Alt+wheel its opacity, Ctrl+Alt+wheel its scatter
+				# (creative's paint settings, the same ones).
+				if event.ctrl_pressed:
+					paint_scatter = clampf(snappedf(paint_scatter + (0.1 if up else -0.1), 0.1), 0.0, 1.0)
+					_notify("Brush scatter %d%%" % roundi(paint_scatter * 100.0))
+				else:
+					paint_opacity = clampf(snappedf(paint_opacity + (0.1 if up else -0.1), 0.1), 0.1, 1.0)
+					_notify("Brush opacity %d%%" % roundi(paint_opacity * 100.0))
+				return true
 			if event.ctrl_pressed:
 				var step := maxf(0.5, snappedf(survival_dig_radius() * 0.1, 0.5))
 				survival_radius = clampf(survival_dig_radius() + (step if up else -step), SurvivalTools.MIN_RADIUS, survival_tool().max_radius)
@@ -3702,6 +4000,19 @@ func _survival_key(event: InputEventKey) -> bool:
 		# enough), else the inventory (carrying.gd).
 		if carrying.body != null:
 			carrying.put_down()
+			return true
+		if not survival_critter.is_empty():
+			# A little critter (a night worm, a starchild): into the inventory.
+			if inventory.add_items(survival_critter.kind, 1) > 0:
+				_notify("No room for it")
+			elif critters.take(survival_critter):
+				_notify("Picked up a %s" % str(Critters.ITEMS[survival_critter.kind]).to_lower())
+			else:
+				inventory.remove_items(survival_critter.kind, 1)
+			survival_critter = {}
+			return true
+		if survival_aimed != null and is_instance_valid(survival_aimed) and GlowSticks.is_stick(survival_aimed):
+			glow_sticks.pick_up(survival_aimed)
 			return true
 		if survival_aimed != null and is_instance_valid(survival_aimed) and carrying.can_carry(survival_aimed):
 			carrying.pick_up(survival_aimed)
@@ -3748,12 +4059,14 @@ func _key_hint() -> String:
 				carrying.thing_name(carrying.body).to_lower(), wind]
 		var aimed_text := ""
 		if survival_aimed != null and is_instance_valid(survival_aimed):
-			var what := carrying.thing_name(survival_aimed)
+			var what := "Glow stick" if GlowSticks.is_stick(survival_aimed) else carrying.thing_name(survival_aimed)
 			if survival_aimed.get("hp") != null:
 				what += " (%d / %d)" % [ceili(float(survival_aimed.hp)), roundi(float(survival_aimed.max_hp))]
 			if survival_aimed.get("asleep") == true:
 				what += ", asleep"
-			aimed_text = what + (": E picks it up. " if carrying.can_carry(survival_aimed) else ". ")
+			aimed_text = what + (": E picks it up. " if carrying.can_carry(survival_aimed) or GlowSticks.is_stick(survival_aimed) else ". ")
+		if not survival_critter.is_empty():
+			aimed_text = "%s: E picks it up. " % Critters.ITEMS[survival_critter.kind]
 		var slot_now := inventory.held()
 		if slot_now.get("item", "") == "thing":
 			return aimed_text + "Holding %s (picked up): right button takes it out to carry, Q throws it" % str(slot_now.get("name", "a thing")).to_lower()
@@ -3762,6 +4075,20 @@ func _key_hint() -> String:
 			var tether := "right button on nothing lets go of the tether, hold it to reel in" if hoog.tether_body != null else "right button ties a tether to a creature or object"
 			return aimed_text + "Queschig hoog: left button draws %s out of the ground (size %.1f: Ctrl+wheel), %s. Q: throw, E: inventory" % [
 				_material_label(building_now) if building_now >= 0 else "material (none yet)", survival_dig_radius(), tether]
+		if Critters.ITEMS.has(str(slot_now.get("item", ""))):
+			return aimed_text + "%s (%d): right button lets one go where you aim. E: inventory" % [Critters.ITEMS[slot_now.item], int(slot_now.get("count", 0))]
+		if glow_sticks.in_hand():
+			return aimed_text + "Glow sticks (%d): right button throws one (it sticks where it lands, and glows), E on one picks it up. Q: throw them all, E: inventory" % int(slot_now.get("count", 0))
+		var tool_kind := survival_tool()
+		if str(tool_kind.get("left", "")) == "paint":
+			var paint_now := survival_build_material()
+			return aimed_text + "Brush: left button paints %s over the ground (a coat: the ground stays what it is) or onto a creature (size %.1f of %.1f: Ctrl+wheel; opacity %d%%: Alt+wheel; scatter %d%%: Ctrl+Alt+wheel), right button picks up the paint it's on. E: inventory (the workbench makes paint)" % [
+				("this paint (%d)" % inventory.count_of(paint_now) if Workbench.is_color(paint_now) else "%s (%d)" % [_material_label(paint_now), inventory.count_of(paint_now)]) if paint_now >= 0 else "(no paint yet)",
+				survival_dig_radius(), float(tool_kind.max_radius), roundi(paint_opacity * 100.0), roundi(paint_scatter * 100.0)]
+		if tool_kind.has("brick"):
+			var brick_of := survival_build_material()
+			return aimed_text + "%s: right button lays a %s of %s (%d voxels a unit) where the outline shows, turned the way you face; left button digs (by hand). Right click a material in the inventory (E) to lay another" % [
+				str(tool_kind.name), str(tool_kind.brick), ("%s (%d)" % [_material_label(brick_of), inventory.count_of(brick_of)]) if brick_of >= 0 else "material (none yet)", int(tool_kind.get("unit", 4))]
 		var held := inventory.held_material()
 		if held >= 0:
 			return aimed_text + "Survival: left button digs (by hand), right builds with %s (%d left). 1-9 / wheel: slot, Ctrl+wheel: size, Q: throw, E: inventory and crafting" % [_material_label(held), inventory.count_of(held)]

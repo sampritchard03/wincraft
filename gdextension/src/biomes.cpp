@@ -484,6 +484,7 @@ float VoxelWorld::generate_biomes(int x, int y, int z, int p_octaves, float p_ac
 	if (owner.settings.depth_blocks_on) {
 		material = owner.depth_block(x, y, z, material);
 	}
+	material = owner.add_ores(x, y, z, material);
 	if (r_material != nullptr) {
 		*r_material = material;
 	}

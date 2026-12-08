@@ -120,6 +120,10 @@ public:
 	// More materials that read the clipmap (the sun shadow maps' passes): they
 	// get the same clipmap parameters as `material`.
 	void set_extra_materials(const Array &p_materials);
+	// Lights from scripts (glowing creatures, sparks): each a position and its
+	// range (w), and its color times its brightness; lit with the star's
+	// (bind_glow_lights()), until set again.
+	void set_script_lights(const PackedVector4Array &p_lights, const PackedColorArray &p_colors);
 	Array get_extra_materials() const { return extra_materials; }
 	// Changes whenever the terrain does (any edit, undo, another player's
 	// change, a received chunk): for things computed from it to redo.
@@ -329,6 +333,8 @@ public:
 	bool get_brush_shape_with_material() const { return brush_options().shape_with_material; }
 	void set_brush_keep_materials(bool p_value) { brush_options().keep_materials = p_value; }
 	bool get_brush_keep_materials() const { return brush_options().keep_materials; }
+	void set_brush_paint_layer(bool p_value) { brush_options().paint_layer = p_value; }
+	bool get_brush_paint_layer() const { return brush_options().paint_layer; }
 	void set_brush_material(int p_value) { brush_options().material = std::clamp(p_value, -1, 0xFFFF); }
 	int get_brush_material() const { return brush_options().material; }
 	void set_brush_stroke_direction(const Vector3 &p_value) { brush_options().stroke_direction = p_value; }
@@ -630,6 +636,8 @@ private:
 	// chunk's own points): false if its points aren't in memory.
 	bool scan_glow(const Vector3i &p_chunk, std::vector<GlowPatch> &r_patches) const;
 	static constexpr int MAX_GLOW_LIGHTS = 32;
+	PackedVector4Array script_lights;
+	PackedColorArray script_light_colors;
 	static constexpr float GLOW_REACH = 320.0f; // voxels from the camera the ground's are looked for (times glow_scale)
 	float glow_reach() const { return GLOW_REACH * glow_scale; }
 	// Lumps next to each other as one (bind_glow_lights()); r_reach: each's

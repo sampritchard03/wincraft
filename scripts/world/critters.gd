@@ -1,0 +1,822 @@
+extends Node3D
+## Critters: the little creatures that come and go round you, too many and
+## too small to be bodies each (creatures.gd's are): each is a point the
+## script moves, drawn as one of a MultiMesh's instances. They're not saved:
+## they're about wherever you are, at their time of day.
+##
+## Each kind is in creatures.gd KINDS ("critter:<kind>": KINDS below), so G
+## drops one (Shift+G picks it) and the world menu's Entities tab has spawn
+## rules for them, as for creatures (spawner.gd calls spawn_kind()). Little
+## worms and starchildren can be picked up with E (survival: an inventory
+## item, ITEMS) and let go again with the right button.
+##
+##   birds         by day: flocks flying as boids, now and then landing to
+##                 hop and peck about, a short flight here and there; come
+##                 near (running, from farther) and they're off. A bird on
+##                 the ground eats a worm it sees (the early bird...).
+##   worms         night to early morning: little worms come up out of the
+##                 ground (WORM_GROUND) and wiggle about; once the sun's up
+##                 they dig back down.
+##   starmen       at night: flying like birds, faster, high, leaving glowing
+##                 trails, lighting what they pass.
+##   starchildren  at night: little starmen, drifting slowly near the ground
+##                 as fireflies do, glowing. Frogs catch them with their
+##                 tongues (forg.gd: take_starchild()) and glow a while.
+##
+## Their light (starmen, starchildren, and anything in the "glowing" group
+## with a glow_light(): a glowing frog) goes to the terrain as its script
+## lights (SculptTerrain.set_script_lights()): it lights the ground, the
+## bodies, and a frez's sense of light (frez.gd) as star does.
+##
+## Their looks are placeholders made in code (placeholder_mesh.gd); a real
+## one is a mesh in place of the one made here (each kind's MESH_* below).
+
+const Placeholder := preload("res://scripts/objects/entities/placeholder_mesh.gd")
+const Entity := preload("res://scripts/objects/entities/entity.gd")
+const Sounds := preload("res://scripts/world/sounds.gd")
+
+## Sizes are made for a player 16 voxels tall, and scaled to the world's.
+const MADE_FOR := 16.0
+## Night for critters: the daylight under this.
+const NIGHT := 0.3
+
+# --- Birds ---------------------------------------------------------------------------
+## Flocks about at once by day, birds in one, how far round you (player
+## heights) they come and go.
+const FLOCKS := 3
+const FLOCK_SIZE := Vector2i(4, 11)
+const BIRD_RANGE := 70.0
+## Flying: speed (player heights a second), height above the ground, how
+## long a flock flies before it lands, sits before it's off again (seconds).
+const BIRD_SPEED := 5.0
+const BIRD_HEIGHT := Vector2(7.0, 16.0)
+const FLY_TIME := Vector2(12.0, 30.0)
+const SIT_TIME := Vector2(15.0, 45.0)
+## You this near a bird on the ground (player heights) and they're off;
+## farther, running.
+const STARTLE := 3.5
+const STARTLE_RUNNING := 7.0
+
+# --- Worms ---------------------------------------------------------------------------
+const WORMS := 16
+const WORM_RANGE := 28.0
+const WORM_SEGMENTS := 6
+## Out while the daylight is under this (from night to early morning).
+const WORM_DARK := 0.45
+const WORM_SPEED := 0.25
+## What they come up out of.
+const WORM_GROUND := ["grass", "dirt", "sand"]
+
+# --- Starfolk ------------------------------------------------------------------------
+## Out while the daylight is under this.
+const STAR_DARK := NIGHT
+const STARMEN := 5
+const STARMAN_SPEED := 13.0
+const STARMAN_RANGE := 80.0
+const TRAIL_POINTS := 28
+const TRAIL_EVERY := 0.03  # seconds between a trail's points
+const STARCHILDREN := 22
+const STARCHILD_RANGE := 26.0
+const STARCHILD_SPEED := 0.5
+const STAR_COLOR := Color(1.0, 0.88, 0.55)
+
+## The kinds (creatures.gd KINDS' "scene" for each: "critter:" + kind).
+const KINDS := ["bird", "night_worm", "starman", "starchild"]
+## Kinds that can be picked up: kind -> its item's name (survival_tools.gd
+## STACKING).
+const ITEMS := {"night_worm": "Night worm", "starchild": "Starchild"}
+## Ones let go or dropped stay about this long (seconds) before the time of
+## day sends them off.
+const PLACED_STAY := 40.0
+
+var world: Node  # world.gd
+var birds: Array = []  # {p, v, state ("fly", "land", "ground", "hop", "flit"), flock, to, t, ...}
+var flocks: Array = []  # {goal, timer, landing, id}
+var worms: Array = []  # {p, dir, segs, state ("rise", "out", "sink"), t, wig}
+var starmen: Array = []  # {p, v, trail, trail_t, goal, goal_t}
+var starchildren: Array = []  # {p, v, t, ground_t, ground_y, fade}
+
+var _bird_up: MultiMeshInstance3D
+var _bird_down: MultiMeshInstance3D
+var _bird_sit: MultiMeshInstance3D
+var _worm_mm: MultiMeshInstance3D
+var _starman_mm: MultiMeshInstance3D
+var _starchild_mm: MultiMeshInstance3D
+var _trails: MeshInstance3D
+var _flock_ids := 0
+var _spawn_t := 0.0
+var _player_was := Vector3.INF
+var _player_speed := 0.0  # (player heights a second)
+
+
+func _init(p_world: Node) -> void:
+	name = "Critters"
+	world = p_world
+
+
+func _ready() -> void:
+	_bird_up = _multimesh(_bird_mesh(1.4), 64)
+	_bird_down = _multimesh(_bird_mesh(-1.0), 64)
+	_bird_sit = _multimesh(_bird_mesh(0.0, true), 64)
+	_worm_mm = _multimesh(_ball_mesh(0.55, Color(0.85, 0.45, 0.5)), WORMS * WORM_SEGMENTS)
+	_starman_mm = _multimesh(_star_mesh(2.2, 6, 5.0, Color(1.0, 0.95, 0.75)), STARMEN)
+	_starman_mm.set_instance_shader_parameter("glow", Color(STAR_COLOR.r, STAR_COLOR.g, STAR_COLOR.b, 1.2))
+	_starchild_mm = _multimesh(_star_mesh(0.7, 4, 1.5, Color(1.0, 0.92, 0.6)), STARCHILDREN)
+	_starchild_mm.set_instance_shader_parameter("glow", Color(STAR_COLOR.r, STAR_COLOR.g, STAR_COLOR.b, 1.0))
+	_trails = MeshInstance3D.new()
+	_trails.name = "Trails"
+	_trails.mesh = ImmediateMesh.new()
+	_trails.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_trails.extra_cull_margin = 16384.0
+	var look := StandardMaterial3D.new()
+	look.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	look.vertex_color_use_as_albedo = true
+	look.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	look.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	look.cull_mode = BaseMaterial3D.CULL_DISABLED
+	look.no_depth_test = false
+	_trails.material_override = look
+	add_child(_trails)
+
+
+func _multimesh(p_mesh: Mesh, p_count: int) -> MultiMeshInstance3D:
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = p_mesh
+	mm.instance_count = p_count
+	mm.visible_instance_count = 0
+	var node := MultiMeshInstance3D.new()
+	node.multimesh = mm
+	node.material_override = Entity.model_material()
+	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	node.extra_cull_margin = 16384.0  # (instances anywhere round you)
+	add_child(node)
+	return node
+
+
+# --- Placeholder looks (voxels, for a player MADE_FOR tall; facing -z) -------------
+
+static func _bird_mesh(p_wings: float, p_folded := false) -> Mesh:
+	var tool := Placeholder.begin()
+	var brown := Color(0.45, 0.32, 0.22)
+	Placeholder.ball(tool, Vector3.ZERO, 0.8, brown, 0.0, 0, 6, 8)
+	Placeholder.ball(tool, Vector3(0, 0.45, -0.75), 0.5, brown.lightened(0.15), 0.0, 0, 5, 8)
+	Placeholder.spike(tool, Vector3(0, 0.4, -1.15), Vector3(0, 0.35, -1.6), 0.15, Color(0.95, 0.75, 0.2))
+	Placeholder.spike(tool, Vector3(0, 0.1, 0.6), Vector3(0, 0.25, 1.7), 0.3, brown.darkened(0.3))
+	for side in [-1.0, 1.0]:
+		if p_folded:
+			Placeholder.spike(tool, Vector3(side * 0.5, 0.2, -0.3), Vector3(side * 0.6, 0.25, 1.0), 0.25, brown.darkened(0.2))
+		else:
+			Placeholder.spike(tool, Vector3(side * 0.4, 0.2, -0.2), Vector3(side * 2.6, p_wings, 0.3), 0.35, brown.darkened(0.2))
+	return Placeholder.finish(tool)
+
+
+static func _ball_mesh(p_radius: float, p_color: Color) -> Mesh:
+	var tool := Placeholder.begin()
+	Placeholder.ball(tool, Vector3.ZERO, p_radius, p_color, 0.0, 0, 5, 8)
+	return Placeholder.finish(tool)
+
+
+static func _star_mesh(p_radius: float, p_points: int, p_reach: float, p_color: Color) -> Mesh:
+	var tool := Placeholder.begin()
+	Placeholder.ball(tool, Vector3.ZERO, p_radius, p_color, 0.0, 0, 6, 8)
+	for k in p_points:
+		var a := float(k) / p_points * TAU
+		var dir := Vector3(cos(a), sin(a), 0.0) if k % 2 == 0 else Vector3(cos(a), sin(a) * 0.4, sin(a)).normalized()
+		Placeholder.spike(tool, dir * p_radius * 0.6, dir * p_reach, p_radius * 0.35, p_color)
+	return Placeholder.finish(tool)
+
+
+# --- Each frame ----------------------------------------------------------------------
+
+func _height() -> float:
+	return float(world.player_height)
+
+
+## The daylight now (1 without day and night).
+func daylight() -> float:
+	var dc = world.day_cycle
+	return float(dc.daylight) if dc != null and dc.on else 1.0
+
+
+func _player() -> Vector3:
+	return world.player.global_position if world.player != null else world.camera.global_position
+
+
+func _physics_process(p_delta: float) -> void:
+	if world == null or world.terrain == null or not world.terrain.is_world_open():
+		return
+	var h := _height()
+	var me := _player()
+	if _player_was != Vector3.INF:
+		var moved := Vector2(me.x - _player_was.x, me.z - _player_was.z).length()
+		_player_speed = lerpf(_player_speed, moved / maxf(p_delta, 1e-4) / h, 0.2)
+	_player_was = me
+	_birds_step(p_delta, me, h)
+	_worms_step(p_delta, me, h)
+	_starmen_step(p_delta, me, h)
+	_starchildren_step(p_delta, me, h)
+
+
+func _process(_delta: float) -> void:
+	if world == null or world.camera == null:
+		return
+	var h := _height()
+	_draw_birds(h)
+	_draw_worms(h)
+	_draw_stars(h)
+	_send_lights(h)
+
+
+## The ground under p_at (from p_up above it, down p_down), or null.
+func _ground(p_at: Vector3, p_up: float, p_down: float):
+	return world.terrain.raycast(p_at + Vector3.UP * p_up, Vector3.DOWN, p_up + p_down)
+
+
+func _solid(p_at: Vector3) -> bool:
+	return world.terrain.get_density(p_at) > 0.0
+
+
+## A spot on the ground p_near .. p_far (player heights) from p_from, or null.
+func _ground_spot(p_from: Vector3, p_near: float, p_far: float, h: float):
+	var a := randf() * TAU
+	var d := randf_range(p_near, p_far) * h
+	var at := p_from + Vector3(cos(a) * d, 0.0, sin(a) * d)
+	return _ground(at, h * 30.0, h * 60.0)
+
+
+## How many of p_kind ("critter:bird", or "bird") are within p_reach
+## (across the ground) of p_at.
+func count_near(p_kind: String, p_at: Vector3, p_reach: float) -> int:
+	var n := 0
+	for c in _list(p_kind.trim_prefix("critter:")):
+		if _flat(c.p - p_at) < p_reach:
+			n += 1
+	return n
+
+
+func _list(p_kind: String) -> Array:
+	match p_kind:
+		"bird":
+			return birds
+		"night_worm":
+			return worms
+		"starman":
+			return starmen
+		"starchild":
+			return starchildren
+	return []
+
+
+## Makes p_count of p_kind ("critter:bird", or "bird") at p_at (on the
+## ground there): a flock of birds (sitting, or now and then flying in), a
+## few worms up out of the ground, starmen up in the sky, starchildren
+## drifting. p_placed: put there (dropped, let go), not spawned: they stay
+## about a while whatever the time of day (PLACED_STAY).
+func spawn_kind(p_kind: String, p_at: Vector3, p_count := 1, p_placed := false) -> void:
+	var h := _height()
+	var until := Time.get_ticks_msec() * 0.001 + (PLACED_STAY if p_placed else 0.0)
+	match p_kind.trim_prefix("critter:"):
+		"bird":
+			_new_flock(p_at, h, not p_placed and randf() < 0.3, p_count)
+		"night_worm":
+			for k in p_count:
+				var g = _ground_spot(p_at, 0.0, 1.5 if p_count > 1 else 0.0, h) if k > 0 else _ground(p_at, h, h * 3.0)
+				if g != null:
+					_new_worm(g, h, until)
+		"starman":
+			for k in p_count:
+				var p: Vector3 = p_at + Vector3.UP * h * (3.0 if p_placed else randf_range(10.0, 25.0)) + Vector3(randf_range(-2, 2), 0, randf_range(-2, 2)) * h
+				starmen.append({"p": p, "v": Vector3(randf_range(-1, 1), 0, randf_range(-1, 1)).normalized() * STARMAN_SPEED * h * 0.5,
+						"trail": [], "trail_t": 0.0, "goal": p, "goal_t": 0.0, "until": until})
+		"starchild":
+			for k in p_count:
+				var p: Vector3 = p_at + Vector3.UP * h * randf_range(0.4, 1.5) + (Vector3(randf_range(-1, 1), 0, randf_range(-1, 1)) * h * 1.5 if k > 0 else Vector3.ZERO)
+				starchildren.append({"p": p, "v": Vector3.ZERO, "t": randf() * 10.0,
+						"ground_t": 0.0, "ground_y": p_at.y, "fade": 1.0 if p_placed else 0.0, "until": until})
+
+
+## How far from you a critter of p_kind goes away (its spawn rules'
+## despawn distance: spawner.gd; p_default with none).
+func _gone_past(p_kind: String, p_default: float) -> float:
+	return world.spawner.critter_despawn("critter:" + p_kind, p_default) if world.get("spawner") != null else p_default
+
+
+## Whether p_c (a starman, a starchild, a worm) was put there a while
+## ago enough for the time of day to send it off.
+static func _due(p_c: Dictionary) -> bool:
+	return Time.get_ticks_msec() * 0.001 >= float(p_c.get("until", 0.0))
+
+
+## The critter p_from looks at along p_dir within p_reach that can be
+## picked up (ITEMS): {"kind", "entry" (its own), "distance"}, or {}.
+## Little things are easy to miss: anything within PICK_SLACK of the line
+## counts.
+const PICK_SLACK := 0.15  # player heights
+func aimed(p_from: Vector3, p_dir: Vector3, p_reach: float) -> Dictionary:
+	var h := _height()
+	var best := {}
+	var best_d := p_reach
+	for kind in ITEMS:
+		for c in _list(kind):
+			if kind == "night_worm" and c.state != "out":
+				continue
+			var to: Vector3 = c.p - p_from
+			var along := to.dot(p_dir)
+			if along < 0.0 or along > best_d:
+				continue
+			if (to - p_dir * along).length() < PICK_SLACK * h + along * 0.03:
+				best_d = along
+				best = {"kind": kind, "entry": c, "distance": along}
+	return best
+
+
+## Takes a critter away (picked up: aimed()'s): whether it was there.
+func take(p_aimed: Dictionary) -> bool:
+	var list := _list(str(p_aimed.get("kind", "")))
+	if not list.has(p_aimed.get("entry")):
+		return false
+	list.erase(p_aimed.entry)
+	return true
+
+
+# --- Birds ---------------------------------------------------------------------------
+
+func _new_flock(p_spot: Vector3, h: float, p_flying: bool, p_count := -1) -> void:
+	_flock_ids += 1
+	var flock := {"id": _flock_ids, "goal": p_spot + Vector3.UP * h * randf_range(BIRD_HEIGHT.x, BIRD_HEIGHT.y),
+			"timer": randf_range(FLY_TIME.x, FLY_TIME.y) if p_flying else randf_range(SIT_TIME.x, SIT_TIME.y),
+			"sitting": not p_flying, "leaving": false}
+	flocks.append(flock)
+	for k in (p_count if p_count > 0 else randi_range(FLOCK_SIZE.x, FLOCK_SIZE.y)):
+		var bird := {"flock": flock.id, "t": randf() * 3.0, "flap": randf() * TAU, "face": Vector3.FORWARD.rotated(Vector3.UP, randf() * TAU)}
+		if p_flying:
+			bird.p = flock.goal + Vector3(randf_range(-3, 3), randf_range(-1, 1), randf_range(-3, 3)) * h
+			bird.v = Vector3(randf_range(-1, 1), 0, randf_range(-1, 1)).normalized() * BIRD_SPEED * h
+			bird.state = "fly"
+		else:
+			var g = _ground_spot(p_spot, 0.0, 3.0, h)
+			bird.p = g if g != null else p_spot
+			bird.v = Vector3.ZERO
+			bird.state = "ground"
+		birds.append(bird)
+
+
+func _flock(p_id: int) -> Dictionary:
+	for f in flocks:
+		if f.id == p_id:
+			return f
+	return {}
+
+
+## The whole flock off (from p_from: away from it).
+func _take_off(p_flock: Dictionary, p_from: Vector3, h: float) -> void:
+	p_flock.sitting = false
+	p_flock.timer = randf_range(FLY_TIME.x, FLY_TIME.y)
+	var away := Vector3.ZERO
+	for b in birds:
+		if b.flock == p_flock.id:
+			away += b.p
+	var n := maxi(birds.filter(func(b): return b.flock == p_flock.id).size(), 1)
+	away = away / n - p_from
+	away.y = 0.0
+	away = away.normalized() if away.length_squared() > 1e-4 else Vector3.FORWARD.rotated(Vector3.UP, randf() * TAU)
+	p_flock.goal = p_from + away * h * 25.0 + Vector3.UP * h * randf_range(BIRD_HEIGHT.x, BIRD_HEIGHT.y)
+	var ground = _ground(p_flock.goal, h * 30.0, h * 60.0)
+	if ground != null:
+		p_flock.goal.y = maxf(p_flock.goal.y, ground.y + h * BIRD_HEIGHT.x)
+	for b in birds:
+		if b.flock == p_flock.id and b.state != "fly":
+			b.state = "fly"
+			b.v = (away + Vector3.UP * randf_range(1.0, 1.8)).normalized() * BIRD_SPEED * h * randf_range(0.8, 1.2)
+
+
+func _birds_step(p_delta: float, p_me: Vector3, h: float) -> void:
+	var light := daylight()
+	var gone := _gone_past("bird", BIRD_RANGE * h * 1.3)
+	# The flocks: where they're going, when they land and take off.
+	for f in flocks.duplicate():
+		var members := birds.filter(func(b): return b.flock == f.id)
+		if members.is_empty():
+			flocks.erase(f)
+			continue
+		var center := Vector3.ZERO
+		for b in members:
+			center += b.p
+		center /= members.size()
+		if _flat(center - p_me) > gone:
+			for b in members:
+				birds.erase(b)
+			flocks.erase(f)
+			continue
+		f.timer -= p_delta
+		if f.sitting:
+			# You near one: they're all off.
+			var reach := (STARTLE_RUNNING if _player_speed > 2.5 else STARTLE) * h
+			for b in members:
+				if b.state == "ground" and b.p.distance_to(p_me) < reach:
+					_take_off(f, p_me, h)
+					break
+			if f.sitting and f.timer <= 0.0:
+				_take_off(f, center, h)
+			continue
+		if light < NIGHT and not f.leaving:
+			# (dusk: they fly off, out of range, and are gone)
+			f.leaving = true
+			f.goal = p_me + (center - p_me).normalized() * BIRD_RANGE * h * 2.0 + Vector3.UP * h * BIRD_HEIGHT.y
+		if f.leaving:
+			continue
+		if center.distance_to(f.goal) < h * 6.0:
+			# (there: somewhere else, or down to land)
+			if f.timer <= 0.0:
+				var spot = _ground(f.goal, h * 10.0, h * 60.0)
+				if spot != null and not _solid(spot + Vector3.UP * h * 0.5):
+					f.sitting = true
+					f.timer = randf_range(SIT_TIME.x, SIT_TIME.y)
+					for b in members:
+						var g = _ground_spot(spot, 0.0, 3.5, h)
+						b.state = "land"
+						b.to = g if g != null else spot
+					continue
+			var next = _ground_spot(p_me, 10.0, BIRD_RANGE * 0.7, h)
+			if next != null:
+				f.goal = next + Vector3.UP * h * randf_range(BIRD_HEIGHT.x, BIRD_HEIGHT.y)
+	# Each bird.
+	for b in birds:
+		b.flap += p_delta * (18.0 if b.state in ["fly", "land", "flit"] else 0.0)
+		match b.state:
+			"fly":
+				_boid(b, p_delta, h)
+			"land", "flit":
+				var to: Vector3 = b.to - b.p
+				var d := to.length()
+				if d < h * 0.15:
+					b.p = b.to
+					b.v = Vector3.ZERO
+					b.state = "ground"
+					b.t = randf_range(0.5, 3.0)
+				else:
+					var speed := minf(BIRD_SPEED * h * (0.7 if b.state == "flit" else 1.0), d * 2.5 + h)
+					var want := to / d * speed
+					# (coming down from above: a glide in)
+					if d > h * 2.0 and b.state == "land":
+						want.y = maxf(want.y, -BIRD_SPEED * h * 0.5)
+					b.v = b.v.lerp(want, clampf(p_delta * 4.0, 0.0, 1.0))
+					b.p += b.v * p_delta
+					if b.v.length_squared() > 1e-3:
+						b.face = Vector3(b.v.x, 0, b.v.z).normalized() if Vector2(b.v.x, b.v.z).length() > 1e-3 else b.face
+			"ground":
+				_ground_bird(b, p_delta, h)
+			"hop":
+				b.t += p_delta / 0.22
+				var s := minf(b.t, 1.0)
+				b.p = b.from.lerp(b.to, s) + Vector3.UP * sin(s * PI) * h * 0.12
+				if s >= 1.0:
+					b.state = "ground"
+					b.t = randf_range(0.3, 2.5)
+
+
+## A flying bird: with its flock (apart, alike, together), towards its goal,
+## up off the ground.
+func _boid(b: Dictionary, p_delta: float, h: float) -> void:
+	var f := _flock(b.flock)
+	var goal: Vector3 = f.get("goal", b.p)
+	var apart := Vector3.ZERO
+	var align := Vector3.ZERO
+	var together := Vector3.ZERO
+	var n := 0
+	for o in birds:
+		if o == b or o.flock != b.flock or o.state != "fly":
+			continue
+		var d: Vector3 = b.p - o.p
+		var dl := d.length()
+		if dl < h * 4.0:
+			n += 1
+			align += o.v
+			together += o.p
+			if dl < h * 1.2 and dl > 1e-3:
+				apart += d / (dl * dl) * h
+	var steer := Vector3.ZERO
+	if n > 0:
+		steer += (align / n - b.v) * 0.6
+		steer += (together / n - b.p) * 0.5
+		steer += apart * BIRD_SPEED * 1.5
+	steer += (goal - b.p).normalized() * BIRD_SPEED * h * 0.6
+	# (the ground ahead: up)
+	if _solid(b.p + b.v * 0.6 + Vector3.DOWN * h * 0.5):
+		steer += Vector3.UP * BIRD_SPEED * h * 3.0
+	b.v += steer * p_delta
+	var speed: float = b.v.length()
+	var cap := BIRD_SPEED * h * 1.3
+	if speed > cap:
+		b.v *= cap / speed
+	elif speed < BIRD_SPEED * h * 0.6:
+		b.v = b.v.normalized() * BIRD_SPEED * h * 0.6 if speed > 1e-3 else Vector3.FORWARD * BIRD_SPEED * h * 0.6
+	b.p += b.v * p_delta
+
+
+## A bird on the ground: pecking, hopping about, a short flight now and
+## then; a worm near: it goes for it.
+func _ground_bird(b: Dictionary, p_delta: float, h: float) -> void:
+	b.t -= p_delta
+	# The early bird: a worm out near it.
+	for w in worms:
+		if w.state == "out" and w.p.distance_to(b.p) < h * 2.5:
+			if w.p.distance_to(b.p) < h * 0.25:
+				w.state = "eaten"
+				b.t = 1.0
+			elif b.t <= 0.0:
+				_hop(b, w.p, h)
+			return
+	if b.t > 0.0:
+		return
+	var roll := randf()
+	if roll < 0.12:
+		# A short flight.
+		var g = _ground_spot(b.p, 2.0, 7.0, h)
+		if g != null:
+			b.state = "flit"
+			b.to = g
+			b.v = Vector3.UP * BIRD_SPEED * h * 0.6
+			return
+	if roll < 0.7:
+		var g = _ground_spot(b.p, 0.2, 0.9, h)
+		if g != null and absf(g.y - b.p.y) < h * 0.5:
+			_hop(b, g, h)
+			return
+	b.face = b.face.rotated(Vector3.UP, randf_range(-1.5, 1.5))
+	b.t = randf_range(0.4, 2.0)
+
+
+func _hop(b: Dictionary, p_to: Vector3, _h: float) -> void:
+	b.state = "hop"
+	b.from = b.p
+	b.to = p_to
+	b.t = 0.0
+	var flat := Vector3(p_to.x - b.p.x, 0, p_to.z - b.p.z)
+	if flat.length_squared() > 1e-4:
+		b.face = flat.normalized()
+
+
+func _draw_birds(h: float) -> void:
+	var lists := [[], [], []]  # wings up, down, folded
+	var size := h / MADE_FOR
+	for b in birds:
+		var basis: Basis
+		if b.state in ["fly", "land", "flit"] and b.v.length_squared() > 1e-3:
+			basis = Basis.looking_at(b.v.normalized(), Vector3.UP if absf(b.v.normalized().y) < 0.98 else Vector3.RIGHT)
+			lists[0 if sin(b.flap) > 0.0 else 1].append(Transform3D(basis.scaled(Vector3.ONE * size), b.p + Vector3.UP * 0.8 * size))
+		else:
+			basis = Basis.looking_at(b.face, Vector3.UP)
+			# (pecking: a bob now and then)
+			var peck := 0.25 * maxf(sin(b.t * 9.0), 0.0) if b.state == "ground" else 0.0
+			basis = basis * Basis(Vector3.RIGHT, -peck)
+			lists[2].append(Transform3D(basis.scaled(Vector3.ONE * size), b.p + Vector3.UP * 0.8 * size))
+	var nodes := [_bird_up, _bird_down, _bird_sit]
+	for k in 3:
+		_fill(nodes[k], lists[k])
+
+
+func _fill(p_node: MultiMeshInstance3D, p_list: Array) -> void:
+	var mm := p_node.multimesh
+	if p_list.size() > mm.instance_count:
+		mm.instance_count = p_list.size() * 2
+	for i in p_list.size():
+		mm.set_instance_transform(i, p_list[i])
+	mm.visible_instance_count = p_list.size()
+
+
+# --- Worms ---------------------------------------------------------------------------
+
+func _new_worm(p_spot: Vector3, h: float, p_until := 0.0) -> void:
+	var a := randf() * TAU
+	var dir := Vector3(cos(a), 0, sin(a))
+	var segs := []
+	for k in WORM_SEGMENTS:
+		segs.append(p_spot + Vector3.DOWN * h * 0.08 * (k + 1))
+	worms.append({"p": p_spot + Vector3.DOWN * h * 0.1, "ground": p_spot, "dir": dir, "segs": segs, "state": "rise",
+			"t": 0.0, "wig": randf() * TAU, "stay": randf_range(0.0, 0.08), "ground_t": 0.0, "until": p_until})
+
+
+func _worms_step(p_delta: float, p_me: Vector3, h: float) -> void:
+	var light := daylight()
+	var gap := h * 0.07
+	var gone := _gone_past("night_worm", WORM_RANGE * h * 1.3)
+	for w in worms.duplicate():
+		if w.state == "eaten" or _flat(w.p - p_me) > gone:
+			worms.erase(w)
+			continue
+		w.wig += p_delta * 6.0
+		match w.state:
+			"rise":
+				# (up out of the ground)
+				w.p = w.p.move_toward(w.ground + Vector3.UP * h * 0.03, h * 0.15 * p_delta)
+				if w.p.y >= w.ground.y:
+					w.state = "out"
+			"out":
+				if light > WORM_DARK + w.stay and _due(w):
+					w.state = "sink"  # (the sun's up: back down)
+				w.dir = w.dir.rotated(Vector3.UP, sin(w.wig * 0.3) * p_delta * 1.5 + randf_range(-1.0, 1.0) * p_delta)
+				w.p += w.dir * WORM_SPEED * h * p_delta * (0.6 + 0.4 * sin(w.wig))
+				w.ground_t -= p_delta
+				if w.ground_t <= 0.0:
+					w.ground_t = 0.2
+					var g = _ground(w.p, h * 0.6, h * 1.2)
+					if g == null:
+						w.dir = -w.dir  # (an edge: back)
+					else:
+						w.ground = g
+				w.p.y = move_toward(w.p.y, w.ground.y + h * 0.03, h * p_delta)
+			"sink":
+				w.p += Vector3.DOWN * h * 0.12 * p_delta
+				if w.p.y < w.ground.y - h * 0.5:
+					worms.erase(w)
+					continue
+		# The body after the head.
+		var before: Vector3 = w.p
+		for k in w.segs.size():
+			var d: Vector3 = w.segs[k] - before
+			if d.length() > gap:
+				w.segs[k] = before + d.normalized() * gap
+			before = w.segs[k]
+
+
+func _draw_worms(h: float) -> void:
+	var list := []
+	var size := h / MADE_FOR
+	for w in worms:
+		var side: Vector3 = Vector3(w.dir.z, 0, -w.dir.x)
+		list.append(Transform3D(Basis.IDENTITY.scaled(Vector3.ONE * size * 1.1), w.p))
+		for k in w.segs.size():
+			var wiggle := side * sin(w.wig - k * 1.1) * h * 0.02
+			var taper: float = 1.0 - 0.08 * k
+			list.append(Transform3D(Basis.IDENTITY.scaled(Vector3.ONE * size * taper), w.segs[k] + wiggle))
+	_fill(_worm_mm, list)
+
+
+# --- Starfolk ------------------------------------------------------------------------
+
+func _starmen_step(p_delta: float, p_me: Vector3, h: float) -> void:
+	var light := daylight()
+	var gone := _gone_past("starman", STARMAN_RANGE * h * 1.4)
+	for s in starmen.duplicate():
+		if _flat(s.p - p_me) > gone or (light > STAR_DARK + 0.1 and _due(s) and _flat(s.p - p_me) > h * 40.0):
+			starmen.erase(s)
+			continue
+		s.goal_t -= p_delta
+		if s.goal_t <= 0.0 or s.p.distance_to(s.goal) < h * 5.0:
+			s.goal_t = randf_range(2.0, 6.0)
+			var g = _ground_spot(p_me, 5.0, STARMAN_RANGE * 0.7, h)
+			if g != null:
+				# (mostly high; now and then a swoop down low)
+				s.goal = g + Vector3.UP * h * (randf_range(1.5, 4.0) if randf() < 0.25 else randf_range(10.0, 28.0))
+			if light > STAR_DARK and _due(s):
+				s.goal = s.p + (s.p - p_me).normalized() * STARMAN_RANGE * h * 2.0 + Vector3.UP * h * 20.0
+		# (as a bird: towards the goal, a little apart from the others)
+		var steer: Vector3 = (s.goal - s.p).normalized() * STARMAN_SPEED * h * 1.2
+		for o in starmen:
+			if o != s and o.p.distance_to(s.p) < h * 3.0:
+				steer += (s.p - o.p).normalized() * STARMAN_SPEED * h
+		if _solid(s.p + s.v * 0.4):
+			steer += Vector3.UP * STARMAN_SPEED * h * 4.0
+		s.v += steer * p_delta
+		var speed: float = s.v.length()
+		if speed > STARMAN_SPEED * h:
+			s.v *= STARMAN_SPEED * h / speed
+		s.p += s.v * p_delta
+		s.trail_t -= p_delta
+		if s.trail_t <= 0.0:
+			s.trail_t = TRAIL_EVERY
+			s.trail.push_front(s.p)
+			if s.trail.size() > TRAIL_POINTS:
+				s.trail.pop_back()
+
+
+func _starchildren_step(p_delta: float, p_me: Vector3, h: float) -> void:
+	var light := daylight()
+	var gone := _gone_past("starchild", STARCHILD_RANGE * h * 1.3)
+	for c in starchildren.duplicate():
+		if _flat(c.p - p_me) > gone:
+			starchildren.erase(c)
+			continue
+		c.t += p_delta
+		var day := light > STAR_DARK and _due(c)
+		c.fade = move_toward(c.fade, 0.0 if day else 1.0, p_delta * 0.5)
+		if c.fade <= 0.0 and day:
+			starchildren.erase(c)
+			continue
+		c.ground_t -= p_delta
+		if c.ground_t <= 0.0:
+			c.ground_t = 0.5
+			var g = _ground(c.p, h * 0.5, h * 6.0)
+			c.ground_y = g.y if g != null else c.p.y - h * 3.0
+		# (drifting, wandering, keeping near the ground)
+		var wander := Vector3(sin(c.t * 0.7 + c.ground_t), sin(c.t * 1.3) * 0.5, cos(c.t * 0.9)) * STARCHILD_SPEED * h
+		var above: float = c.p.y - c.ground_y
+		if above < h * 0.4:
+			wander.y += STARCHILD_SPEED * h
+		elif above > h * 2.5:
+			wander.y -= STARCHILD_SPEED * h
+		c.v = c.v.lerp(wander, clampf(p_delta, 0.0, 1.0))
+		c.p += c.v * p_delta
+
+
+## How bright a starchild is now (0 .. 1: pulsing, as a firefly).
+static func pulse(c: Dictionary) -> float:
+	return c.fade * (0.45 + 0.55 * maxf(sin(c.t * 2.2 + float(c.ground_y)), 0.0))
+
+
+## The starchild nearest p_at within p_reach (voxels): its index, or -1.
+func nearest_starchild(p_at: Vector3, p_reach: float) -> int:
+	var best := -1
+	var best_d := p_reach
+	for i in starchildren.size():
+		var d := (starchildren[i].p as Vector3).distance_to(p_at)
+		if d < best_d:
+			best_d = d
+			best = i
+	return best
+
+
+## Takes starchild p_index away (caught: forg.gd): where it was.
+func take_starchild(p_index: int) -> Vector3:
+	if p_index < 0 or p_index >= starchildren.size():
+		return Vector3.INF
+	var c: Dictionary = starchildren[p_index]
+	starchildren.remove_at(p_index)
+	return c.p
+
+
+func _draw_stars(h: float) -> void:
+	var size := h / MADE_FOR
+	var spin := Time.get_ticks_msec() * 0.001
+	var list := []
+	for s in starmen:
+		list.append(Transform3D(Basis(Vector3.UP, spin * 3.0).scaled(Vector3.ONE * size), s.p))
+	_fill(_starman_mm, list)
+	list = []
+	for c in starchildren:
+		list.append(Transform3D(Basis(Vector3.UP, spin + c.t).scaled(Vector3.ONE * size * (0.5 + 0.7 * pulse(c))), c.p))
+	_fill(_starchild_mm, list)
+	# The trails: ribbons facing the camera, fading to nothing behind.
+	var mesh := _trails.mesh as ImmediateMesh
+	mesh.clear_surfaces()
+	var eye: Vector3 = world.camera.global_position
+	var any := false
+	for s in starmen:
+		if s.trail.size() >= 2:
+			any = true
+	if not any:
+		return
+	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+	for s in starmen:
+		var points: Array = [s.p] + s.trail
+		for i in points.size() - 1:
+			var a: Vector3 = points[i]
+			var b: Vector3 = points[i + 1]
+			var along := b - a
+			if along.length_squared() < 1e-6:
+				continue
+			var fa := 1.0 - float(i) / (points.size() - 1)
+			var fb := 1.0 - float(i + 1) / (points.size() - 1)
+			var sa := along.cross(eye - a).normalized() * h * 0.08 * fa
+			var sb := along.cross(eye - b).normalized() * h * 0.08 * fb
+			var ca := Color(STAR_COLOR.r, STAR_COLOR.g, STAR_COLOR.b, fa * 0.9)
+			var cb := Color(STAR_COLOR.r, STAR_COLOR.g, STAR_COLOR.b, fb * 0.9)
+			for v in [[a + sa, ca], [a - sa, ca], [b + sb, cb], [a - sa, ca], [b - sb, cb], [b + sb, cb]]:
+				mesh.surface_set_color(v[1])
+				mesh.surface_add_vertex(v[0])
+	mesh.surface_end()
+
+
+## Their light, and the "glowing" group's, to the terrain (as star's).
+func _send_lights(h: float) -> void:
+	var lights := PackedVector4Array()
+	var colors := PackedColorArray()
+	var add := func(p_at: Vector3, p_range: float, p_color: Color) -> void:
+		lights.append(Vector4(p_at.x, p_at.y, p_at.z, p_range))
+		colors.append(p_color)
+	for s in starmen:
+		add.call(s.p, h * 5.0, STAR_COLOR * 0.9)
+	# (the starchildren nearest you: a few)
+	var eye: Vector3 = world.camera.global_position
+	var near := starchildren.duplicate()
+	near.sort_custom(func(a, b): return (a.p as Vector3).distance_squared_to(eye) < (b.p as Vector3).distance_squared_to(eye))
+	for i in mini(near.size(), 10):
+		add.call(near[i].p, h * 1.6, STAR_COLOR * (0.5 * pulse(near[i])))
+	for node in get_tree().get_nodes_in_group("glowing"):
+		if node.has_method("glow_light"):
+			var l: Array = node.glow_light()
+			if not l.is_empty():
+				add.call(l[0], l[1], l[2])
+	if lights.is_empty() and _sent_none:
+		return
+	_sent_none = lights.is_empty()
+	world.terrain.set_script_lights(lights, colors)
+
+
+var _sent_none := false
+
+
+static func _flat(v: Vector3) -> float:
+	return Vector2(v.x, v.z).length()

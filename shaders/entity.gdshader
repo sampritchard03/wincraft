@@ -28,7 +28,7 @@ uniform vec3 sky_color : source_color = vec3(0.45, 0.62, 0.88);
 uniform vec3 horizon_color : source_color = vec3(0.78, 0.84, 0.9);
 uniform float ambient_strength : hint_range(0.0, 1.0) = 0.45;
 uniform float shade_light : hint_range(0.0, 1.0) = 0.0; // (terrain.gdshader's)
-uniform vec4 block_looks[20]; // (terrain.gdshader's: shine, its power, facets, glow)
+uniform vec4 block_looks[24]; // (terrain.gdshader's: shine, its power, facets, glow)
 uniform bool shadows_on = true;
 uniform bool sun_shadows_on = true; // (graphics settings: terrain.gdshader's)
 // Haze: fully the horizon's colour at this distance (the terrain's view distance).
@@ -55,6 +55,9 @@ instance uniform float decimate = 0.0;
 instance uniform float vanish = 0.0;
 instance uniform vec4 tint = vec4(0.0);
 instance uniform float angry = 0.0;
+// Glowing (a frog that ate a starchild, starfolk: critters.gd): rgb its
+// light, a how much; it shines by itself.
+instance uniform vec4 glow = vec4(0.0);
 
 void vertex() {
 	if (decimate > 0.0) {
@@ -121,6 +124,10 @@ void fragment() {
 		color += look.x * (sun_color * sun_spot + flashlight_at(world_position, n) * pow(facing, look.y * 0.5) + sky_light * pow(1.0 - facing, 4.0) * 1.5);
 	}
 	vec3 emitted = vec3(0.0);
+	if (glow.a > 0.0) {
+		emitted = mix(albedo, glow.rgb, 0.6) * glow.a * 1.5;
+		color += emitted;
+	}
 	if (kind == MAT_STAR) {
 		emitted = albedo * STAR_SELF;
 		color += emitted;

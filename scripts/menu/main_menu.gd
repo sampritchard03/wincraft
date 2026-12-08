@@ -140,16 +140,39 @@ func _show_title() -> void:
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", 18)
 	center.add_child(box)
-	var title := _label(box, "WINCRAFT", 72)
-	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_title(box)
 	var enter := _button(box, "Enter", _show_worlds, 280)
 	enter.custom_minimum_size.y = 56
 	enter.add_theme_font_size_override("font_size", 26)
 	if VR.can_launch():
 		_button(box, "Play in VR", func(): _play_vr(Worlds.last_or_new()), 280).tooltip_text = "The world played last, in a VR headset (Quest over Link / Air Link, or any OpenXR headset)."
 	_button(box, "Quit", func(): get_tree().quit(), 280)
+	for b in box.get_children():
+		if b is Button:
+			b.size_flags_horizontal = Control.SIZE_SHRINK_CENTER  # (as wide as they were, under the wide title)
 	_set_screen(center)
 	enter.grab_focus.call_deferred()
+
+
+## The game's name: its title picture (TITLE_IMAGE, drawn TITLE_SCALE
+## times its size, its pixels kept sharp), or the name in letters if it's
+## missing.
+const TITLE_IMAGE := "res://assets/ui/title.png"
+const TITLE_SCALE := 2.0
+
+
+func _title(p_parent: Control) -> void:
+	var texture: Texture2D = load(TITLE_IMAGE) if ResourceLoader.exists(TITLE_IMAGE) else null
+	if texture == null:
+		_label(p_parent, "SCULPTICA", 72).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		return
+	var image := TextureRect.new()
+	image.texture = texture
+	image.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	image.custom_minimum_size = texture.get_size() * TITLE_SCALE
+	p_parent.add_child(image)
 
 
 ## When the game opens on a PC with VR set up (an OpenXR runtime: Meta
@@ -425,10 +448,17 @@ func _show_editor(p_dir: String) -> void:
 			_phase_list.setup("Add phase", "No phases: a day, then a night.",
 					WorldSettings.PHASE_KINDS, WorldSettings.PHASE_FIELDS, _extras.day_phases, WorldSettings.new_phase, _block_icon)
 		elif group == "Orbits":
-			# The map of suns, planets and moons (orbit_editor.gd), under the tab's rows.
+			# The map of suns, planets and moons (orbit_editor.gd) filling the
+			# tab (no scrolling), its buttons in the top row, the tab's rows its
+			# System page.
+			scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+			holder.size_flags_vertical = Control.SIZE_EXPAND_FILL
+			holder.add_theme_constant_override("separation", 6)
+			bar_spacer.visible = false
 			_orbit_editor = OrbitEditor.new()
 			holder.add_child(_orbit_editor)
-			_orbit_editor.setup(_extras)
+			_orbit_editor.setup(_extras, bar)
+			_orbit_editor.adopt_system(grid)
 	for entry in WorldSettings.SETTINGS:
 		_add_row(grids[entry.group], entry)
 	_rebuild_biomes()

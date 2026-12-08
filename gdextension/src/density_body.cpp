@@ -1943,7 +1943,7 @@ void DensityBody3D::glow_patches(std::vector<GlowPatch> &r_patches) {
 		}
 		const Basis &b = t.basis;
 		const float s = (b.get_column(0).length() + b.get_column(1).length() + b.get_column(2).length()) / 3.0f;
-		r_patches.push_back({ t.xform(g.position), g.color, g.weight * s * s * s });
+		r_patches.push_back({ t.xform(g.position), g.color, g.weight * s * s * s * glow_boost });
 	};
 	if (shape.is_valid()) {
 		const Ref<DensityShape> whole = shape->merged();
@@ -2278,6 +2278,8 @@ void DensityBody3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_mass"), &DensityBody3D::get_mass);
 	ClassDB::bind_method(D_METHOD("set_bounce", "bounce"), &DensityBody3D::set_bounce);
 	ClassDB::bind_method(D_METHOD("get_bounce"), &DensityBody3D::get_bounce);
+	ClassDB::bind_method(D_METHOD("set_glow_boost", "boost"), &DensityBody3D::set_glow_boost);
+	ClassDB::bind_method(D_METHOD("get_glow_boost"), &DensityBody3D::get_glow_boost);
 	ClassDB::bind_method(D_METHOD("set_friction", "friction"), &DensityBody3D::set_friction);
 	ClassDB::bind_method(D_METHOD("get_friction"), &DensityBody3D::get_friction);
 	ClassDB::bind_method(D_METHOD("set_gravity_scale", "scale"), &DensityBody3D::set_gravity_scale);
@@ -2384,6 +2386,7 @@ void DensityBody3D::_bind_methods() {
 	ADD_GROUP("Physics", "");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "mass", PROPERTY_HINT_RANGE, "0.001,1000,0.001,or_greater"), "set_mass", "get_mass");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "bounce", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_bounce", "get_bounce");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "glow_boost", PROPERTY_HINT_RANGE, "0,100,0.1"), "set_glow_boost", "get_glow_boost");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "friction", PROPERTY_HINT_RANGE, "0,2,0.01"), "set_friction", "get_friction");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "gravity_scale", PROPERTY_HINT_RANGE, "-8,8,0.001,or_greater,or_less"), "set_gravity_scale", "get_gravity_scale");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "linear_damp", PROPERTY_HINT_RANGE, "0,10,0.001,or_greater"), "set_linear_damp", "get_linear_damp");

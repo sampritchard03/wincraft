@@ -170,6 +170,8 @@ func entry_of(p_body: DensityBody3D) -> Dictionary:
 		"sleeping": p_body.sleeping,
 		"mass": p_body.mass,
 		"frozen": p_body.freeze,
+		"tag": p_body.get_meta("tag", ""),  # (what it's for: a glow stick, glow_sticks.gd)
+		"glow_boost": p_body.glow_boost,
 	}
 
 
@@ -203,6 +205,9 @@ func restore(p_entry: Dictionary, p_position: Vector3) -> DensityBody3D:
 	body.sleeping = p_entry.get("sleeping", false)
 	body.mass = p_entry.get("mass", 1.0)
 	body.freeze = p_entry.get("frozen", false)
+	if str(p_entry.get("tag", "")) != "":
+		body.set_meta("tag", str(p_entry.tag))
+	body.glow_boost = float(p_entry.get("glow_boost", 1.0))
 	return body
 
 
