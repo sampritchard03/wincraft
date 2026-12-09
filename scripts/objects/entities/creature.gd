@@ -39,6 +39,7 @@ extends "res://scripts/objects/entities/entity.gd"
 
 const HEAD_PART := "head"
 const Sounds := preload("res://scripts/world/sounds.gd")
+const WaterFloat := preload("res://scripts/objects/entities/water_float.gd")
 ## Footsteps (sounds.gd): one each time it's gone this much of its size
 ## along the ground on its feet. A creature with feet of its own to step
 ## with (frez.gd) plays them as its feet land instead (_own_footsteps()).
@@ -591,6 +592,7 @@ func on_feet() -> bool:
 func _physics_process(delta: float) -> void:
 	if freeze:
 		return  # (pinned)
+	_float(delta)
 	var up := _up()
 	var tilt_angle := rad_to_deg(up.angle_to(Vector3.UP))
 	touching = get_contact_count() > 0
@@ -629,6 +631,25 @@ func _physics_process(delta: float) -> void:
 		angular_velocity += (tilt.normalized() * deg_to_rad(tilt_angle) * righting_strength - spin * righting_damping) * delta
 	_move(delta, on_feet())
 	_footsteps(delta)
+
+
+## In water: pushed up harder than it falls (water_float.gd), so it floats
+## up and bobs at the surface, and slowed (how much of it is under: wet).
+var wet := 0.0
+
+func _float(p_delta: float) -> void:
+	if is_carried():
+		wet = 0.0
+		return
+	var w := get_tree().get_first_node_in_group("world")
+	wet = WaterFloat.submerged(w, global_position, maxf(get_bound_radius(), 0.5))
+	if wet <= 0.0:
+		return
+	sleeping = false
+	var g: float = w.gravity if w != null and "gravity" in w else 120.0
+	linear_velocity += Vector3.UP * g * gravity_scale * WaterFloat.LIFT * wet * p_delta
+	linear_velocity *= exp(-WaterFloat.DRAG * wet * p_delta)
+	angular_velocity *= exp(-WaterFloat.DRAG * wet * p_delta)
 
 
 ## Whether it plays its own footsteps (as its feet land: frez.gd).

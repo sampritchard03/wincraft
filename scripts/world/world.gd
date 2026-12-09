@@ -101,6 +101,7 @@ const SurvivalHoog := preload("res://scripts/world/survival_hoog.gd")
 ## Survival: glow sticks thrown (they stick in the ground and glow), bricks
 ## a trowel lays (and their outline), the workbench's paints.
 const GlowSticks := preload("res://scripts/world/glow_sticks.gd")
+const WaterFloat := preload("res://scripts/objects/entities/water_float.gd")
 const Critters := preload("res://scripts/world/critters.gd")
 const Sounds := preload("res://scripts/world/sounds.gd")
 const Bricks := preload("res://scripts/world/bricks.gd")
@@ -161,7 +162,7 @@ var hud: Hud
 const WHEEL_TOOLS := [Tool.DRAW, Tool.INFLATE, Tool.CLAY_STRIPS, Tool.CLAY, Tool.LAYER, Tool.SMOOTH, Tool.PINCH, Tool.FLATTEN, Tool.SCRAPE, Tool.FILL,
 		Tool.GRAB, Tool.ROTATE,
 		Tool.SCALE, Tool.SNAKE_HOOK, Tool.PAINT, Tool.CLONE, Tool.PAINT_FILL, Tool.SELECT_PAINT, Tool.SELECT_FILL, Tool.SELECT_GEOMETRY, Tool.SELECT_BOX,
-		Tool.EXTRUDE, Tool.TRANSFORM, Tool.PHYSICS_GUN, Tool.GEOMETRY, Tool.SHAPE]
+		Tool.EXTRUDE, Tool.TRANSFORM, Tool.PHYSICS_GUN, Tool.WATER, Tool.GEOMETRY, Tool.SHAPE]
 ## The number keys: each picks its first tool, then the next on each press.
 ## (The wheel's key hints are worked out from these, so they can't fall out
 ## of step with it.)
@@ -174,7 +175,7 @@ const KEY_TOOLS := {
 	KEY_6: [Tool.PAINT, Tool.CLONE, Tool.PAINT_FILL],
 	KEY_7: [Tool.SELECT_PAINT, Tool.SELECT_FILL, Tool.SELECT_GEOMETRY, Tool.SELECT_BOX],
 	KEY_8: [Tool.EXTRUDE, Tool.TRANSFORM],
-	KEY_9: [Tool.PHYSICS_GUN],
+	KEY_9: [Tool.PHYSICS_GUN, Tool.WATER],
 	KEY_0: [Tool.GEOMETRY, Tool.SHAPE],
 }
 
@@ -375,20 +376,20 @@ var shape_copy_previews: Array[DensityBody3D] = []
 var box_shown := PackedVector3Array()  # the corners the preview was made from
 
 enum Tool { DRAW, SMOOTH, FLATTEN, GRAB, SNAKE_HOOK, PAINT, SELECT_PAINT, SELECT_FILL, PHYSICS_GUN, SELECT_GEOMETRY, EXTRUDE, TRANSFORM, GEOMETRY,
-		INFLATE, PINCH, SHAPE, ROTATE, SCALE, LAYER, CLAY_STRIPS, CLONE, SELECT_BOX, PAINT_FILL, SCRAPE, FILL, CLAY }
+		INFLATE, PINCH, SHAPE, ROTATE, SCALE, LAYER, CLAY_STRIPS, CLONE, SELECT_BOX, PAINT_FILL, SCRAPE, FILL, CLAY, WATER }
 const TOOL_NAMES := ["Draw", "Smooth", "Flatten", "Grab", "Snake hook", "Paint", "Select paint", "Select fill", "Physics gun",
 		"Select geometry", "Extrude", "Transform", "Geometry", "Inflate", "Pinch", "Shape", "Rotate", "Scale", "Layer", "Clay strips",
-		"Clone", "Select box", "Paint fill", "Scrape", "Fill", "Clay"]
+		"Clone", "Select box", "Paint fill", "Scrape", "Fill", "Clay", "Water"]
 ## Tools that never sculpt with the mouse buttons.
 const NON_SCULPT_TOOLS := [Tool.SELECT_PAINT, Tool.SELECT_FILL, Tool.PHYSICS_GUN, Tool.SELECT_GEOMETRY, Tool.EXTRUDE, Tool.TRANSFORM, Tool.GEOMETRY,
-		Tool.SHAPE, Tool.SELECT_BOX, Tool.PAINT_FILL]
+		Tool.SHAPE, Tool.SELECT_BOX, Tool.PAINT_FILL, Tool.WATER]
 ## Brushes whose right button does the opposite (deflate, spread, lower,
 ## scrape) rather than carve. (Alt does the opposite with any brush.)
 const INVERTIBLE_TOOLS := [Tool.INFLATE, Tool.PINCH, Tool.LAYER, Tool.CLAY_STRIPS, Tool.CLAY, Tool.SCRAPE, Tool.FILL]
 ## The brush each tool applies while held (-1: grab and snake hook drag instead).
 const TOOL_MODES := [SculptTerrain.BRUSH_ADD, SculptTerrain.BRUSH_SMOOTH, SculptTerrain.BRUSH_FLATTEN, -1, -1, SculptTerrain.BRUSH_PAINT, -1, -1, -1, -1, -1, -1, -1,
 		SculptTerrain.BRUSH_INFLATE, SculptTerrain.BRUSH_PINCH, -1, -1, -1, SculptTerrain.BRUSH_LAYER, SculptTerrain.BRUSH_CLAY,
-		SculptTerrain.BRUSH_CLONE, -1, -1, SculptTerrain.BRUSH_SCRAPE, SculptTerrain.BRUSH_FILL, SculptTerrain.BRUSH_CLAY_ROUND]
+		SculptTerrain.BRUSH_CLONE, -1, -1, SculptTerrain.BRUSH_SCRAPE, SculptTerrain.BRUSH_FILL, SculptTerrain.BRUSH_CLAY_ROUND, -1]
 ## Flatten flattens to (brush settings, N): the face under the brush, one
 ## facing the view, or one square to an axis (floors, walls).
 enum FlattenPlane { FACE, VIEW, AXIS_X, AXIS_Y, AXIS_Z }
@@ -556,6 +557,12 @@ func _ready() -> void:
 			Worlds.touch(Worlds.current)
 			world_extras = Worlds.read_extras(Worlds.current)
 	Features.register(terrain, world_extras)  # (part of the world's generation: before it opens)
+	if "--water-test" in OS.get_cmdline_user_args():
+		# A scripted test of the water (scripts/world/water_test.gd), in a
+		# world of its own made afresh.
+		var test: Node = load("res://scripts/world/water_test.gd").new()
+		test.world = self
+		add_child(test)
 	Biomes.register(terrain, world_extras)
 	apply_extras(world_extras)
 	if network.is_joining() and await _join():
@@ -1359,6 +1366,28 @@ func _material_under_crosshair() -> int:
 		return terrain.get_block_material(hit)
 	return -1
 
+## The water tool: LMB pours water within the brush radius of where you aim,
+## RMB (or Alt) takes it away (a lake's water; the sea's is endless). The
+## strength is how fast: a point fills in about 4 / strength seconds.
+func _water_brush(p_hit, p_delta: float, p_sculpting: bool) -> void:
+	if tool != Tool.WATER or p_hit == null or not p_sculpting or dragging or twisting:
+		return
+	var amount := clampf(brush_strength * p_delta * 0.25, 0.0, 1.0)
+	var left := _button(MOUSE_BUTTON_LEFT)
+	if left and not _alt_held():
+		terrain.pour_water(p_hit, brush_radius, amount)
+	elif left or _button(MOUSE_BUTTON_RIGHT):
+		terrain.drain_water(p_hit, brush_radius, amount)
+
+## A frame's pouring where the crosshair points (the water test): how many points
+## of water it added (0: nothing aimed at within reach).
+func pour_at_crosshair() -> int:
+	var look := -camera.global_basis.z
+	var hit = terrain.raycast(camera.global_position, look, reach)
+	if hit == null:
+		return 0
+	return terrain.pour_water(hit - look * 3.0 + Vector3.UP * 2.0, 1.6)
+
 ## E while aiming at an object (nearer than the ground): the symmetry axis
 ## goes on it, see symmetry_body.
 func _attach_symmetry() -> void:
@@ -1719,6 +1748,7 @@ func _walk(delta: float) -> void:
 		player.velocity.y = jump_speed * size_scale if Input.is_action_pressed("jump") and not drawing else 0.0
 	else:
 		player.velocity.y -= gravity * size_scale * delta  # a big player falls as a small one would, scaled up
+	_swim(delta, size_scale)
 	if health.knockback.y > 0.0:
 		player.velocity.y = maxf(player.velocity.y, health.knockback.y)  # (a hit lifts off the ground)
 		health.knockback.y = 0.0
@@ -1732,6 +1762,40 @@ func _walk(delta: float) -> void:
 	camera_lag -= player.global_position.y - feet_before
 	if not player.is_on_floor():
 		camera_lag = 0.0
+
+## In water (water_float.gd): the player floats, the head out (SWIM_FLOAT
+## of them under), slowed as they move through it (SWIM_SPEED as fast).
+## Jump held swims up, crouch (Shift) dives.
+const SWIM_FLOAT := 0.75
+const SWIM_SPEED := 0.55
+const SWIM_UP := 0.9
+const SWIM_DOWN := 0.8
+var swim_wet := 0.0  # how much of the player's under water (0..1)
+
+func _swim(delta: float, p_size: float) -> void:
+	var feet := player.global_position
+	var level := WaterFloat.level(self, feet + Vector3.UP * player_height * 0.5)
+	if level == -INF:
+		level = WaterFloat.level(self, feet + Vector3.UP * 0.5)
+	swim_wet = 0.0 if level == -INF else clampf((level - feet.y) / (player_height * 0.95), 0.0, 1.0)
+	if swim_wet <= 0.0:
+		return
+	var slow := lerpf(1.0, SWIM_SPEED, swim_wet)
+	player.velocity.x *= slow
+	player.velocity.z *= slow
+	if player.is_on_floor() and swim_wet < 0.4:
+		return  # (wading)
+	var g := gravity * p_size
+	if player.is_on_floor():
+		player.velocity.y = maxf(player.velocity.y, 0.0)
+		player.velocity.y -= g * delta  # (it wasn't falling there: as if it were)
+	var lift := g * swim_wet / SWIM_FLOAT
+	if Input.is_action_pressed("jump") and not drawing:
+		lift += g * SWIM_UP
+	if Input.is_physical_key_pressed(KEY_SHIFT) and not drawing:
+		lift -= g * SWIM_DOWN
+	player.velocity.y += lift * delta
+	player.velocity.y *= exp(-WaterFloat.DRAG * swim_wet * delta)
 
 ## Footsteps: one each STEP_LENGTH player heights walked on the ground
 ## (sounds.gd: by what's underfoot), and one landing from a fall. Sprinting
@@ -2146,7 +2210,7 @@ func _spawn_frog() -> void:
 	if Creatures.is_critter(kind):
 		# (a critter: critters.gd; a bird's a little flock)
 		if hit != null:
-			critters.spawn_kind(kind, hit, 3 if kind == "critter:bird" else 1, true)
+			critters.spawn_kind(kind, hit, {"critter:bird": 3, "critter:fish": 4}.get(kind, 1), true)
 		return
 	var scene := load(kind) as PackedScene
 	if scene != null:
@@ -2192,7 +2256,7 @@ func _sculpt(delta: float) -> void:
 	var sculpting := _captured() and not capture_click and not hud.radial.visible and not hoisting
 	var held := sculpting and _button(MOUSE_BUTTON_LEFT)
 	var pressing := held or (sculpting and _button(MOUSE_BUTTON_RIGHT))
-	if tool in [Tool.PHYSICS_GUN, Tool.TRANSFORM, Tool.GEOMETRY, Tool.SELECT_GEOMETRY, Tool.SHAPE]:
+	if tool in [Tool.PHYSICS_GUN, Tool.TRANSFORM, Tool.GEOMETRY, Tool.SELECT_GEOMETRY, Tool.SHAPE, Tool.WATER]:
 		pressing = false  # these don't sculpt
 	if pressing and not stroking:
 		terrain.begin_stroke()
@@ -2254,6 +2318,7 @@ func _sculpt(delta: float) -> void:
 	_select(hit, sculpting)
 	_paint_fill(hit, held)
 	_extrude(hit, held)
+	_water_brush(hit, delta, sculpting)
 	var mode := -1
 	var inverted := false
 	if tool in NON_SCULPT_TOOLS:
@@ -4156,6 +4221,8 @@ func _key_hint() -> String:
 			return "Smooth (Alt: sharpen; Shift + click: a straight stroke from the last)"
 		Tool.PAINT:
 			return "Paint (strength %.0f: how hard its edge is; Shift + click: a straight stroke from the last; C: color, scatter)" % brush_strength
+		Tool.WATER:
+			return "Water: LMB pours within the brush radius (strength: how fast), RMB / Alt takes it away; it runs downhill, pools in hollows and spills over their rims"
 		Tool.PAINT_FILL:
 			return "Paint fill: click paints the surface colored like where you click (strength %.0f: how alike; C: color, scatter)" % brush_strength
 		Tool.GRAB:

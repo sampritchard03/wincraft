@@ -583,6 +583,10 @@ bool SculptTerrain::open_world() {
 	// unedited ground generated there.
 	clip_gpu.init(clip_size, clip_levels);
 	clipmap.set_gpu_generation(gpu_generation && clip_gpu.set_generator(&world));
+	water.open(&world);
+	world.set_edit_hook(&SculptTerrain::water_edit_hook, this);
+	water.init_gpu();
+	water_clock = std::chrono::steady_clock::now();
 	UtilityFunctions::print(vformat("SculptTerrain: %d x %d x %d world opened in %d ms, %d edited chunks",
 			world.get_settings().world_size, world.get_settings().world_height, world.get_settings().world_size, opened_ms,
 			world.get_edited_chunk_count()));
@@ -726,6 +730,16 @@ void SculptTerrain::update_view(const Vector3 &p_camera_position, bool p_wait) {
 		m->set_shader_parameter("view_position", p_camera_position);
 	}
 	lap(VIEW_UPLOAD);
+	{
+		// Water: a step of its simulation, what changed up to the GPU.
+		const auto now = std::chrono::steady_clock::now();
+		const double delta = std::chrono::duration<double>(now - water_clock).count();
+		water_clock = now;
+		water.update(delta);
+		water.upload();
+		water.bind(material, p_camera_position, false);
+	}
+	lap(VIEW_WATER);
 	// Keep the area around the camera in memory (a few milliseconds' worth
 	// of loading a frame), and now and then let go of what's far away.
 	world.load_near(p_camera_position, (float)simulation_radius, LOAD_BUDGET_MS);
@@ -935,13 +949,32 @@ void SculptTerrain::bind_material() {
 	}
 	if (material.is_valid()) {
 		// Terrain worlds have a sea (islands don't).
-		material->set_shader_parameter("has_sea", world.get_settings().has_water());
+		material->set_shader_parameter("has_sea", world.has_generated_water());
 		material->set_shader_parameter("sea_level", world.get_settings().sea_level);
+		water.bind(material, view_point, true);
 	}
 }
 
+int SculptTerrain::pour_water(const Vector3 &p_center, double p_radius, double p_amount) {
+	ERR_FAIL_COND_V_MSG(!opened, 0, "SculptTerrain: call open_world() first.");
+	return water.pour(p_center, (float)p_radius, (float)p_amount);
+}
+
+int SculptTerrain::drain_water(const Vector3 &p_center, double p_radius, double p_amount) {
+	ERR_FAIL_COND_V_MSG(!opened, 0, "SculptTerrain: call open_world() first.");
+	return water.drain(p_center, (float)p_radius, (float)p_amount);
+}
+
+double SculptTerrain::get_water_level(const Vector3 &p_position) {
+	return opened ? water.water_level_at(p_position) : -INFINITY;
+}
+
+Dictionary SculptTerrain::get_water_stats() {
+	return water.get_stats();
+}
+
 Dictionary SculptTerrain::take_view_times() {
-	static const char *const names[VIEW_PART_COUNT] = { "follow", "upload", "load", "unload", "bodies", "selection", "save" };
+	static const char *const names[VIEW_PART_COUNT] = { "follow", "upload", "water", "load", "unload", "bodies", "selection", "save" };
 	Dictionary times;
 	for (int i = 0; i < VIEW_PART_COUNT; i++) {
 		times[names[i]] = view_times[i];
@@ -1214,6 +1247,7 @@ bool SculptTerrain::apply_change(const Vector3i &p_chunk, const PackedByteArray 
 }
 
 void SculptTerrain::mark_edited(const Vector3i &p_min, const Vector3i &p_max) {
+	water.after_edit(p_min, p_max);
 	cache_generation++;
 	edit_serial++;
 	DensityBody3D::wake_near(Vector3(p_min), Vector3(p_max + Vector3i(1, 1, 1)), world.world_size());
@@ -1536,6 +1570,7 @@ Dictionary SculptTerrain::get_stats() const {
 	stats["region_files"] = world.get_region_file_count();
 	stats["last_error"] = world.get_last_error();
 	stats["gpu_dabs"] = gpu_dab_count; // brush dabs done on the GPU
+	stats["gpu_late_reads"] = gpu_late_reads; // brush batches whose async read never came: waited for
 	stats["cpu_dabs"] = cpu_dab_count; // and here
 	return stats;
 }
@@ -2141,6 +2176,9 @@ void SculptTerrain::apply_brush(const Vector3 &p_center, double p_radius, double
 	const float clay_depth = r * (p_mode == BRUSH_CLAY_ROUND ? 0.1f : 0.2f) * (s < 0.0f ? -1.0f : 1.0f);
 	const int spread = smooth_spread(r);
 	const float layer = options.layer_height * (s < 0.0f ? -1.0f : 1.0f);
+	// The water tracks the chunks this may change before it does (see
+	// Water: a pit dug below sea level must know it was dry).
+	water.before_edit(lo, hi);
 	// On the GPU if it can be (the same steps, see gpu_dab()).
 	{
 		ClipGpu::Dab dab;
@@ -2866,6 +2904,10 @@ void SculptTerrain::gpu_results(const PackedByteArray &p_data, int64_t p_batch) 
 	}
 }
 
+// Frames a brush batch's results may take to come back before they're
+// waited for (see take_gpu_results()).
+static constexpr int GPU_RESULT_FRAMES = 8;
+
 void SculptTerrain::take_gpu_results(bool p_wait) {
 	if (p_wait && !gpu_queued.empty()) {
 		flush_gpu();
@@ -2873,8 +2915,16 @@ void SculptTerrain::take_gpu_results(bool p_wait) {
 	while (!gpu_batches.empty()) {
 		GpuBatch &batch = gpu_batches.front();
 		if (!batch.arrived) {
-			if (!p_wait) {
+			// The async read's callback normally comes a few frames later;
+			// sometimes it never does (seen with one dab a frame: a stroke's
+			// last dabs never reached the world, so the water and physics
+			// didn't see them until the next stroke). Past a few frames,
+			// wait for it instead.
+			if (!p_wait && ++batch.waited <= GPU_RESULT_FRAMES) {
 				break;
+			}
+			if (!p_wait) {
+				gpu_late_reads++;
 			}
 			batch.data = clip_gpu.read_results_now(batch.buffer);
 			batch.arrived = true;
@@ -2904,6 +2954,19 @@ void SculptTerrain::commit_gpu_dab(const Vector3i &p_lo, const Vector3i &p_hi, c
 	const Vector3i n = p_hi - p_lo + Vector3i(1, 1, 1);
 	auto at = [&](int x, int y, int z) { return p_data[((size_t)(z - p_lo.z) * n.y + (y - p_lo.y)) * n.x + (x - p_lo.x)]; };
 	const uint32_t CHANGED = 1u << 24;
+	// What it reports changed, and also where the world here (the CPU's)
+	// is on the other side of the surface from what the GPU has: the GPU's
+	// level 0 can differ from the world (generated there, not here), and a
+	// dab that leaves such a point as the GPU had it reports no change, so
+	// the world kept ground the screen didn't show, or lacked ground it did
+	// (water ran through sculpted walls; physics fell through them).
+	auto take = [&](int x, int y, int z, uint32_t v) {
+		if (v & CHANGED) {
+			return true;
+		}
+		const int q = (int)(v & 0xFF) - 128;
+		return (q > 0) != (world.point(x, y, z) > 0);
+	};
 	const Vector3i c0 = VoxelWorld::chunk_of(p_lo.x, p_lo.y, p_lo.z), c1 = VoxelWorld::chunk_of(p_hi.x, p_hi.y, p_hi.z);
 	Vector3i changed_lo = p_hi, changed_hi = p_lo;
 	std::vector<Vector3i> created, mip_chunks;
@@ -2920,7 +2983,7 @@ void SculptTerrain::commit_gpu_dab(const Vector3i &p_lo, const Vector3i &p_hi, c
 				for (int z = a.z; z <= b.z && !any; z++) {
 					for (int y = a.y; y <= b.y && !any; y++) {
 						for (int x = a.x; x <= b.x && !any; x++) {
-							any = (at(x, y, z) & CHANGED) != 0;
+							any = take(x, y, z, at(x, y, z));
 						}
 					}
 				}
@@ -2940,7 +3003,7 @@ void SculptTerrain::commit_gpu_dab(const Vector3i &p_lo, const Vector3i &p_hi, c
 					for (int y = a.y; y <= b.y; y++) {
 						for (int x = a.x; x <= b.x; x++) {
 							const uint32_t v = at(x, y, z);
-							if (!(v & CHANGED)) {
+							if (!take(x, y, z, v)) {
 								continue;
 							}
 							const size_t i = ((size_t)(z - c.z * CH) * CH + (y - c.y * CH)) * CH + (x - c.x * CH);
@@ -3966,6 +4029,10 @@ void SculptTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_clip_origin", "level"), &SculptTerrain::get_clip_origin);
 	ClassDB::bind_method(D_METHOD("get_lod_density", "point", "level"), &SculptTerrain::get_lod_density);
 	ClassDB::bind_method(D_METHOD("get_stats"), &SculptTerrain::get_stats);
+	ClassDB::bind_method(D_METHOD("pour_water", "center", "radius", "amount"), &SculptTerrain::pour_water, DEFVAL(1.0));
+	ClassDB::bind_method(D_METHOD("drain_water", "center", "radius", "amount"), &SculptTerrain::drain_water, DEFVAL(1.0));
+	ClassDB::bind_method(D_METHOD("get_water_level", "position"), &SculptTerrain::get_water_level);
+	ClassDB::bind_method(D_METHOD("get_water_stats"), &SculptTerrain::get_water_stats);
 	ClassDB::bind_method(D_METHOD("shift_origin", "offset"), &SculptTerrain::shift_origin);
 	ClassDB::bind_method(D_METHOD("set_glow_scale", "scale"), &SculptTerrain::set_glow_scale);
 	ClassDB::bind_method(D_METHOD("get_glow_scale"), &SculptTerrain::get_glow_scale);

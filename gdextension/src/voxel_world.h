@@ -787,6 +787,38 @@ public:
 	// Refreshes an edited chunk's mips (and folds it back to one value if it
 	// became uniform).
 	void update_mips(const Vector3i &p_chunk);
+	// Called by edit_chunk() just before a chunk changes (its points still
+	// as they were), with the chunk as passed: the water tracks it (water.h).
+	void set_edit_hook(void (*p_hook)(void *, const Vector3i &), void *p_data) {
+		edit_hook = p_hook;
+		edit_hook_data = p_data;
+	}
+	// A chunk's densities as stored (loading or generating it if need be):
+	// CHUNK_POINTS of them, or nullptr when it is one value throughout
+	// (r_uniform; also beyond the y limits). Valid until the chunk is edited
+	// or unloaded.
+	const int8_t *chunk_densities(const Vector3i &p_chunk, int8_t &r_uniform) const;
+	// The highest anything solid can be generated in a chunk column (x and
+	// z wrapped chunk coordinates), edits aside: above it is open air.
+	float generated_column_top(int p_cx, int p_cz) const;
+	// Generated water (terrain worlds with water: Water's TAG_SEA): bodies
+	// filled to sea_level in what's open to the sky as generated. For its
+	// drawing far off (Water's GroundTops): the ground's height at a column
+	// as generated (the terraced height the density is made from), and how
+	// far the ground may rise above it or dip below it (overhangs, the
+	// blend between biomes), at most.
+	bool has_generated_water() const { return settings.world_type == WORLD_TERRAIN && settings.has_water(); }
+	float generated_ground_height(int p_x, int p_z) const;
+	float generated_ground_slack() const;
+	// A chunk's points as the generator makes them (as if never edited):
+	// into r_density (CHUNK_POINTS), or false with r_uniform if all alike.
+	// (Generating takes a millisecond or a few.)
+	bool generated_densities(const Vector3i &p_chunk, std::vector<int8_t> &r_density, int8_t &r_uniform) const;
+	// Whether chunk_densities() would have to load or generate it first.
+	bool chunk_needs_loading(const Vector3i &p_chunk) const {
+		const Chunk *chunk = chunk_at(p_chunk);
+		return chunk != nullptr && !chunk->loaded;
+	}
 	// The chunk a (possibly unwrapped) chunk coordinate refers to.
 	Vector3i wrap_chunk(const Vector3i &p_chunk) const;
 	bool chunk_in_world(const Vector3i &p_chunk) const;
@@ -1025,6 +1057,8 @@ private:
 	mutable std::vector<Chunk> chunks; // every chunk of the world (chunk_index()); loaded on demand
 	bool track_changes = false;
 	bool suppress_changes = false;
+	void (*edit_hook)(void *, const Vector3i &) = nullptr;
+	void *edit_hook_data = nullptr;
 	std::mutex updated_lock; // update_mips() runs on workers side by side
 	std::vector<Vector3i> updated_chunks;
 	std::unordered_map<Vector3i, ChangedChunk, Vector3iHash> changes; // see take_changes()

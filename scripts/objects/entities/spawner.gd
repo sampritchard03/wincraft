@@ -72,6 +72,7 @@ static func new_rule(p_kind: String) -> Dictionary:
 		"max_slope": 35.0,
 		"min_height": -2048.0,
 		"max_height": 2048.0,
+		"in_water": false,
 		"patchiness": 0.0,
 		"patch_size": 400.0,
 		"min_distance": 48.0,
@@ -346,8 +347,15 @@ func _find_spot(p_rule: Dictionary, p_centre: Vector3, p_scale: float):
 		var names := SculptTerrain.get_material_names()
 		if m < 0 or m >= names.size() or not blocks.has(names[m]):
 			return null
-	if placement == 0 and bool(terrain.material.get_shader_parameter("has_sea")) and ground.y < float(terrain.material.get_shader_parameter("sea_level")) + 0.5:
-		return null  # (under the sea)
+	# In water (a lake, an ocean, poured water): only what lives in it ("in_water": fish)
+	# comes there, and only there.
+	var wet := terrain.get_water_level(ground + Vector3.UP * 1.5) != -INF
+	if bool(p_rule.get("in_water", false)):
+		if not wet:
+			return null
+		return ground
+	if wet:
+		return null  # (under water)
 	var patchiness := float(p_rule.get("patchiness", 0.0))
 	if patchiness > 0.0:
 		var n := _patches(str(p_rule.get("kind", "")), float(p_rule.get("patch_size", 400.0)) * p_scale).get_noise_2d(ground.x, ground.z)

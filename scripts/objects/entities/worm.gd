@@ -7,12 +7,14 @@ extends "res://scripts/objects/entities/creature.gd"
 ## bearings, turns its head down and digs back in. Its head bites (survival).
 ## It passes through the ground without leaving a tunnel.
 ##
-## Only its head is a body (what's saved); its segments trail behind it,
-## each where the one before it was (SEGMENTS of them, drawn each as its
-## own mesh). Every segment can be hit (hit_spheres(): world.gd aims at
-## them as at bodies), and hurts the worm. It's moved by its script, not by
-## physics (frozen: the ground doesn't stop it); on land its segments fall
-## and lie on the ground, pulled after each other (a rope).
+## Only its head is a body (what's saved); its segments trail behind it
+## (SEGMENTS of them, drawn each as its own mesh). Every segment can be hit
+## (hit_spheres(): world.gd aims at them as at bodies), and hurts the worm,
+## and knocks that part of it. It's moved by its script, not by physics
+## (frozen: the ground doesn't stop it). In the ground each segment goes
+## where the one before it went; out of it the worm is a ragdoll, each
+## segment a weight of its own that falls, swings, lies on the ground and
+## floats in water, held to its neighbours, bent by its own muscles.
 ##
 ## Its look: placeholders made in code (placeholder_mesh.gd). A real one can
 ## be a .glb: its scene's model as the head, and a segment mesh (and a tail)
@@ -40,27 +42,52 @@ const Placeholder := preload("res://scripts/objects/entities/placeholder_mesh.gd
 @export var bite := 6.0
 const BITE_TIME := 0.8
 ## On land: how long it struggles (seconds, at random between), how often
-## its head thrashes (seconds) and how hard (player heights a second).
+## it thrashes (seconds) and how hard (player heights a second).
 const STRUGGLE_TIME := Vector2(2.5, 4.5)
 const THRASH_EVERY := Vector2(0.25, 0.6)
 const THRASH := 3.0
+## Out of the ground it's a ragdoll: its head and each segment a weight of
+## its own (the head heavier, the tail lighter), joined (a segment's gap
+## apart), stiff enough not to fold back on itself. Its muscles bend it in
+## a wave down its body (MUSCLE: player heights a second, a second; harder
+## while it struggles), the ground holds each up and drags on it (GRIP: of
+## its sideways speed, a second), the air on it (AIR_DRAG).
+const MUSCLE := 70.0
+const MUSCLE_STRUGGLE := 2.2
+const WAVE_SPEED := 9.0
+const WAVE_STEP := 0.85
+const STIFF := 1.55
+const GRIP := 7.0
+const AIR_DRAG := 0.25
+const SOLVE := 8
+const HEAD_WEIGHT := 1.6
+const TAIL_WEIGHT := 0.7
 
 ## Too much of it to pick up (carrying.gd).
 var uncarriable := true
 
 enum Move { DIG, AIR, STRUGGLE, BURROW }
 var move := Move.DIG
-var velocity := Vector3.ZERO
+var velocity := Vector3.ZERO  # (its head's, in the ground and going in)
 var trail: Array[Vector3] = []  # each segment's middle, nearest the head first
-var _trail_before: Array[Vector3] = []  # (on land: last frame's, for their swing)
 var _parts: Array[MeshInstance3D] = []
 var _wander := Vector3.DOWN
 var _wander_timer := 0.0
 var _bite_wait := 0.0
 var _struggle := 0.0
 var _thrash := 0.0
-var _ground_y: Array = []  # (on land: the ground under each segment, and the head's last)
 var _world: Node = null
+# The ragdoll (out of the ground): its points (0: the head, then the
+# segments), where each was a step before (their speed), how light each is
+# (1 / its weight), whether each is still in the ground (pulled along
+# through its hole), on the ground, and the ground's height under each
+# (looked at now and then).
+var _pts := PackedVector3Array()
+var _prev := PackedVector3Array()
+var _light := PackedFloat32Array()
+var _buried: Array[bool] = []
+var _touch: Array[bool] = []
+var _ground_y := PackedFloat32Array()
 
 
 func _ready() -> void:
@@ -136,7 +163,7 @@ func _physics_process(p_delta: float) -> void:
 		trail.clear()
 		for k in _parts.size():
 			trail.append(global_position + Vector3.UP * segment_radius * h * spacing * (k + 1))
-		_trail_before = trail.duplicate()
+		_lay_out()
 	_bite_wait -= p_delta
 	var head := global_position
 	var inside := _solid(head)
@@ -147,31 +174,34 @@ func _physics_process(p_delta: float) -> void:
 	match move:
 		Move.DIG:
 			if not inside:
-				move = Move.AIR  # (burst out)
+				_burst(p_delta)
 				_sound(head, true)
 			else:
 				_dig(p_delta, head, target, h)
-		Move.AIR:
-			velocity.y -= fall * h * p_delta
-			var next := head + velocity * p_delta
-			if _solid(next) and velocity.y < 0.0:
-				_land(head, h)
-			elif inside and velocity.y < 0.0:
-				_land(head, h)
-		Move.STRUGGLE:
-			_flop(p_delta, head, h)
+				global_position = head + velocity * p_delta
+				_follow_in_ground(h)
 		Move.BURROW:
-			# Its bearings got: head down, into the ground.
-			var down := (Vector3(velocity.x, 0.0, velocity.z).normalized() * 0.4 + Vector3.DOWN).normalized()
+			# Its bearings got: head down, into the ground (its body pulled
+			# in after it).
+			var forward := _pts[0] - _pts[1]
+			forward.y = 0.0
+			var down := (forward.normalized() * 0.4 + Vector3.DOWN).normalized()
 			velocity = velocity.lerp(down * dig_speed * h * 0.35, clampf(p_delta * 4.0, 0.0, 1.0))
-			if inside and _solid(head + Vector3.UP * segment_radius * h):
+			_pts[0] += velocity * p_delta
+			_prev[0] = _pts[0] - velocity * p_delta
+			if inside and _solid(_pts[0] + Vector3.UP * segment_radius * h):
 				move = Move.DIG
-	if move != Move.STRUGGLE:
-		global_position = head + velocity * p_delta
-	if velocity.length_squared() > 1e-4:
-		var v := velocity.normalized()
+	if move != Move.DIG:
+		_ragdoll(p_delta, h)
+		global_position = _pts[0]
+		for k in trail.size():
+			trail[k] = _pts[k + 1]
+	# Facing: where it digs in the ground, along its neck out of it.
+	var facing := velocity if move == Move.DIG else _pts[0] - _pts[1]
+	if facing.length_squared() > 1e-4:
+		var v := facing.normalized()
 		global_basis = Basis.looking_at(v, Vector3.UP if absf(v.y) < 0.98 else Vector3.RIGHT)
-	_follow(p_delta, h)
+	_pose_parts()
 	# Biting (survival).
 	if player != null and _world.survival and _world.health != null and _bite_wait <= 0.0:
 		var to: Vector3 = player.global_position + Vector3.UP * h * 0.5 - global_position
@@ -194,54 +224,222 @@ func _dig(p_delta: float, p_head: Vector3, p_target: Vector3, h: float) -> void:
 			_wander_timer = randf_range(2.0, 5.0)
 			_wander = Vector3(randf_range(-1, 1), randf_range(-0.6, 0.3), randf_range(-1, 1)).normalized()
 		want = _wander
+	# (not down out of the bottom of the world)
+	var bottom: float = -float(_world.terrain.world_height) * 0.5 if "world_height" in _world.terrain else -INF
+	if p_head.y < bottom + h * 6.0:
+		want = Vector3(want.x, absf(want.y) + 0.5, want.z).normalized()
+		_wander = want
 	var speed := dig_speed * h
 	var v_dir := velocity.normalized() if velocity.length_squared() > 1e-4 else want
 	var dir := v_dir.slerp(want, clampf(turn * p_delta, 0.0, 1.0))
 	velocity = dir * move_toward(velocity.length(), speed, speed * p_delta * 2.0)
 
 
+## In the ground each segment goes where the one before it went: a gap
+## behind it, pulled after it (through the ground as through water).
+func _follow_in_ground(h: float) -> void:
+	var gap := segment_radius * h * spacing
+	var before := global_position
+	for k in trail.size():
+		var d := trail[k] - before
+		if d.length() > gap:
+			trail[k] = before + d.normalized() * gap
+		before = trail[k]
+	_lay_out()
+
+
+## The ragdoll's points made from where it is (the head and trail), all
+## still (and the ones in the ground marked so).
+func _lay_out() -> void:
+	var n := trail.size() + 1
+	_pts.resize(n)
+	_prev.resize(n)
+	_light.resize(n)
+	_ground_y.resize(n)
+	_buried.resize(n)
+	_touch.resize(n)
+	_pts[0] = global_position
+	for k in trail.size():
+		_pts[k + 1] = trail[k]
+	for k in n:
+		_prev[k] = _pts[k]
+		# (the head heavy, the tail light, the body between)
+		var weight := HEAD_WEIGHT if k == 0 else lerpf(1.0, TAIL_WEIGHT, float(k - 1) / maxf(n - 2, 1))
+		_light[k] = 1.0 / weight
+		_ground_y[k] = -INF
+		_buried[k] = true
+		_touch[k] = false
+
+
+## Out of the ground: its head flies on as it was going; the rest is pulled
+## out of the hole after it.
+func _burst(p_delta: float) -> void:
+	move = Move.AIR
+	_lay_out()
+	for k in _pts.size():
+		_prev[k] = _pts[k] - velocity * p_delta
+	_buried[0] = false
+
+
 ## Coming down on the ground: its head thumps on it, and it's stranded.
-func _land(p_head: Vector3, h: float) -> void:
+func _land(h: float) -> void:
 	move = Move.STRUGGLE
 	_struggle = randf_range(STRUGGLE_TIME.x, STRUGGLE_TIME.y)
 	_thrash = 0.25
-	var g = _ground_under(p_head + Vector3.UP * h, h)
-	var r := segment_radius * h * 1.15
-	if g != null:
-		global_position = g + Vector3.UP * r
-	velocity = Vector3(velocity.x, 0.0, velocity.z) * 0.15 + Vector3.UP * h * 1.5  # (a bounce off the thump)
-	_trail_before = trail.duplicate()
-	_ground_y.clear()
-	for k in trail.size():
-		_ground_y.append(-INF)
-	_sound(global_position, false)
+	# (a bounce off the thump)
+	var v := (_pts[0] - _prev[0]) * Vector3(0.15, 0.0, 0.15) + Vector3.UP * h * 1.5 / Engine.physics_ticks_per_second
+	_prev[0] = _pts[0] - v
+	_sound(_pts[0], false)
 	# (the thump shakes it: you feel it near)
-	if _world.player != null and _world.player.global_position.distance_to(global_position) < h * 3.0 and _world.survival and _world.health != null:
-		_world.health.hurt(bite * 0.5, global_position, (_world.player.global_position - global_position).normalized() * h * 2.0, self)
+	if _world.player != null and _world.player.global_position.distance_to(_pts[0]) < h * 3.0 and _world.survival and _world.health != null:
+		_world.health.hurt(bite * 0.5, _pts[0], (_world.player.global_position - _pts[0]).normalized() * h * 2.0, self)
 
 
-## Stranded on land: its head falls and thrashes, now and then flung up and
-## sideways; once it's had its struggle, it burrows.
-func _flop(p_delta: float, p_head: Vector3, h: float) -> void:
-	var r := segment_radius * h * 1.15
+## A step of the ragdoll: each point moves on as it was going, falls,
+## floats in water, its muscles bend it; then held a gap from its
+## neighbours (the lighter moved more), kept from folding back on itself,
+## and kept out of the ground (dragging on it). Points still in the ground
+## are pulled through their hole after the one before (the head end out)
+## or, going in, pull the ones behind them in.
+func _ragdoll(p_delta: float, h: float) -> void:
+	var n := _pts.size()
+	var gap := segment_radius * h * spacing
+	var dt2 := p_delta * p_delta
+	var t := Time.get_ticks_msec() * 0.001
+	var gravity := fall * h
 	_struggle -= p_delta
 	_thrash -= p_delta
-	velocity.y -= fall * h * p_delta
-	var head := p_head + velocity * p_delta
-	var g = _ground_under(head, h)
-	if g != null and head.y < g.y + r:
-		head.y = g.y + r
-		velocity.y = maxf(velocity.y, 0.0)
-		velocity.x *= 0.85
-		velocity.z *= 0.85
-		if _thrash <= 0.0:
-			_thrash = randf_range(THRASH_EVERY.x, THRASH_EVERY.y)
-			var a := randf() * TAU
-			velocity += Vector3(cos(a) * THRASH, randf_range(0.6, 1.6) * THRASH * 0.6, sin(a) * THRASH) * h * 0.6
-	global_position = head
-	if _struggle <= 0.0 and (g == null or head.y < g.y + r * 1.2):
+	# Which points are in the ground: coming out, a point's out once it's
+	# clear of it (and stays out); going in, a point's in once it's in the
+	# ground behind one that is.
+	for k in n:
+		if move == Move.BURROW:
+			if not _buried[k] and (k == 0 or _buried[k - 1]) and _solid(_pts[k]):
+				_buried[k] = true
+		elif _buried[k] and not _solid(_pts[k]):
+			_buried[k] = false
+	# Muscles: a wave of bending down its body (each joint pushed one way,
+	# its neighbours the other: it bends itself, it isn't pushed).
+	var push := PackedVector3Array()
+	push.resize(n)
+	var strength := MUSCLE * h * (MUSCLE_STRUGGLE if move == Move.STRUGGLE else (0.15 if move == Move.AIR else 0.5))
+	for k in range(1, n - 1):
+		var along := _pts[k + 1] - _pts[k - 1]
+		var side := along.cross(Vector3.UP)
+		if side.length_squared() < 1e-6:
+			side = global_basis.x
+		side = side.normalized()
+		# (and now and then it arches up off the ground)
+		var lift := Vector3.UP * maxf(sin(t * 3.1 + k * 0.4), 0.0) * 0.35
+		var f := (side * sin(t * WAVE_SPEED - k * WAVE_STEP) + lift) * strength * (1.0 - 0.6 * float(k) / n)
+		push[k] += f
+		push[k - 1] -= f * 0.5
+		push[k + 1] -= f * 0.5
+	# Thrashing (on land): flung about now and then, the head most.
+	if move == Move.STRUGGLE and _thrash <= 0.0 and _touch.has(true):
+		_thrash = randf_range(THRASH_EVERY.x, THRASH_EVERY.y)
+		var at := 0 if randf() < 0.4 else randi_range(1, n - 1)
+		var a := randf() * TAU
+		var kick := Vector3(cos(a) * THRASH, randf_range(0.6, 1.6) * THRASH * 0.6, sin(a) * THRASH) * h * 0.6
+		for k in n:
+			var near := maxf(1.0 - absf(k - at) / 4.0, 0.0)
+			if near > 0.0 and not _buried[k]:
+				_prev[k] -= kick * near * _light[k] * p_delta
+	# Moving on, falling, floating.
+	for k in n:
+		if _buried[k]:
+			_prev[k] = _pts[k]  # (pulled along: its speed is what it's pulled this step)
+			continue
+		if k == 0 and move == Move.BURROW:
+			continue
+		var v := _pts[k] - _prev[k]
+		var r := _radius(k, h)
+		var soak := WaterFloat.submerged(_world, _pts[k], r)
+		v *= exp(-(AIR_DRAG + WaterFloat.DRAG * soak) * p_delta)
+		if _touch[k]:
+			# (dragging on the ground)
+			var slow := exp(-GRIP * p_delta)
+			v.x *= slow
+			v.z *= slow
+		_prev[k] = _pts[k]
+		_pts[k] += v + (Vector3.DOWN * gravity * (1.0 - WaterFloat.LIFT * soak) + push[k] * _light[k]) * dt2
+	# Held together.
+	for iteration in SOLVE:
+		for k in n - 1:
+			_hold(k, k + 1, gap, false)
+		for k in n - 2:
+			_hold(k, k + 2, gap * STIFF, true)
+	# Kept out of the ground.
+	for k in n:
+		_touch[k] = false
+		if _buried[k] or (k == 0 and move == Move.BURROW):
+			continue
+		# (going in: the one behind the hole goes in after it)
+		if move == Move.BURROW and k > 0 and _buried[k - 1]:
+			continue
+		var r := _radius(k, h)
+		if _ground_y[k] == -INF or Engine.get_physics_frames() % 3 == k % 3 or _solid(_pts[k]):
+			var g = _ground_under(_pts[k], h)
+			_ground_y[k] = g.y if g != null else -INF
+		if _ground_y[k] != -INF and _pts[k].y < _ground_y[k] + r:
+			_pts[k].y = _ground_y[k] + r
+			if _prev[k].y < _pts[k].y - gap:
+				_prev[k].y = _pts[k].y  # (no fling out of a step up)
+			_touch[k] = true
+	# Its head coming down on the ground: a thump.
+	if move == Move.AIR and _touch[0] and _pts[0].y - _prev[0].y <= 0.0:
+		_land(h)
+	if move == Move.STRUGGLE and _struggle <= 0.0 and _touch[0]:
 		move = Move.BURROW
-		_sound(head, true)
+		velocity = (_pts[0] - _prev[0]) / p_delta
+		_sound(_pts[0], true)
+
+
+## Points p_a and p_b held p_gap apart (or, p_at_least, no nearer): the
+## lighter moves more. One in the ground is pulled after the one before it
+## (coming out) or holds still (going in: it pulls the one behind).
+func _hold(p_a: int, p_b: int, p_gap: float, p_at_least: bool) -> void:
+	var d := _pts[p_b] - _pts[p_a]
+	var length := d.length()
+	if length < 1e-5 or (p_at_least and length >= p_gap):
+		return
+	var wa: float = _light[p_a]
+	var wb: float = _light[p_b]
+	var a_fixed := _buried[p_a] or (p_a == 0 and move == Move.BURROW)
+	var b_fixed := _buried[p_b]
+	# (what's in the ground follows the one before it; what's going in
+	# holds still, pulling what's behind it)
+	if b_fixed:
+		wa = 0.0
+		wb = 1.0
+	elif a_fixed:
+		wa = 0.0
+	if wa + wb <= 0.0:
+		return
+	var fix := d / length * (length - p_gap) / (wa + wb)
+	_pts[p_a] += fix * wa
+	_pts[p_b] -= fix * wb
+
+
+func _radius(p_k: int, h: float) -> float:
+	return segment_radius * h * (1.15 if p_k == 0 else (0.7 if p_k == _pts.size() - 1 else 1.0))
+
+
+## Hit: the part nearest where it was hit is knocked (the rest swings with it).
+func hurt(p_amount: float, p_push := Vector3.ZERO, p_by: Node3D = null) -> bool:
+	var dead := super(p_amount, Vector3.ZERO, p_by)
+	if move != Move.DIG and _pts.size() > 0 and p_push != Vector3.ZERO:
+		var at: Vector3 = _world.survival_target_point if _world != null and "survival_target_point" in _world else global_position
+		var best := 0
+		for k in _pts.size():
+			if _pts[k].distance_squared_to(at) < _pts[best].distance_squared_to(at):
+				best = k
+		var h := _player_height()
+		for k in _pts.size():
+			var near := maxf(1.0 - absf(k - best) / 3.0, 0.0)
+			if near > 0.0 and not _buried[k]:
+				_prev[k] -= p_push * h * 0.25 * near * _light[k] / Engine.physics_ticks_per_second
+	return dead
 
 
 func _sound(p_at: Vector3, p_digging: bool) -> void:
@@ -249,52 +447,9 @@ func _sound(p_at: Vector3, p_digging: bool) -> void:
 	Sounds.play_at(_world, Sounds.break_sound(block), p_at, 2.0, 0.7 if p_digging else 0.45)
 
 
-## Each segment where the one before it was (spacing apart, pulled after
-## it). On land they're a rope: they fall, swing, lie on the ground and
-## wriggle.
-func _follow(p_delta: float, h: float) -> void:
-	var gap := segment_radius * h * spacing
-	var on_land := move == Move.STRUGGLE or (move == Move.BURROW and not _solid(global_position))
-	if on_land:
-		var t := Time.get_ticks_msec() * 0.001
-		var side := global_basis.x
-		for k in trail.size():
-			var swing: Vector3 = (trail[k] - _trail_before[k]) * 0.92
-			_trail_before[k] = trail[k]
-			trail[k] += swing + Vector3.DOWN * fall * h * p_delta * p_delta
-			# (wriggling: a wave down its body, harder near the head)
-			trail[k] += side * sin(t * 9.0 - k * 0.7) * h * 1.2 * p_delta * (1.0 - float(k) / trail.size())
+## Its segments' meshes where they are, each facing the one before it.
+func _pose_parts() -> void:
 	var before := global_position
-	for iteration in (2 if on_land else 1):
-		before = global_position
-		for k in trail.size():
-			var d := trail[k] - before
-			if d.length() > gap or on_land:
-				trail[k] = before + d.normalized() * gap if d.length_squared() > 1e-6 else before + Vector3.UP * gap
-			before = trail[k]
-		if on_land:
-			# (stiff: it doesn't fold back on itself, it lies out along the ground)
-			for k in trail.size():
-				var back: Vector3 = global_position if k < 2 else trail[k - 2]
-				var off := trail[k] - back
-				off.y *= 0.3
-				if off.length() < gap * 1.7:
-					var away := off.normalized() if off.length_squared() > 1e-6 else -global_basis.z
-					trail[k] += away * (gap * 1.7 - off.length()) * 0.5
-	if on_land:
-		var r := segment_radius * h
-		for k in trail.size():
-			# (the ground under each: looked at now and then)
-			if _ground_y.size() != trail.size():
-				_ground_y.resize(trail.size())
-				_ground_y.fill(-INF)
-			if Engine.get_physics_frames() % 4 == k % 4 or _ground_y[k] == -INF:
-				var g = _ground_under(trail[k], h)
-				_ground_y[k] = g.y if g != null else -INF
-			# (not under the ground, unless it's going in there head first)
-			if _ground_y[k] != -INF and trail[k].y < _ground_y[k] + r and not (move == Move.BURROW and k < 3):
-				trail[k].y = _ground_y[k] + r
-	before = global_position
 	for k in trail.size():
 		var part := _parts[k]
 		var along := before - trail[k]

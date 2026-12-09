@@ -1961,6 +1961,31 @@ void VoxelWorld::column_info(int p_cx, int p_cz, ColumnInfo &r_info) const {
 	}
 }
 
+float VoxelWorld::generated_column_top(int p_cx, int p_cz) const {
+	if (settings.world_type != WORLD_TERRAIN || biomes_on()) {
+		return (float)y_max();
+	}
+	return cached_column_info(p_cx, p_cz).high + settings.overhang + settings.terrace_height + feature_reach + 2.0f;
+}
+
+float VoxelWorld::generated_ground_height(int p_x, int p_z) const {
+	const float x = (float)wrap_xz(p_x), z = (float)wrap_xz(p_z);
+	if (biomes_on()) {
+		float raw, terraced;
+		blended_heights(x, z, raw, terraced);
+		return terraced;
+	}
+	return terrace(terrain_raw_height(x, z));
+}
+
+float VoxelWorld::generated_ground_slack() const {
+	float overhang = settings.overhang;
+	for (int b = 1; b < biome_layout.count; b++) {
+		overhang = std::max(overhang, biome_world(b).settings.overhang);
+	}
+	return overhang + (biomes_on() ? 6.0f : 3.0f);
+}
+
 const VoxelWorld::ColumnInfo &VoxelWorld::cached_column_info(int p_cx, int p_cz) const {
 	const int key = p_cz * chunk_counts.x + p_cx;
 	auto it = column_cache.find(key);
@@ -2733,6 +2758,22 @@ void VoxelWorld::load_chunk(const Vector3i &p_chunk, Chunk &r_chunk) const {
 	note_loaded(p_chunk);
 }
 
+bool VoxelWorld::generated_densities(const Vector3i &p_chunk, std::vector<int8_t> &r_density, int8_t &r_uniform) const {
+	Chunk made;
+	if (settings.world_type == WORLD_TERRAIN && !biomes_on()) {
+		const Vector3i w = wrap_chunk(p_chunk);
+		generate_terrain_chunk(p_chunk, cached_column_info(w.x, w.z), made);
+	} else {
+		generated_chunk(p_chunk, nullptr, made);
+	}
+	if (made.uniform()) {
+		r_uniform = made.uniform_density;
+		return false;
+	}
+	r_density = std::move(made.full);
+	return true;
+}
+
 void VoxelWorld::note_loaded(const Vector3i &p_chunk) const {
 	std::lock_guard<std::mutex> lock(loaded_lock);
 	loaded_set.insert(wrap_chunk(p_chunk));
@@ -2993,6 +3034,21 @@ void VoxelWorld::edited_chunks_in(const Vector3i &p_min, const Vector3i &p_max, 
 	}
 }
 
+const int8_t *VoxelWorld::chunk_densities(const Vector3i &p_chunk, int8_t &r_uniform) const {
+	const Chunk *chunk = loaded_chunk(p_chunk);
+	if (chunk == nullptr) {
+		// Beyond the y limits: as point() continues the field there.
+		r_uniform = point(p_chunk.x * CHUNK, p_chunk.y * CHUNK + CHUNK / 2, p_chunk.z * CHUNK) > 0 ? DENSITY_LIMIT : -DENSITY_LIMIT;
+		return nullptr;
+	}
+	if (chunk->uniform()) {
+		r_uniform = chunk->uniform_density;
+		return nullptr;
+	}
+	r_uniform = 0;
+	return chunk->full.data();
+}
+
 int8_t VoxelWorld::point(int x, int y, int z) const {
 	const Vector3i c = chunk_of(x, y, z);
 	const Chunk *chunk = chunk_at(c);
@@ -3216,6 +3272,9 @@ VoxelWorld::ChunkData VoxelWorld::edit_chunk(const Vector3i &p_chunk) {
 	Chunk *chunk = const_cast<Chunk *>(loaded_chunk(p_chunk));
 	if (chunk == nullptr) {
 		return { nullptr, nullptr };
+	}
+	if (edit_hook != nullptr) {
+		edit_hook(edit_hook_data, p_chunk);
 	}
 	if (track_changes && !suppress_changes) {
 		const Vector3i key = wrap_chunk(p_chunk);

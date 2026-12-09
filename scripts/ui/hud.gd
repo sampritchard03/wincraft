@@ -524,6 +524,7 @@ const HELP := [
 	["Ctrl+P / Ctrl+O", "Export the selection or selected object (a density shape, or a .glb model for Blender) / import a shape or .glb model (Ctrl+Shift+O: import a shape to paste)"],
 	["World", ""],
 	["F / G / X", "Throw a ball / drop a creature / remove the one aimed at (Ctrl+Z brings it back)"],
+	["Water (9 twice)", "LMB pours water within the brush radius, RMB takes it away; it runs downhill, pools, spills over rims"],
 	["Shift+G", "Which creature G drops (frog, chiggin, doggle...)"],
 	["B", "Blocky mode (its size: N)"],
 	["J", "Shadows on / off (for painting)"],

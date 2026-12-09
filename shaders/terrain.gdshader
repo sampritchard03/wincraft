@@ -40,11 +40,21 @@ uniform vec3 horizon_color : source_color = vec3(0.78, 0.84, 0.9);
 // order), 16 texels per voxel. Set by world.gd.
 uniform sampler2DArray block_textures : source_color, filter_nearest_mipmap, repeat_enable;
 
-// The sea (terrain worlds): still water at sea_level wherever open air
-// there has nothing solid straight above it (so caves and overhangs stay
-// dry, while a pit dug below sea level in the open fills).
+// Generated water (terrain worlds with water): bodies of still water
+// filled to sea_level in what's open to the sky as generated, nothing
+// under the ground (caves and overhangs stay dry). Where the water
+// simulation tracks the chunks its tags say exactly (water_view()); else
+// generated_water() asks ground_tops (GroundTops, ground_tops.h): how low
+// and how high the generated ground's top can be in each CELL-voxel cell
+// round the view (x, y), and which cell a texel holds (z, w). Cells it
+// doesn't hold yet are dry.
 uniform bool has_sea = false;
 uniform float sea_level = 0.0;
+uniform bool ground_tops_on = false;
+uniform sampler2D ground_tops : filter_nearest, repeat_enable;
+uniform int ground_tops_size = 1;
+uniform float ground_tops_cell = 16.0;
+uniform int ground_tops_world = 1; // cells across the world
 uniform vec3 water_tint : source_color = vec3(0.24, 0.42, 0.86);
 // Light through water falls to 1/e over this many voxels: how far down the
 // sea floor shows, and how far you can see underwater.
@@ -402,9 +412,37 @@ bool open_sky(vec3 p) {
 	return true;
 }
 
-// Water at p (on or below sea level): open air with open sky above.
+// Generated water at p: air below sea_level with nothing generated over
+// it (see ground_tops). Between the lowest and highest the ground's top can
+// be in its cell, looked at straight up to the highest.
+bool generated_water(vec3 p) {
+	if (!has_sea || !ground_tops_on || p.y >= sea_level) {
+		return false;
+	}
+	ivec2 c = ivec2(floor(p.xz / ground_tops_cell));
+	c = ((c % ground_tops_world) + ground_tops_world) % ground_tops_world;
+	vec4 top = texelFetch(ground_tops, c % ground_tops_size, 0);
+	if (int(top.z + 0.5) != c.x || int(top.w + 0.5) != c.y) {
+		return false; // (not worked out yet)
+	}
+	if (p.y < top.x || density_only(p) >= 0.0) {
+		return false; // under the ground, or in it
+	}
+	if (p.y < top.y) {
+		float reach = top.y - p.y;
+		float step = max(1.0, reach / 24.0);
+		for (float t = step; t < reach + step; t += step) {
+			if (density_only(p + vec3(0.0, min(t, reach), 0.0)) > 0.0) {
+				return false; // (roofed over)
+			}
+		}
+	}
+	return true;
+}
+
+// Water at p (on or below sea level): generated water.
 bool in_sea(vec3 p) {
-	return density_only(p) < 0.0 && open_sky(p);
+	return generated_water(p);
 }
 
 // How much light gets through p_distance voxels of water, per colour: red
@@ -571,8 +609,8 @@ vec3 sea_view(vec3 ro, vec3 rd, float t_ground, vec3 ground_color, vec3 sun, flo
 	float scale;
 	float unused;
 	float d = density(q, scale, unused);
-	if (d >= 0.0 || !open_sky(q)) {
-		return ground_color; // the ground rises through sea level here, or the sea is roofed over
+	if (d >= 0.0 || !generated_water(q - vec3(0.0, 0.25, 0.0))) {
+		return ground_color; // the ground rises through sea level here, or no water's there
 	}
 	// How much water the ray crosses: as far as it goes to the ground below,
 	// and at least what the distance from q down to the nearest ground
@@ -587,6 +625,380 @@ vec3 sea_view(vec3 ro, vec3 rd, float t_ground, vec3 ground_color, vec3 sun, flo
 	float fresnel = 0.02 + 0.98 * pow(1.0 - abs(rd.y), 5.0);
 	r_t_seen = t_sea;
 	return mix(below, sky(reflect(rd, vec3(0.0, 1.0, 0.0)), sun), fresnel);
+}
+
+// --- Water (SculptTerrain's water simulation, gdextension/src/water.h) ---
+// Every point of the world has a tag: whose water it may hold. A 3D table
+// with an entry per 32^3 chunk of the whole world (wrapping in x and z like
+// the world): 0, untracked (the sea's open-sky rule above, as before); under
+// 256 one tag for all of the chunk; else 256 + a page of water_atlas, a
+// byte per point. Tags: 1 dry; 2 the sea; 3..127 a lake (its level in
+// water_levels); 128 and up flowing water, (tag - 128) / 126 of the point's
+// cube full from the bottom. A point is under water if it's air and below
+// its body's level.
+uniform bool water_on = false;
+// Debugging: paints cyan where the open-sky rule (the sea before the water
+// simulation) draws sea and the water doesn't.
+uniform bool water_debug = false;
+// (R16 float, whole numbers; R8: whole bytes. Read with texelFetch.)
+uniform sampler3D water_table : filter_nearest;
+uniform sampler3D water_atlas : filter_nearest;
+uniform ivec3 water_chunks = ivec3(1, 1, 1); // the table's size (x and z powers of 2)
+uniform int water_chunk_y0 = 0; // the chunk y of its first layer
+uniform int water_atlas_pages = 8; // pages per side of the atlas
+uniform float water_levels[128];
+// The lakes nearest the camera (Water::MAX_DRAWN_BODIES): their boxes (in
+// the camera's repeat of the world); lo.w the tag, hi.w the level.
+uniform int water_body_count = 0;
+uniform vec4 water_body_lo[16];
+uniform vec4 water_body_hi[16];
+// Boxes round the flowing water (Water::MAX_DRAWN_FLOWS).
+uniform int water_flow_count = 0;
+uniform vec4 water_flow_lo[8];
+uniform vec4 water_flow_hi[8];
+
+const uint TAG_UNTRACKED = 0u;
+const uint TAG_DRY = 1u;
+const uint TAG_SEA = 2u;
+const uint FLOW_BASE = 128u; // Water::FLOW_BASE
+const float FLOW_SCALE = 126.0; // Water::FLOW_SCALE
+
+uint water_tag_at(ivec3 v) {
+	ivec3 c = v >> 5;
+	c.y -= water_chunk_y0;
+	if (c.y < 0 || c.y >= water_chunks.y) {
+		return TAG_DRY;
+	}
+	c.x = c.x & (water_chunks.x - 1);
+	c.z = c.z & (water_chunks.z - 1);
+	uint e = uint(texelFetch(water_table, c, 0).r + 0.5);
+	if (e < 256u) {
+		return e;
+	}
+	int page = int(e) - 256;
+	int n = water_atlas_pages;
+	ivec3 o = ivec3(page % n, (page / n) % n, page / (n * n)) * 32;
+	return uint(texelFetch(water_atlas, o + (v & ivec3(31)), 0).r * 255.0 + 0.5);
+}
+
+uint water_tag(vec3 p) {
+	return water_tag_at(ivec3(floor(p + 0.5)));
+}
+
+float water_tag_level(uint t) {
+	if (t == TAG_SEA) {
+		return has_sea ? sea_level : -1e9;
+	}
+	if (t >= 3u && t < FLOW_BASE) {
+		return water_levels[int(t)];
+	}
+	return -1e9;
+}
+
+// The top of the water p is in (or -1e9: it isn't in water).
+float water_above(vec3 p) {
+	ivec3 v = ivec3(floor(p + 0.5));
+	uint t = water_tag_at(v);
+	if (t >= FLOW_BASE) {
+		float top = float(v.y) - 0.5 + float(t - FLOW_BASE) / FLOW_SCALE;
+		return p.y < top ? top : -1e9;
+	}
+	if (t == TAG_UNTRACKED) {
+		return has_sea && p.y < sea_level && in_sea(p) ? sea_level : -1e9;
+	}
+	float level = water_tag_level(t);
+	return p.y < level && density_only(p) < 0.0 ? level : -1e9;
+}
+
+// Whether a water surface at q (on body p_tag's level) is really there: q
+// is in its region (the sea, in untracked chunks: under open sky) and in air.
+bool water_surface_at(vec3 q, uint p_tag) {
+	uint t = water_tag(q - vec3(0.0, 0.25, 0.0));
+	if (p_tag == TAG_SEA && t == TAG_UNTRACKED) {
+		return generated_water(q - vec3(0.0, 0.25, 0.0));
+	}
+	return t == p_tag && density_only(q) < 0.0;
+}
+
+// Whether water t_w along the ray is in front of the ground the ray hit
+// (t_ground): as sea_view() tells shallow water from land in front of it.
+bool water_before_ground(vec3 ro, vec3 rd, float t_w, float t_ground) {
+	if (t_ground < 0.0 || t_ground > t_w) {
+		return true;
+	}
+	if (t_w - t_ground > 4.0 * HIT_LIMIT) {
+		return false;
+	}
+	for (int k = 1; k <= 3; k++) {
+		if (density_only(ro + rd * mix(t_ground, t_w, float(k) / 4.0)) > 0.0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Whether chunk c (of 32^3 points: point v's cube is v +- 0.5) has a page:
+// only those can hold flowing water.
+bool water_chunk_paged(ivec3 c) {
+	c.y -= water_chunk_y0;
+	if (c.y < 0 || c.y >= water_chunks.y) {
+		return false;
+	}
+	c.x = c.x & (water_chunks.x - 1);
+	c.z = c.z & (water_chunks.z - 1);
+	return texelFetch(water_table, c, 0).r > 255.5; // (entries of 256 and up)
+}
+
+// The top of flowing water at point v (tag t: its amount): that much water
+// over the ground in its cube (the ground runs between the points, not on
+// the cube's floor: else thin water would hide under the ground drawn), or
+// over the cube's floor with water or air below.
+float flow_top(ivec3 v, uint t) {
+	float a = float(t - FLOW_BASE) / FLOW_SCALE;
+	float floor_y = float(v.y) - 0.5;
+	float d_below = density_only(vec3(v) - vec3(0.0, 1.0, 0.0));
+	if (d_below > 0.0) {
+		float d_here = min(density_only(vec3(v)), -1e-3);
+		floor_y = max(floor_y, float(v.y) - 1.0 + d_below / (d_below - d_here));
+	}
+	return min(floor_y + a, float(v.y) + 0.5);
+}
+
+// The top of the water around flowing water at point v (whose top is
+// p_own): a neighbour's water top, its own height where it's solid (a wall
+// doesn't pull the surface), or the floor where it's dry (the water's edge).
+float flow_side_top(ivec3 n, float p_own) {
+	uint t = water_tag_at(n);
+	if (t >= FLOW_BASE) {
+		return flow_top(n, t);
+	}
+	float level = water_tag_level(t);
+	if (level > float(n.y) - 0.5) {
+		return min(level, float(n.y) + 0.5);
+	}
+	if (density_only(vec3(n)) > 0.0) {
+		return p_own;
+	}
+	return float(n.y) - 0.5;
+}
+
+// The nearest flowing water along the ray between t_a and t_b, point by
+// point: its distance (or -1) and the surface's normal. A point's water is
+// its cube up to a plane through its own height at the middle, sloped
+// towards its neighbours' (so streams and puddles look smooth, not stepped),
+// or the whole cube with water above it.
+const int FLOW_STEPS = 112; // (a chunk's worth of points, corner to corner)
+float flow_cells(vec3 ro, vec3 inv, ivec3 stp, float t_a, float t_b, out vec3 r_n) {
+	vec3 rd = 1.0 / inv;
+	vec3 delta = abs(inv);
+	ivec3 v = ivec3(floor(ro + (t_a + 1e-3) / inv + 0.5));
+	vec3 next = (vec3(v) + 0.5 * vec3(stp) - ro) * inv;
+	for (int i = 0; i < FLOW_STEPS; i++) {
+		uint t = water_tag_at(v);
+		if (t >= FLOW_BASE) {
+			float own = flow_top(v, t);
+			vec2 slope = vec2(0.0);
+			if (water_tag_at(v + ivec3(0, 1, 0)) >= FLOW_BASE) {
+				own = float(v.y) + 0.5; // (full: water above)
+			} else {
+				slope.x = flow_side_top(v + ivec3(1, 0, 0), own) - flow_side_top(v - ivec3(1, 0, 0), own);
+				slope.y = flow_side_top(v + ivec3(0, 0, 1), own) - flow_side_top(v - ivec3(0, 0, 1), own);
+				slope = clamp(slope * 0.5, vec2(-1.0), vec2(1.0));
+			}
+			vec3 ca = (vec3(v) - 0.5 - ro) * inv;
+			vec3 cb = (vec3(v) + 0.5 - ro) * inv;
+			vec3 cmin = min(ca, cb);
+			vec3 cmax = max(ca, cb);
+			float e0 = max(max(cmin.x, cmin.y), cmin.z);
+			float e1 = min(min(cmax.x, cmax.y), cmax.z);
+			// Below the plane y = own + slope . (xz - v.xz): dot(N, p) <= d.
+			vec3 pn = vec3(-slope.x, 1.0, -slope.y);
+			float d = own - slope.x * float(v.x) - slope.y * float(v.z);
+			float denom = dot(pn, rd);
+			float num = d - dot(pn, ro);
+			bool top_face = false;
+			if (abs(denom) < 1e-6) {
+				if (num < 0.0) {
+					e1 = -1.0;
+				}
+			} else if (denom < 0.0) {
+				float tp = num / denom;
+				if (tp >= e0) {
+					e0 = tp;
+					top_face = true;
+				}
+			} else {
+				e1 = min(e1, num / denom);
+			}
+			if (e0 <= e1 && e1 > 0.0) {
+				if (e0 > t_b) {
+					return -1.0;
+				}
+				if (top_face) {
+					r_n = normalize(pn);
+				} else if (cmin.x >= cmin.y && cmin.x >= cmin.z) {
+					r_n = vec3(-float(stp.x), 0.0, 0.0);
+				} else if (cmin.y >= cmin.z) {
+					r_n = vec3(0.0, -float(stp.y), 0.0);
+				} else {
+					r_n = vec3(0.0, 0.0, -float(stp.z));
+				}
+				if (!top_face && r_n.y == 0.0) {
+					// A cube's side: mostly the surface's way up, so a stream's
+					// steps don't glint like mirrors.
+					r_n = normalize(r_n * 0.4 + normalize(pn));
+				}
+				return max(e0, 0.0);
+			}
+		}
+		float tn = min(min(next.x, next.y), next.z);
+		if (tn > t_b) {
+			return -1.0;
+		}
+		if (next.x <= next.y && next.x <= next.z) {
+			v.x += stp.x;
+			next.x += delta.x;
+		} else if (next.y <= next.z) {
+			v.y += stp.y;
+			next.y += delta.y;
+		} else {
+			v.z += stp.z;
+			next.z += delta.z;
+		}
+	}
+	return -1.0;
+}
+
+// The nearest flowing water along the ray inside box [lo, hi], up to
+// t_max: its distance (or -1) and the face's normal. Steps chunk by chunk,
+// and point by point only through chunks with a page.
+const int FLOW_CHUNK_STEPS = 48;
+float flow_hit(vec3 ro, vec3 rd, vec3 lo, vec3 hi, float t_max, out vec3 r_n) {
+	r_n = vec3(0.0, 1.0, 0.0);
+	vec3 rs = vec3(abs(rd.x) < 1e-6 ? 1e-6 : rd.x, abs(rd.y) < 1e-6 ? 1e-6 : rd.y, abs(rd.z) < 1e-6 ? 1e-6 : rd.z);
+	vec3 inv = 1.0 / rs;
+	vec3 ta = (lo - ro) * inv;
+	vec3 tb = (hi - ro) * inv;
+	vec3 tmin = min(ta, tb);
+	vec3 tmax = max(ta, tb);
+	float t0 = max(max(max(tmin.x, tmin.y), tmin.z), 0.0);
+	float t1 = min(min(min(tmax.x, tmax.y), tmax.z), t_max);
+	if (t0 >= t1) {
+		return -1.0;
+	}
+	ivec3 stp = ivec3(sign(rs));
+	ivec3 c = ivec3(floor((ro + rs * (t0 + 1e-3) + 0.5) / 32.0));
+	vec3 cdelta = abs(inv) * 32.0;
+	vec3 cnext = (vec3(c * 32) - 0.5 + 32.0 * max(vec3(stp), vec3(0.0)) - ro) * inv;
+	float tc = t0;
+	for (int k = 0; k < FLOW_CHUNK_STEPS; k++) {
+		float tc_end = min(min(min(cnext.x, cnext.y), cnext.z), t1);
+		if (water_chunk_paged(c)) {
+			float t = flow_cells(ro, inv, stp, tc, tc_end, r_n);
+			if (t >= 0.0) {
+				return t;
+			}
+		}
+		if (tc_end >= t1) {
+			return -1.0;
+		}
+		tc = tc_end;
+		if (cnext.x <= cnext.y && cnext.x <= cnext.z) {
+			c.x += stp.x;
+			cnext.x += cdelta.x;
+		} else if (cnext.y <= cnext.z) {
+			c.y += stp.y;
+			cnext.y += cdelta.y;
+		} else {
+			c.z += stp.z;
+			cnext.z += cdelta.z;
+		}
+	}
+	return -1.0;
+}
+
+// sea_view() for the water simulation: the nearest surface of the sea, a
+// lake or flowing water in front of the ground, or the fog when under one.
+vec3 water_view(vec3 ro, vec3 rd, float t_ground, vec3 ground_color, vec3 sun, float cone, inout float r_t_seen) {
+	vec3 scatter = water_tint * (0.22 + 0.3 * max(sun.y, 0.0));
+	float above = water_above(ro);
+	if (above > -1e8) {
+		float t_surface = rd.y > 0.0 ? (above - ro.y) / rd.y : 1e6;
+		bool ground_first = t_ground >= 0.0 && t_ground <= t_surface;
+		r_t_seen = -1.0;
+		vec3 beyond = ground_first ? ground_color : scatter * 2.0;
+		return mix(scatter, beyond, water_transmission(ground_first ? t_ground : t_surface));
+	}
+	float t_end = t_ground >= 0.0 ? t_ground + 4.0 * HIT_LIMIT : view_distance();
+	float best = 1e9;
+	vec3 n = vec3(0.0, 1.0, 0.0);
+	bool flowing = false;
+	if (has_sea && rd.y < 0.0 && ro.y > sea_level) {
+		float t = (sea_level - ro.y) / rd.y;
+		if (water_debug && t < t_end) {
+			vec3 q = ro + rd * t;
+			bool old_rule = generated_water(q - vec3(0.0, 0.25, 0.0)) && water_before_ground(ro, rd, t, t_ground);
+			bool new_rule = water_surface_at(q, TAG_SEA) && water_before_ground(ro, rd, t, t_ground);
+			if (old_rule && !new_rule) {
+				return vec3(0.0, 1.0, 1.0);
+			}
+		}
+		if (t < t_end && water_surface_at(ro + rd * t, TAG_SEA) && water_before_ground(ro, rd, t, t_ground)) {
+			best = t;
+		}
+	}
+	for (int i = 0; i < water_body_count; i++) {
+		vec4 lo = water_body_lo[i];
+		vec4 hi = water_body_hi[i];
+		float level = hi.w;
+		if (rd.y >= 0.0 || ro.y <= level) {
+			continue;
+		}
+		float t = (level - ro.y) / rd.y;
+		if (t >= best || t >= t_end) {
+			continue;
+		}
+		vec3 q = ro + rd * t;
+		if (q.x < lo.x || q.z < lo.z || q.x > hi.x || q.z > hi.z) {
+			continue;
+		}
+		if (water_surface_at(q, uint(lo.w + 0.5)) && water_before_ground(ro, rd, t, t_ground)) {
+			best = t;
+		}
+	}
+	float t_flow_end = min(best, t_ground >= 0.0 ? t_ground + 0.25 : view_distance());
+	for (int i = 0; i < water_flow_count; i++) {
+		vec3 fn;
+		float t = flow_hit(ro, rd, water_flow_lo[i].xyz, water_flow_hi[i].xyz, t_flow_end, fn);
+		if (t >= 0.0 && t < best) {
+			best = t;
+			t_flow_end = t;
+			n = fn;
+			flowing = true;
+		}
+	}
+	if (best > 1e8) {
+		return ground_color;
+	}
+	vec3 q = ro + rd * best;
+	float scale;
+	float unused;
+	float d = density(q, scale, unused);
+	float through = t_ground < 0.0 ? 1e3 : max(t_ground - best, -d / max(-rd.y, 0.15));
+	if (flowing) {
+		through = max(through, 2.5); // (a stream's thin: still show it)
+	}
+	vec3 below = mix(scatter, ground_color, water_transmission(through));
+	if (n.y > 0.5) {
+		float lod = max(log2(cone * best * 16.0 / texture_size), 0.0);
+		float ripple = textureLod(water_texture, fract(q.xz / texture_size), lod).r;
+		below *= 0.7 + 0.7 * ripple;
+	} else {
+		below *= 0.85 + 0.3 * sun_color * max(dot(n, sun), 0.0);
+	}
+	float fresnel = 0.02 + 0.98 * pow(1.0 - abs(dot(rd, n)), 5.0);
+	r_t_seen = best;
+	return mix(below, sky(reflect(rd, n), sun), fresnel);
 }
 
 void vertex() {
@@ -764,7 +1176,9 @@ void fragment() {
 		vec4 clip = PROJECTION_MATRIX * VIEW_MATRIX * vec4(p, 1.0);
 		DEPTH = clip.z / clip.w;
 	}
-	if (has_sea) {
+	if (water_on) {
+		color = water_view(ro, rd, t, color, sun, cone, t_seen);
+	} else if (has_sea) {
 		color = sea_view(ro, rd, t, color, sun, cone, t_seen);
 	}
 	// Haze towards the sky behind, fully opaque at the view distance.

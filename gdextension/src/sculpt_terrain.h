@@ -5,6 +5,7 @@
 #include "clipmap.h"
 #include "density_shape.h"
 #include "voxel_world.h"
+#include "water.h"
 
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
@@ -360,6 +361,19 @@ public:
 	// the world (world.gd).
 	void shift_origin(const Vector3i &p_offset);
 
+	// Water (water.h): seas and lakes as bodies with a flat surface, and
+	// flowing water where it moves. pour_water() fills the air within
+	// p_radius of p_center with water (how many points); get_water_level()
+	// is the surface height of the water at a point (-inf where it's dry);
+	// get_water_stats() what the simulation holds and how long it took
+	// (the slowest since the last call).
+	// drain_water() takes it away again (lakes' water; the sea's is
+	// endless). p_amount: how much of a point each gets (or loses) at most.
+	int pour_water(const Vector3 &p_center, double p_radius, double p_amount = 1.0);
+	int drain_water(const Vector3 &p_center, double p_radius, double p_amount = 1.0);
+	double get_water_level(const Vector3 &p_position);
+	Dictionary get_water_stats();
+
 	// Physics (density_body.h): every DensityBody3D in the tree is stepped
 	// here once per physics frame, colliding through the density field
 	// (get_density() / get_normal()) and with each other. No meshes: a body's
@@ -534,7 +548,7 @@ private:
 			const std::vector<float> &before, std::vector<float> &after, std::vector<MaterialId> &materials_after) const;
 	int frames_since_unload = 0;
 	// See take_view_times(): per part, the slowest since the last take.
-	enum ViewPart { VIEW_FOLLOW, VIEW_UPLOAD, VIEW_LOAD, VIEW_UNLOAD, VIEW_BODIES, VIEW_SELECTION, VIEW_SAVE, VIEW_PART_COUNT };
+	enum ViewPart { VIEW_FOLLOW, VIEW_UPLOAD, VIEW_WATER, VIEW_LOAD, VIEW_UNLOAD, VIEW_BODIES, VIEW_SELECTION, VIEW_SAVE, VIEW_PART_COUNT };
 	double view_times[VIEW_PART_COUNT] = {};
 	int64_t layers_uploaded = 0;
 	// The upload's parts: this frame's (summed over levels), and the slowest
@@ -686,6 +700,11 @@ private:
 
 	VoxelWorld world;
 	bool opened = false;
+	Water water;
+	std::chrono::steady_clock::time_point water_clock = std::chrono::steady_clock::now();
+	static void water_edit_hook(void *p_self, const Vector3i &p_chunk) {
+		static_cast<SculptTerrain *>(p_self)->water.before_edit_chunk(p_chunk);
+	}
 	Clipmap clipmap;
 	// The clipmap's levels on the GPU (ClipGpu: a 3D texture each, changed
 	// blocks written by a compute shader).
@@ -789,7 +808,9 @@ private:
 		std::vector<std::pair<Vector3i, Vector3i>> boxes; // each dab's box, in order
 		PackedByteArray data;
 		bool arrived = false;
+		int waited = 0; // frames at the front of the queue without arriving
 	};
+	int64_t gpu_late_reads = 0; // (get_stats(): batches read back by waiting)
 	bool gpu_brushes = true;
 	bool gpu_generation = true;
 	int64_t gpu_dab_count = 0, cpu_dab_count = 0; // (get_stats())

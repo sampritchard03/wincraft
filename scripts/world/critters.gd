@@ -22,6 +22,11 @@ extends Node3D
 ##   starchildren  at night: little starmen, drifting slowly near the ground
 ##                 as fireflies do, glowing. Frogs catch them with their
 ##                 tongues (forg.gd: take_starchild()) and glow a while.
+##   fish          in water (the sea, lakes, poured water: SculptTerrain's
+##                 water), and only there: schools swimming as boids, as
+##                 birds fly, darting off from you. Left on land (the
+##                 water gone, or dropped there) a fish flops about, back
+##                 into water if it lands in some, else gone after a while.
 ##
 ## Their light (starmen, starchildren, and anything in the "glowing" group
 ## with a glow_light(): a glowing frog) goes to the terrain as its script
@@ -80,8 +85,21 @@ const STARCHILD_RANGE := 26.0
 const STARCHILD_SPEED := 0.5
 const STAR_COLOR := Color(1.0, 0.88, 0.55)
 
+# --- Fish ----------------------------------------------------------------------------
+## Speed (player heights a second), and darting off (as fast again); you
+## this near (player heights) and they dart. How far round you they're kept.
+const FISH_SPEED := 1.8
+const FISH_DART := 2.6
+const FISH_FLEE := 3.5
+const FISH_RANGE := 45.0
+## How far under the surface and over the bottom they keep (player heights).
+const FISH_KEEP := 0.1
+## Out of water this long (seconds) and a fish flops; flopping this long, gone.
+const FISH_DRY := 0.4
+const FISH_GASP := 12.0
+
 ## The kinds (creatures.gd KINDS' "scene" for each: "critter:" + kind).
-const KINDS := ["bird", "night_worm", "starman", "starchild"]
+const KINDS := ["bird", "night_worm", "starman", "starchild", "fish"]
 ## Kinds that can be picked up: kind -> its item's name (survival_tools.gd
 ## STACKING).
 const ITEMS := {"night_worm": "Night worm", "starchild": "Starchild"}
@@ -95,6 +113,8 @@ var flocks: Array = []  # {goal, timer, landing, id}
 var worms: Array = []  # {p, dir, segs, state ("rise", "out", "sink"), t, wig}
 var starmen: Array = []  # {p, v, trail, trail_t, goal, goal_t}
 var starchildren: Array = []  # {p, v, t, ground_t, ground_y, fade}
+var fish: Array = []  # {p, v, school, wig, state ("swim", "flop"), dry, t, turn}
+var schools: Array = []  # {id, goal, timer}
 
 var _bird_up: MultiMeshInstance3D
 var _bird_down: MultiMeshInstance3D
@@ -103,6 +123,9 @@ var _worm_mm: MultiMeshInstance3D
 var _starman_mm: MultiMeshInstance3D
 var _starchild_mm: MultiMeshInstance3D
 var _trails: MeshInstance3D
+var _fish_mm: MultiMeshInstance3D
+var _fish_flop_mm: MultiMeshInstance3D
+var _school_ids := 0
 var _flock_ids := 0
 var _spawn_t := 0.0
 var _player_was := Vector3.INF
@@ -123,6 +146,8 @@ func _ready() -> void:
 	_starman_mm.set_instance_shader_parameter("glow", Color(STAR_COLOR.r, STAR_COLOR.g, STAR_COLOR.b, 1.2))
 	_starchild_mm = _multimesh(_star_mesh(0.7, 4, 1.5, Color(1.0, 0.92, 0.6)), STARCHILDREN)
 	_starchild_mm.set_instance_shader_parameter("glow", Color(STAR_COLOR.r, STAR_COLOR.g, STAR_COLOR.b, 1.0))
+	_fish_mm = _multimesh(_fish_mesh(), 32)
+	_fish_flop_mm = _multimesh(_fish_mesh(), 8)
 	_trails = MeshInstance3D.new()
 	_trails.name = "Trails"
 	_trails.mesh = ImmediateMesh.new()
@@ -171,6 +196,21 @@ static func _bird_mesh(p_wings: float, p_folded := false) -> Mesh:
 	return Placeholder.finish(tool)
 
 
+static func _fish_mesh() -> Mesh:
+	var tool := Placeholder.begin()
+	var c := Color(0.56, 0.66, 0.74)
+	Placeholder.ball(tool, Vector3(0, 0, -0.35), 0.42, c.lightened(0.1), 0.0, 0, 6, 8)
+	Placeholder.ball(tool, Vector3(0, 0, 0.15), 0.36, c, 0.0, 0, 6, 8)
+	Placeholder.ball(tool, Vector3(0, 0, 0.55), 0.22, c.darkened(0.15), 0.0, 0, 5, 8)
+	# (its tail fin, a fin on its back, its eyes)
+	Placeholder.spike(tool, Vector3(0, 0, 0.7), Vector3(0, 0.5, 1.2), 0.14, c.darkened(0.35))
+	Placeholder.spike(tool, Vector3(0, 0, 0.7), Vector3(0, -0.5, 1.2), 0.14, c.darkened(0.35))
+	Placeholder.spike(tool, Vector3(0, 0.3, -0.25), Vector3(0, 0.62, 0.25), 0.1, c.darkened(0.3))
+	for side in [-1.0, 1.0]:
+		Placeholder.ball(tool, Vector3(side * 0.3, 0.1, -0.58), 0.08, Color(0.05, 0.05, 0.06), 0.0, 0, 4, 6)
+	return Placeholder.finish(tool)
+
+
 static func _ball_mesh(p_radius: float, p_color: Color) -> Mesh:
 	var tool := Placeholder.begin()
 	Placeholder.ball(tool, Vector3.ZERO, p_radius, p_color, 0.0, 0, 5, 8)
@@ -216,6 +256,7 @@ func _physics_process(p_delta: float) -> void:
 	_worms_step(p_delta, me, h)
 	_starmen_step(p_delta, me, h)
 	_starchildren_step(p_delta, me, h)
+	_fish_step(p_delta, me, h)
 
 
 func _process(_delta: float) -> void:
@@ -225,6 +266,7 @@ func _process(_delta: float) -> void:
 	_draw_birds(h)
 	_draw_worms(h)
 	_draw_stars(h)
+	_draw_fish(h)
 	_send_lights(h)
 
 
@@ -265,6 +307,8 @@ func _list(p_kind: String) -> Array:
 			return starmen
 		"starchild":
 			return starchildren
+		"fish":
+			return fish
 	return []
 
 
@@ -289,6 +333,8 @@ func spawn_kind(p_kind: String, p_at: Vector3, p_count := 1, p_placed := false) 
 				var p: Vector3 = p_at + Vector3.UP * h * (3.0 if p_placed else randf_range(10.0, 25.0)) + Vector3(randf_range(-2, 2), 0, randf_range(-2, 2)) * h
 				starmen.append({"p": p, "v": Vector3(randf_range(-1, 1), 0, randf_range(-1, 1)).normalized() * STARMAN_SPEED * h * 0.5,
 						"trail": [], "trail_t": 0.0, "goal": p, "goal_t": 0.0, "until": until})
+		"fish":
+			_new_school(p_at, h, p_count, until)
 		"starchild":
 			for k in p_count:
 				var p: Vector3 = p_at + Vector3.UP * h * randf_range(0.4, 1.5) + (Vector3(randf_range(-1, 1), 0, randf_range(-1, 1)) * h * 1.5 if k > 0 else Vector3.ZERO)
@@ -816,6 +862,222 @@ func _send_lights(h: float) -> void:
 
 
 var _sent_none := false
+
+
+# --- Fish ----------------------------------------------------------------------------
+
+## The water's surface over p_at, where it's water there (-INF: not).
+func _water(p_at: Vector3) -> float:
+	return world.terrain.get_water_level(p_at)
+
+
+## Whether p_at is in water, p_keep under its surface.
+func _in_water(p_at: Vector3, p_keep: float) -> bool:
+	var top := _water(p_at)
+	return top != -INF and p_at.y < top - p_keep
+
+
+## A school of p_count at p_spot (the bottom under water, or wherever
+## they're dropped: on land, flopping).
+func _new_school(p_spot: Vector3, h: float, p_count: int, p_until := 0.0) -> void:
+	_school_ids += 1
+	var school := {"id": _school_ids, "goal": p_spot, "timer": 0.0}
+	var top := _water(p_spot + Vector3.UP * h * 0.3)
+	var depth := top - p_spot.y if top != -INF else 0.0
+	school.goal = p_spot + Vector3.UP * depth * 0.5
+	schools.append(school)
+	for k in p_count:
+		var p: Vector3 = school.goal + Vector3(randf_range(-1, 1), 0, randf_range(-1, 1)) * h * 0.8
+		p.y = p_spot.y + depth * randf_range(0.25, 0.75) if depth > 0.0 else p_spot.y + h * 0.3
+		if not _in_water(p, 0.0):
+			p = school.goal
+		var dry := not _in_water(p, 0.0)
+		fish.append({"p": p, "v": Vector3(randf_range(-1, 1), 0, randf_range(-1, 1)).normalized() * FISH_SPEED * h * 0.5,
+				"school": school.id, "wig": randf() * TAU, "state": "flop" if dry else "swim", "dry": 0.0, "t": 0.0,
+				"turn": 1.0 if randf() < 0.5 else -1.0, "until": p_until, "hop": 0.0})
+
+
+func _school(p_id: int) -> Dictionary:
+	for f in schools:
+		if f.id == p_id:
+			return f
+	return {}
+
+
+func _fish_step(p_delta: float, p_me: Vector3, h: float) -> void:
+	if fish.is_empty():
+		schools.clear()
+		return
+	var gone := _gone_past("fish", FISH_RANGE * h * 1.3)
+	# The schools: somewhere new now and then (in the water).
+	for f in schools.duplicate():
+		var members := fish.filter(func(o): return o.school == f.id and o.state == "swim")
+		if members.is_empty():
+			if not fish.any(func(o): return o.school == f.id):
+				schools.erase(f)
+			continue
+		var center := Vector3.ZERO
+		for o in members:
+			center += o.p
+		center /= members.size()
+		f.timer -= p_delta
+		if f.timer <= 0.0 or center.distance_to(f.goal) < h * 1.5:
+			f.timer = randf_range(4.0, 10.0)
+			for k in 6:
+				var a := randf() * TAU
+				var goal := center + Vector3(cos(a), 0, sin(a)) * h * randf_range(3.0, 10.0) + Vector3.UP * h * randf_range(-1.5, 1.5)
+				if _in_water(goal, FISH_KEEP * h) and not _solid(goal - Vector3.UP * FISH_KEEP * h):
+					f.goal = goal
+					break
+	for o in fish.duplicate():
+		if _flat(o.p - p_me) > gone:
+			fish.erase(o)
+			continue
+		var speed: float = o.v.length()
+		o.wig += p_delta * (4.0 + speed / h * 5.0)
+		if o.state == "swim":
+			_swim_fish(o, p_delta, p_me, h)
+			o.dry = 0.0 if _in_water(o.p, 0.0) else o.dry + p_delta
+			if o.dry > FISH_DRY:
+				o.state = "flop"
+				o.t = 0.0
+		else:
+			_flop_fish(o, p_delta, h)
+			if o.t > FISH_GASP:
+				fish.erase(o)
+
+
+## A swimming fish: with its school (apart, alike, together), towards its
+## goal, away from you if you're near, kept in the water (under the
+## surface, off the bottom, away from the banks).
+func _swim_fish(o: Dictionary, p_delta: float, p_me: Vector3, h: float) -> void:
+	var f := _school(o.school)
+	var goal: Vector3 = f.get("goal", o.p)
+	var apart := Vector3.ZERO
+	var align := Vector3.ZERO
+	var together := Vector3.ZERO
+	var n := 0
+	for m in fish:
+		if m == o or m.school != o.school or m.state != "swim":
+			continue
+		var d: Vector3 = o.p - m.p
+		var dl := d.length()
+		if dl < h * 2.5:
+			n += 1
+			align += m.v
+			together += m.p
+			if dl < h * 0.5 and dl > 1e-3:
+				apart += d / (dl * dl) * h
+	var steer := Vector3.ZERO
+	if n > 0:
+		steer += (align / n - o.v) * 0.8
+		steer += (together / n - o.p) * 0.6
+		steer += apart * FISH_SPEED * 1.5
+	steer += (goal - o.p).normalized() * FISH_SPEED * h * 0.5
+	var cap := FISH_SPEED * h
+	var from_me: Vector3 = o.p - (p_me + Vector3.UP * h * 0.5)
+	if from_me.length() < FISH_FLEE * h:
+		# (you near: darting off)
+		steer += from_me.normalized() * FISH_SPEED * h * 6.0
+		cap *= FISH_DART
+	# Kept in the water: what's ahead looked at.
+	var ahead: Vector3 = o.p + o.v.normalized() * h * 0.4 if o.v.length_squared() > 1e-4 else o.p
+	var keep := FISH_KEEP * h
+	var top := _water(o.p)
+	if top != -INF and ahead.y > top - keep:
+		steer += Vector3.DOWN * FISH_SPEED * h * 4.0  # (not out over the surface)
+	# (off the bottom: up, harder the nearer)
+	for k in 3:
+		if _solid(o.p - Vector3.UP * keep * (k + 1)):
+			steer += Vector3.UP * FISH_SPEED * h * (6.0 - k * 1.5)
+			break
+	var flat_v := Vector3(o.v.x, 0.0, o.v.z)
+	var level_ahead: Vector3 = o.p + (flat_v.normalized() * h * 0.4 if flat_v.length_squared() > 1e-4 else Vector3.ZERO)
+	if top != -INF:
+		level_ahead.y = minf(level_ahead.y, top - keep)  # (the surface isn't a bank)
+	if not _in_water(level_ahead, 0.0) or _solid(level_ahead):
+		# (a bank ahead: turning away along it)
+		steer += flat_v.cross(Vector3.UP).normalized() * o.turn * FISH_SPEED * h * 5.0 - flat_v * 2.0
+	elif not _in_water(ahead, keep * 0.5) or _solid(ahead):
+		# (the bottom or the surface ahead: level out)
+		steer += Vector3(0.0, -o.v.y * 3.0, 0.0)
+	o.v += steer * p_delta
+	speed_limit(o, cap, FISH_SPEED * h * 0.3)
+	var next: Vector3 = o.p + o.v * p_delta
+	if _in_water(next, 0.0) and not _solid(next):
+		o.p = next
+		return
+	# (it can't go there: along, level, if it can; else turned round)
+	var along: Vector3 = o.p + Vector3(o.v.x, 0.0, o.v.z) * p_delta
+	if _in_water(along, 0.0) and not _solid(along):
+		o.p = along
+		o.v.y = -o.v.y * 0.3  # (off the surface or the bottom)
+	else:
+		o.v = -o.v * 0.4
+		o.turn = -o.turn
+
+
+## Its speed between p_least and p_most.
+static func speed_limit(o: Dictionary, p_most: float, p_least: float) -> void:
+	var speed: float = o.v.length()
+	if speed > p_most:
+		o.v *= p_most / speed
+	elif speed < p_least:
+		o.v = o.v.normalized() * p_least if speed > 1e-3 else Vector3.FORWARD * p_least
+
+
+## A fish out of water: falling, flopping about on the ground; into water,
+## it swims again.
+func _flop_fish(o: Dictionary, p_delta: float, h: float) -> void:
+	o.t += p_delta
+	var gravity: float = world.gravity if "gravity" in world else 120.0
+	o.v.y -= gravity * p_delta
+	var next: Vector3 = o.p + o.v * p_delta
+	if _in_water(next, 0.0):
+		o.p = next
+		o.v *= 0.3
+		o.state = "swim"
+		o.dry = 0.0
+		return
+	var g = _ground(next, h * 0.5, h * 2.0)
+	var lie := h * 0.06
+	if g != null and next.y <= g.y + lie:
+		next.y = g.y + lie
+		o.v = Vector3.ZERO
+		o.hop -= p_delta
+		if o.hop <= 0.0:
+			# (a flop: a little hop, any way)
+			o.hop = randf_range(0.25, 0.8)
+			var a := randf() * TAU
+			o.v = Vector3(cos(a), 0, sin(a)) * h * randf_range(0.3, 1.0) + Vector3.UP * h * randf_range(1.0, 2.2)
+	elif _solid(next):
+		next = o.p
+		o.v = Vector3(0, minf(o.v.y, 0.0), 0)
+	o.p = next
+
+
+func _draw_fish(h: float) -> void:
+	var swimming := []
+	var flopping := []
+	var size := h / MADE_FOR * 1.4
+	for o in fish:
+		var v: Vector3 = o.v
+		var basis: Basis
+		if o.state == "swim":
+			var look := v.normalized() if v.length_squared() > 1e-4 else Vector3.FORWARD
+			look.y *= 0.5
+			basis = Basis.looking_at(look.normalized(), Vector3.UP)
+			# (swimming: its body wags)
+			basis = basis * Basis(Vector3.UP, sin(o.wig) * 0.3)
+			swimming.append(Transform3D(basis.scaled(Vector3.ONE * size), o.p))
+		else:
+			# (on its side, curling)
+			var flat := Vector3(v.x, 0, v.z)
+			basis = Basis.looking_at(flat.normalized() if flat.length_squared() > 1e-4 else Vector3.FORWARD, Vector3.UP)
+			basis = basis * Basis(Vector3.FORWARD, PI * 0.5) * Basis(Vector3.RIGHT, sin(o.t * 14.0) * 0.4)
+			flopping.append(Transform3D(basis.scaled(Vector3.ONE * size), o.p + Vector3.UP * size * 0.3))
+	_fill(_fish_mm, swimming)
+	_fill(_fish_flop_mm, flopping)
 
 
 static func _flat(v: Vector3) -> float:

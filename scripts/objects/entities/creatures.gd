@@ -49,6 +49,9 @@ const KINDS := [
 	{"name": "Starchild", "scene": "critter:starchild",
 		"spawn": {"max_nearby": 22, "rate": 120.0, "group_min": 2, "group_max": 5, "time": 2, "spawns_on": [],
 			"min_distance": 64.0, "max_distance": 330.0, "despawn_distance": 540.0}},
+	{"name": "Fish", "scene": "critter:fish",
+		"spawn": {"max_nearby": 20, "rate": 30.0, "group_min": 3, "group_max": 8, "spawns_on": [], "in_water": true,
+			"min_distance": 48.0, "max_distance": 420.0, "despawn_distance": 700.0}},
 ]
 
 
