@@ -60,6 +60,9 @@ struct GpuSettings {
 	int32_t so[4]; // on: monoliths, maze, pits; their block (-1: the rock)
 	float rl[4]; // rooms: the top level's floor, the gap between levels, their height, walls
 	int32_t rm[4]; // rooms: levels (0: none), floor, wall, ceiling blocks (floor -1: the ground's)
+	int32_t oc[4]; // ores (coal, iron, gold): chance a cell (of 256), -
+	int32_t ocl[4]; // their cells' sides, -
+	float os[4]; // their lumps' radii, -
 	// tiled_fbm(): continent, hills, mountains, ridge, warp, clouds, -, -
 	int32_t fbm_repeats[8];
 	int32_t fbm_octaves[8];
@@ -126,6 +129,8 @@ struct Biome {
 	ivec4 so;
 	vec4 rl;
 	ivec4 rm;
+	ivec4 oc, ocl;
+	vec4 os;
 	int fbm_repeats[8];
 	int fbm_octaves[8];
 	float fbm_k[8];
@@ -173,7 +178,7 @@ layout(push_constant, std430) uniform Params {
 } p;
 
 const float DENSITY_CLAMP = 127.0 / 16.0;
-const uint MAT_GRASS = 0u, MAT_DIRT = 1u, MAT_STONE = 2u, MAT_SAND = 3u, MAT_COAL_ORE = 20u, MATERIAL_COUNT = 24u;
+const uint MAT_GRASS = 0u, MAT_DIRT = 1u, MAT_STONE = 2u, MAT_SAND = 3u, MAT_COAL = 20u, MATERIAL_COUNT = 24u;
 const int PERLIN = 512, CAVES = 1024;
 // voxel_world.cpp's terrain constants.
 // (The rest are per world: the settings.)
@@ -1284,32 +1289,34 @@ uint add_ores(int x, int y, int z, uint m) {
 	if (S.sn.w == 0 || m != MAT_STONE) {
 		return m;
 	}
-	const int ORE_CELL[3] = int[3](12, 16, 22);
-	const uint ORE_CHANCE[3] = uint[3](150u, 120u, 90u);
-	const float ORE_RADIUS[3] = float[3](2.4, 2.4, 2.0);
 	uint seed = uint(S.sn.z);
 	int ux = x + (1 << 20), uy = y + (1 << 20), uz = z + (1 << 20);
 	for (int k = 0; k < 3; k++) {
-		int C = ORE_CELL[k];
+		int C = S.ocl[k];
 		int cx = ux / C, cy = uy / C, cz = uz / C;
 		uint h = ore_hash(uint(cx), uint(cy), uint(cz), seed * 3u + uint(k));
-		if ((h & 255u) >= ORE_CHANCE[k]) {
+		if ((h & 255u) >= uint(S.oc[k])) {
 			continue;
 		}
 		uint h2 = ore_hash(h, 0x51u, uint(k), seed);
-		float r = ORE_RADIUS[k];
-		float room = float(C) - 4.0 * r;
-		float ax = 2.0 * r + room * float((h >> 8u) & 63u) / 63.0;
-		float ay = 2.0 * r + room * float((h >> 14u) & 63u) / 63.0;
-		float az = 2.0 * r + room * float((h >> 20u) & 63u) / 63.0;
-		float bx = ax + r * (float(h2 & 63u) / 31.5 - 1.0);
-		float by = ay + r * (float((h2 >> 6u) & 63u) / 31.5 - 1.0);
-		float bz = az + r * (float((h2 >> 12u) & 63u) / 31.5 - 1.0);
+		float r = S.os[k];
+		float room = float(C) - 6.0 * r;
+		float spread = 1.8 * r;
+		float ax = 3.0 * r + room * float((h >> 8u) & 63u) / 63.0;
+		float ay = 3.0 * r + room * float((h >> 14u) & 63u) / 63.0;
+		float az = 3.0 * r + room * float((h >> 20u) & 63u) / 63.0;
+		float bx = ax + spread * (float(h2 & 63u) / 31.5 - 1.0);
+		float by = ay + spread * (float((h2 >> 6u) & 63u) / 31.5 - 1.0);
+		float bz = az + spread * (float((h2 >> 12u) & 63u) / 31.5 - 1.0);
+		float qx = ax + spread * (float((h2 >> 18u) & 63u) / 31.5 - 1.0);
+		float qy = ay + spread * (float((h2 >> 24u) & 63u) / 31.5 - 1.0);
+		float qz = az + spread * (float((h >> 26u) & 63u) / 31.5 - 1.0);
 		float lx = float(ux - cx * C), ly = float(uy - cy * C), lz = float(uz - cz * C);
 		float da = (lx - ax) * (lx - ax) + (ly - ay) * (ly - ay) + (lz - az) * (lz - az);
 		float db = (lx - bx) * (lx - bx) + (ly - by) * (ly - by) + (lz - bz) * (lz - bz);
-		if (da < r * r || db < r * r * 0.7) {
-			return MAT_COAL_ORE + uint(k);
+		float dq = (lx - qx) * (lx - qx) + (ly - qy) * (ly - qy) + (lz - qz) * (lz - qz);
+		if (da < r * r || db < r * r * 0.7 || dq < r * r * 0.5) {
+			return MAT_COAL + uint(k);
 		}
 	}
 	return m;
@@ -1634,6 +1641,13 @@ bool ClipGpu::prepare_generation() {
 		gs.sn[1] = st.cloud_block_on ? st.cloud_material : -1;
 		gs.sn[2] = (int32_t)(uint32_t)st.seed;
 		gs.sn[3] = st.ores_on;
+		for (int k = 0; k < 3; k++) {
+			uint32_t chance;
+			st.ore_numbers(k, chance, gs.ocl[k], gs.os[k]);
+			gs.oc[k] = (int32_t)chance;
+		}
+		gs.oc[3] = gs.ocl[3] = 0;
+		gs.os[3] = 0.0f;
 		if (!st.clouds_on()) {
 			gs.sn[1] = -1;
 		}

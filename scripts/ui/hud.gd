@@ -178,11 +178,11 @@ func _refresh_hotbar() -> void:
 			icon.self_modulate = Color.WHITE
 		else:
 			icon.texture = null
-		(shown.count as Label).text = str(slot.count) if slot.has("count") else ""
+		(shown.count as Label).text = Inventory.amount_text(slot)
 		var lit := i == inventory.selected
 		(shown.panel as Control).modulate = Color.WHITE if lit else Color(1, 1, 1, 0.6)
 		(shown.panel as Control).scale = Vector2.ONE * (1.12 if lit else 1.0)
-	dig_size_label.text = "Size %.1f" % world.survival_dig_radius()
+	dig_size_label.text = ("Size %d of %d" % [int(world.brick_unit()), int(world.survival_tool().unit)]) if world.survival_tool().has("unit") else "Size %.1f" % world.survival_dig_radius()
 	var brush_in_hand := str(world.survival_tool().get("left", "")) == "paint"
 	var paint: int = world.survival_build_material() if brush_in_hand else -1
 	paint_swatch.visible = brush_in_hand

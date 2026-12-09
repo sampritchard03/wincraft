@@ -20,7 +20,6 @@ extends RefCounted
 const SHAPES := {
 	"brick": {"size": Vector3(2, 1, 1), "boxes": [[Vector3(0, 0, 0), Vector3(2, 1, 1)]]},
 	"block": {"size": Vector3(2, 2, 2), "boxes": [[Vector3(0, 0, 0), Vector3(2, 2, 2)]]},
-	"stair": {"size": Vector3(2, 2, 2), "boxes": [[Vector3(0, 0, 0), Vector3(2, 1, 2)], [Vector3(0, 1, 1), Vector3(2, 2, 2)]]},
 }
 const PRIMITIVE_CUBE := 0  # (SculptTerrain stamp_primitive()'s kinds)
 
@@ -68,6 +67,26 @@ static func place(p_shape: String, p_hit: Vector3, p_normal: Vector3, p_look: Ve
 		boxes.append([Transform3D(basis, center + basis * box_middle), to - from])
 		volume += (to - from).x * (to - from).y * (to - from).z
 	return {"basis": basis, "center": center, "boxes": boxes, "bounds": AABB(low, extent), "volume": volume}
+
+
+## Where a chisel (survival_tools.gd "chisel") cuts, at a hit on the ground
+## p_hit facing p_normal, on a grid of p_unit voxels (the bricks'): the
+## cube a unit across of the grid just in from the face. As place()'s.
+static func cut(p_hit: Vector3, p_normal: Vector3, p_unit: float) -> Dictionary:
+	var inside := p_hit - p_normal.normalized() * minf(p_unit * 0.5, 1.0)
+	var low := (inside / p_unit).floor() * p_unit
+	var size := Vector3.ONE * p_unit
+	var center := low + size * 0.5
+	return {"basis": Basis(), "center": center, "boxes": [[Transform3D(Basis(), center), size]],
+			"bounds": AABB(low, size), "volume": p_unit * p_unit * p_unit, "cut": true}
+
+
+## Cuts it out (one undo step).
+static func carve(p_terrain: SculptTerrain, p_placed: Dictionary) -> void:
+	p_terrain.begin_stroke()
+	for b: Array in p_placed.boxes:
+		p_terrain.stamp_primitive(PRIMITIVE_CUBE, b[0], b[1], 0.0, -1, true)
+	p_terrain.end_stroke()
 
 
 ## Lays it (one undo step).

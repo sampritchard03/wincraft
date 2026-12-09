@@ -33,10 +33,25 @@ extends Node3D
 ## lights (SculptTerrain.set_script_lights()): it lights the ground, the
 ## bodies, and a frez's sense of light (frez.gd) as star does.
 ##
-## Their looks are placeholders made in code (placeholder_mesh.gd); a real
-## one is a mesh in place of the one made here (each kind's MESH_* below).
+## Their looks are placeholders made in code (placeholder_mesh.gd), unless
+## there's a model for one (MODELS: a .glb there is used in its place).
 
 const Placeholder := preload("res://scripts/objects/entities/placeholder_mesh.gd")
+const ChainBody := preload("res://scripts/objects/entities/chain_body.gd")
+## Models in place of the placeholders, used if the file's there. Colours
+## as an entity's (vertex colours: entity.gdshader), facing -z, upright;
+## each is fitted to its placeholder's size (its longest side) and middle.
+## A bird: its wings up (and gliding); "bird_down" (its wings down) and
+## "bird_sit" (sitting, wings folded) if they're there, else "bird" for
+## those too. A fish: one mesh. A night worm: rigged, one mesh for all of it
+## (chain_body.gd: a chain of bones from its head, the root, to its tail).
+const MODELS := {
+	"bird": "res://assets/entities/critters/bird.glb",
+	"bird_down": "res://assets/entities/critters/bird_down.glb",
+	"bird_sit": "res://assets/entities/critters/bird_sit.glb",
+	"fish": "res://assets/entities/critters/fish.glb",
+	"night_worm": "res://assets/entities/critters/night_worm.glb",
+}
 const Entity := preload("res://scripts/objects/entities/entity.gd")
 const Sounds := preload("res://scripts/world/sounds.gd")
 
@@ -102,7 +117,10 @@ const FISH_GASP := 12.0
 const KINDS := ["bird", "night_worm", "starman", "starchild", "fish"]
 ## Kinds that can be picked up: kind -> its item's name (survival_tools.gd
 ## STACKING).
-const ITEMS := {"night_worm": "Night worm", "starchild": "Starchild"}
+const ITEMS := {"night_worm": "Night worm", "starchild": "Starchild", "bird": "Bird", "fish": "Fish"}
+## What each leaves hit (survival's left button: world.gd): a block and how
+## much of it.
+const REMAINS := {"night_worm": ["slime", 6.0], "starchild": ["star", 6.0], "bird": ["flesh", 6.0], "fish": ["flesh", 6.0]}
 ## Ones let go or dropped stay about this long (seconds) before the time of
 ## day sends them off.
 const PLACED_STAY := 40.0
@@ -119,7 +137,6 @@ var schools: Array = []  # {id, goal, timer}
 var _bird_up: MultiMeshInstance3D
 var _bird_down: MultiMeshInstance3D
 var _bird_sit: MultiMeshInstance3D
-var _worm_mm: MultiMeshInstance3D
 var _starman_mm: MultiMeshInstance3D
 var _starchild_mm: MultiMeshInstance3D
 var _trails: MeshInstance3D
@@ -138,16 +155,17 @@ func _init(p_world: Node) -> void:
 
 
 func _ready() -> void:
-	_bird_up = _multimesh(_bird_mesh(1.4), 64)
-	_bird_down = _multimesh(_bird_mesh(-1.0), 64)
-	_bird_sit = _multimesh(_bird_mesh(0.0, true), 64)
-	_worm_mm = _multimesh(_ball_mesh(0.55, Color(0.85, 0.45, 0.5)), WORMS * WORM_SEGMENTS)
+	var bird_up := _model_mesh("bird", _bird_mesh(1.4))
+	_bird_up = _multimesh(bird_up, 64)
+	_bird_down = _multimesh(_model_mesh("bird_down", null, _model_mesh("bird", _bird_mesh(-1.0))), 64)
+	_bird_sit = _multimesh(_model_mesh("bird_sit", null, _model_mesh("bird", _bird_mesh(0.0, true))), 64)
 	_starman_mm = _multimesh(_star_mesh(2.2, 6, 5.0, Color(1.0, 0.95, 0.75)), STARMEN)
 	_starman_mm.set_instance_shader_parameter("glow", Color(STAR_COLOR.r, STAR_COLOR.g, STAR_COLOR.b, 1.2))
 	_starchild_mm = _multimesh(_star_mesh(0.7, 4, 1.5, Color(1.0, 0.92, 0.6)), STARCHILDREN)
 	_starchild_mm.set_instance_shader_parameter("glow", Color(STAR_COLOR.r, STAR_COLOR.g, STAR_COLOR.b, 1.0))
-	_fish_mm = _multimesh(_fish_mesh(), 32)
-	_fish_flop_mm = _multimesh(_fish_mesh(), 8)
+	var fish_mesh := _model_mesh("fish", _fish_mesh())
+	_fish_mm = _multimesh(fish_mesh, 32, true)
+	_fish_flop_mm = _multimesh(fish_mesh, 8, true)
 	_trails = MeshInstance3D.new()
 	_trails.name = "Trails"
 	_trails.mesh = ImmediateMesh.new()
@@ -164,15 +182,18 @@ func _ready() -> void:
 	add_child(_trails)
 
 
-func _multimesh(p_mesh: Mesh, p_count: int) -> MultiMeshInstance3D:
+## p_water: each instance has the water's surface over it (_fill()'s
+## p_surfaces): what's under it is seen through the water (entity.gdshader).
+func _multimesh(p_mesh: Mesh, p_count: int, p_water := false) -> MultiMeshInstance3D:
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_custom_data = p_water
 	mm.mesh = p_mesh
 	mm.instance_count = p_count
 	mm.visible_instance_count = 0
 	var node := MultiMeshInstance3D.new()
 	node.multimesh = mm
-	node.material_override = Entity.model_material()
+	node.material_override = Entity.model_material_variant("multi") if p_water else Entity.model_material()
 	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	node.extra_cull_margin = 16384.0  # (instances anywhere round you)
 	add_child(node)
@@ -180,6 +201,38 @@ func _multimesh(p_mesh: Mesh, p_count: int) -> MultiMeshInstance3D:
 
 
 # --- Placeholder looks (voxels, for a player MADE_FOR tall; facing -z) -------------
+
+## p_kind's model's mesh (MODELS), fitted to p_like's size and middle; else
+## p_like (null: p_fallback).
+static func _model_mesh(p_kind: String, p_like: Mesh, p_fallback: Mesh = null) -> Mesh:
+	var path: String = MODELS.get(p_kind, "")
+	var like := p_like if p_like != null else p_fallback
+	if path == "" or not ResourceLoader.exists(path):
+		return like
+	var scene := load(path) as PackedScene
+	if scene == null:
+		return like
+	var root := scene.instantiate()
+	var found := root.find_children("*", "MeshInstance3D", true, false)
+	var source: Mesh = (found[0] as MeshInstance3D).mesh if not found.is_empty() else null
+	root.free()
+	if source == null or like == null:
+		return source if source != null else like
+	var from := source.get_aabb()
+	var to := like.get_aabb()
+	var k := to.get_longest_axis_size() / maxf(from.get_longest_axis_size(), 1e-4)
+	var out := ArrayMesh.new()
+	for surface in source.get_surface_count():
+		var arrays := source.surface_get_arrays(surface)
+		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		for i in verts.size():
+			verts[i] = (verts[i] - from.get_center()) * k + to.get_center()
+		arrays[Mesh.ARRAY_VERTEX] = verts
+		arrays[Mesh.ARRAY_BONES] = null
+		arrays[Mesh.ARRAY_WEIGHTS] = null
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return out
+
 
 static func _bird_mesh(p_wings: float, p_folded := false) -> Mesh:
 	var tool := Placeholder.begin()
@@ -623,12 +676,15 @@ func _draw_birds(h: float) -> void:
 		_fill(nodes[k], lists[k])
 
 
-func _fill(p_node: MultiMeshInstance3D, p_list: Array) -> void:
+func _fill(p_node: MultiMeshInstance3D, p_list: Array, p_surfaces := []) -> void:
 	var mm := p_node.multimesh
 	if p_list.size() > mm.instance_count:
 		mm.instance_count = p_list.size() * 2
 	for i in p_list.size():
 		mm.set_instance_transform(i, p_list[i])
+		if mm.use_custom_data:
+			var top: float = p_surfaces[i] if i < p_surfaces.size() else -INF
+			mm.set_instance_custom_data(i, Color(top if top != -INF else -1e9, 0, 0, 0))
 	mm.visible_instance_count = p_list.size()
 
 
@@ -687,17 +743,32 @@ func _worms_step(p_delta: float, p_me: Vector3, h: float) -> void:
 			before = w.segs[k]
 
 
+## Each worm's body, bent along it (chain_body.gd), one for each worm
+## (made as they're needed, hidden while not).
+var _worm_bodies: Array = []
+
 func _draw_worms(h: float) -> void:
-	var list := []
-	var size := h / MADE_FOR
-	for w in worms:
+	while _worm_bodies.size() < worms.size():
+		var body := ChainBody.new()
+		add_child(body)
+		var scene: PackedScene = load(MODELS.night_worm) if ResourceLoader.exists(MODELS.night_worm) else null
+		if scene == null or not body.setup_model(scene):
+			var radii := PackedFloat32Array()
+			for k in WORM_SEGMENTS + 1:
+				radii.append(0.6 if k == 0 else 0.55 * (1.0 - 0.08 * k))
+			body.setup_tube(WORM_SEGMENTS + 1, 0.07 * MADE_FOR, radii, Color(0.85, 0.45, 0.5), Color(0.8, 0.42, 0.47))
+		_worm_bodies.append(body)
+	for i in _worm_bodies.size():
+		var body: Node3D = _worm_bodies[i]
+		body.visible = i < worms.size()
+		if not body.visible:
+			continue
+		var w: Dictionary = worms[i]
 		var side: Vector3 = Vector3(w.dir.z, 0, -w.dir.x)
-		list.append(Transform3D(Basis.IDENTITY.scaled(Vector3.ONE * size * 1.1), w.p))
+		var points := PackedVector3Array([w.p])
 		for k in w.segs.size():
-			var wiggle := side * sin(w.wig - k * 1.1) * h * 0.02
-			var taper: float = 1.0 - 0.08 * k
-			list.append(Transform3D(Basis.IDENTITY.scaled(Vector3.ONE * size * taper), w.segs[k] + wiggle))
-	_fill(_worm_mm, list)
+			points.append(w.segs[k] + side * sin(w.wig - k * 1.1) * h * 0.02)
+		body.pose(points)
 
 
 # --- Starfolk ------------------------------------------------------------------------
@@ -984,6 +1055,7 @@ func _swim_fish(o: Dictionary, p_delta: float, p_me: Vector3, h: float) -> void:
 	var ahead: Vector3 = o.p + o.v.normalized() * h * 0.4 if o.v.length_squared() > 1e-4 else o.p
 	var keep := FISH_KEEP * h
 	var top := _water(o.p)
+	o.top = top  # (drawn seen through the water: _draw_fish())
 	if top != -INF and ahead.y > top - keep:
 		steer += Vector3.DOWN * FISH_SPEED * h * 4.0  # (not out over the surface)
 	# (off the bottom: up, harder the nearer)
@@ -1030,6 +1102,7 @@ static func speed_limit(o: Dictionary, p_most: float, p_least: float) -> void:
 ## it swims again.
 func _flop_fish(o: Dictionary, p_delta: float, h: float) -> void:
 	o.t += p_delta
+	o.top = -INF  # (out of the water)
 	var gravity: float = world.gravity if "gravity" in world else 120.0
 	o.v.y -= gravity * p_delta
 	var next: Vector3 = o.p + o.v * p_delta
@@ -1059,6 +1132,8 @@ func _flop_fish(o: Dictionary, p_delta: float, h: float) -> void:
 func _draw_fish(h: float) -> void:
 	var swimming := []
 	var flopping := []
+	var swim_tops := []
+	var flop_tops := []
 	var size := h / MADE_FOR * 1.4
 	for o in fish:
 		var v: Vector3 = o.v
@@ -1070,14 +1145,16 @@ func _draw_fish(h: float) -> void:
 			# (swimming: its body wags)
 			basis = basis * Basis(Vector3.UP, sin(o.wig) * 0.3)
 			swimming.append(Transform3D(basis.scaled(Vector3.ONE * size), o.p))
+			swim_tops.append(o.get("top", -INF))
 		else:
 			# (on its side, curling)
 			var flat := Vector3(v.x, 0, v.z)
 			basis = Basis.looking_at(flat.normalized() if flat.length_squared() > 1e-4 else Vector3.FORWARD, Vector3.UP)
 			basis = basis * Basis(Vector3.FORWARD, PI * 0.5) * Basis(Vector3.RIGHT, sin(o.t * 14.0) * 0.4)
 			flopping.append(Transform3D(basis.scaled(Vector3.ONE * size), o.p + Vector3.UP * size * 0.3))
-	_fill(_fish_mm, swimming)
-	_fill(_fish_flop_mm, flopping)
+			flop_tops.append(o.get("top", -INF))
+	_fill(_fish_mm, swimming, swim_tops)
+	_fill(_fish_flop_mm, flopping, flop_tops)
 
 
 static func _flat(v: Vector3) -> float:

@@ -26,7 +26,12 @@ extends RefCounted
 ##   hook, paid for from the inventory).
 ## - model: (optional) a .glb its model is (item_models.gd), not crafted.
 ## - brick: (trowels) the brick its right button lays (bricks.gd SHAPES), a
-##   crafted one's "unit" (its grid, voxels) going by its blade's size.
+##   crafted one's "unit" (its grid, voxels) going by its blade's size: the
+##   biggest it lays (Ctrl+wheel picks a smaller one: world.gd brick_unit()).
+##   Its left button ("smooth_bricks") fills the seams between bricks and
+##   holes in them.
+## - right "chisel": (the chisel) cuts a cube a unit across out of the
+##   ground, on the bricks' grid ("unit" as a trowel's).
 ## - head_material: (optional) the head has to be of this (a brush's
 ##   bristles: chiggin feathers); crafting.gd won't make it of anything else.
 ## - left "paint": (the brush) the left button paints the chosen paint or
@@ -62,11 +67,13 @@ const TOOLS := {
 	"sword": {"name": "Sword", "max_radius": 1.5, "power": {"soil": 0.6, "wood": 0.25, "rock": 0.0},
 		"damage": 7.0, "hit_time": 0.45, "push": 1.0, "gash": [4.0, 0.7, 0.9], "right": "block"},
 	"trowel": {"name": "Trowel", "max_radius": 2.0, "power": {"soil": 0.8, "wood": 0.3, "rock": 0.0},
-		"damage": 1.5, "hit_time": 0.4, "push": 1.0, "gash": [0.8, 0.4, 0.3], "right": "brick", "brick": "brick", "unit": 4},
+		"damage": 1.5, "hit_time": 0.4, "push": 1.0, "gash": [0.8, 0.4, 0.3], "right": "brick", "brick": "brick", "unit": 4, "left": "smooth_bricks"},
 	"square_trowel": {"name": "Square trowel", "max_radius": 2.0, "power": {"soil": 0.8, "wood": 0.3, "rock": 0.0},
-		"damage": 1.5, "hit_time": 0.4, "push": 1.0, "gash": [], "right": "brick", "brick": "block", "unit": 4},
-	"step_trowel": {"name": "Step trowel", "max_radius": 2.0, "power": {"soil": 0.8, "wood": 0.3, "rock": 0.0},
-		"damage": 1.5, "hit_time": 0.4, "push": 1.0, "gash": [], "right": "brick", "brick": "stair", "unit": 4},
+		"damage": 1.5, "hit_time": 0.4, "push": 1.0, "gash": [], "right": "brick", "brick": "block", "unit": 4, "left": "smooth_bricks"},
+	# (cuts blocks out, on the trowels' grid: a cube a unit across, a bigger
+	# blade bigger ones; what it cuts out drops)
+	"chisel": {"name": "Chisel", "max_radius": 1.5, "power": {"soil": 1.0, "wood": 1.2, "rock": 1.2},
+		"damage": 2.5, "hit_time": 0.35, "push": 1.0, "gash": [0.6, 0.3, 0.3], "right": "chisel", "unit": 4},
 	"brush": {"name": "Brush", "max_radius": 4.0, "power": {"soil": 0.4, "wood": 0.1, "rock": 0.0},
 		"damage": 0.5, "hit_time": 0.4, "push": 0.5, "gash": [], "right": "pick_paint", "left": "paint", "head_material": "chiggin"},
 	# (from a queschig, not crafted: survival_hoog.gd; its model is its .glb)
@@ -77,7 +84,7 @@ const TOOLS := {
 ## What each right-button action is called, for hints.
 const RIGHT_NAMES := {"build": "builds with", "scrape": "scrapes flat", "smooth": "smooths",
 	"flatten": "flattens onto a face", "block": "blocks", "tether": "ties a tether (hold: reel in)",
-	"brick": "lays a brick of", "pick_paint": "picks up the paint under it, if you have some"}
+	"brick": "lays a brick of", "pick_paint": "picks up the paint under it, if you have some", "chisel": "cuts out a block"}
 ## Items that stack (a slot of them has a "count", up to STACK_OF), and
 ## aren't tools: glow sticks, thrown with the right button (glow_sticks.gd);
 ## critters picked up with E (critters.gd ITEMS: a night worm, a
@@ -87,6 +94,8 @@ const STACKING := {
 	"glow_stick": {"name": "Glow stick", "stack": 64, "use": "right button throws one (it sticks where it lands, and glows); E on one picks it back up"},
 	"night_worm": {"name": "Night worm", "stack": 64, "use": "right button lets one go on the ground where you aim; E on one picks it up"},
 	"starchild": {"name": "Starchild", "stack": 64, "use": "right button lets one go where you aim; E on one picks it up"},
+	"bird": {"name": "Bird", "stack": 64, "use": "right button lets one go on the ground where you aim; E on one picks it up"},
+	"fish": {"name": "Fish", "stack": 64, "use": "right button lets one go where you aim (in water it swims); E on one picks it up"},
 }
 
 ## Each block's class and hardness (by its name: SculptTerrain.get_material_names()).
@@ -98,7 +107,7 @@ const MATERIALS := {
 	"stone": ["rock", 2.0], "cobblestone": ["rock", 2.2], "white_bricks": ["rock", 2.5], "black_bricks": ["rock", 2.5],
 	"checkerboard": ["rock", 2.0], "star": ["rock", 2.0], "sky": ["rock", 2.0],
 	"crystal": ["rock", 3.0], "heated_crystal": ["rock", 3.2], "superheated_crystal": ["rock", 3.5],
-	"coal_ore": ["rock", 1.8], "iron_ore": ["rock", 2.6], "gold_ore": ["rock", 2.3], "slime": ["soil", 0.5],
+	"coal": ["rock", 1.8], "raw_iron": ["rock", 2.6], "raw_gold": ["rock", 2.3], "slime": ["soil", 0.5],
 }
 const DEFAULT := ["rock", 2.0]
 

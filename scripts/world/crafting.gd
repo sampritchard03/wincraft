@@ -99,13 +99,16 @@ const TEMPLATES := {
 		"HHHHH",
 		"HHHHH",
 	],
-	"step_trowel": [
-		"..h...",
-		"..h...",
-		"HHH...",
-		"HHH...",
-		"HHHHHH",
-		"HHHHHH",
+	# A chisel: a long handle, a narrow blade.
+	"chisel": [
+		"..h..",
+		"..h..",
+		"..h..",
+		".HHH.",
+		".HHH.",
+		".HHH.",
+		".HHH.",
+		"..H..",
 	],
 	# Bristles (of chiggin: survival_tools.gd head_material) on a long handle.
 	"brush": [
@@ -125,7 +128,7 @@ const MATERIAL_BONUS := 0.12
 ## for: more, a bigger dig; fewer, smaller. (Its template drawn twice its
 ## size: four cells for each of its head's.)
 const REFERENCE_HEAD := {"pickaxe": 44.0, "shovel": 64.0, "axe": 40.0, "hammer": 84.0, "sword": 20.0,
-	"trowel": 68.0, "square_trowel": 80.0, "step_trowel": 72.0, "brush": 52.0}
+	"trowel": 68.0, "square_trowel": 80.0, "chisel": 44.0, "brush": 52.0}
 ## The biggest dig a crafted tool can have.
 const MAX_RADIUS := 24.0
 
@@ -288,7 +291,8 @@ static func make_item(p_judged: Dictionary, p_names: PackedStringArray, p_canvas
 		"damage": snappedf(float(base.damage) * strength, 0.1),
 	}
 	if base.has("unit"):
-		# A trowel's bricks: as big as its blade (2 to 8 voxels a unit, even).
+		# A trowel's bricks (a chisel's blocks): as big as its blade (2 to 8
+		# voxels a unit, even).
 		item.unit = clampi(roundi(2.0 * head_size), 1, 4) * 2
 	if p_canvas.size() == SIZE * SIZE:
 		item.shape = shape_of(p_canvas, p_judged.get("roles", PackedByteArray()), p_paint)

@@ -70,9 +70,9 @@ enum BlockMaterial : MaterialId {
 	MAT_BLACK_BRICKS,
 	MAT_LOG,
 	MAT_LEAVES, // see-through where its texture is (terrain.gdshader's leaf_resolve())
-	MAT_COAL_ORE, // ores: veins in the stone (VoxelWorld::add_ores())
-	MAT_IRON_ORE,
-	MAT_GOLD_ORE,
+	MAT_COAL, // ores: lumps of each in the stone (VoxelWorld::add_ores())
+	MAT_RAW_IRON,
+	MAT_RAW_GOLD,
 	MAT_SLIME, // shiny green: frogs' (survival)
 	MATERIAL_COUNT,
 };
@@ -255,6 +255,29 @@ struct IslandSettings {
 	// Every world: veins of ore (coal, iron, gold) in its stone
 	// (VoxelWorld::add_ores()).
 	int ores_on = 1;
+	// Each ore's veins (coal, iron, gold): how many cells of the stone have
+	// one (0 .. 1: none of that ore .. every cell), how big each of a
+	// vein's three lumps is (radius, voxels), and the cells' side (voxels:
+	// how far apart veins are; at least 6 lumps' radii).
+	float coal_amount = 0.65f;
+	float coal_size = 1.5f;
+	float coal_spacing = 11.0f;
+	float iron_amount = 0.5f;
+	float iron_size = 1.3f;
+	float iron_spacing = 14.0f;
+	float gold_amount = 0.35f;
+	float gold_size = 1.1f;
+	float gold_spacing = 19.0f;
+	// add_ores()'s numbers for ore p_k (0 coal, 1 iron, 2 gold): its chance
+	// a cell (of 256), its cells' side and its lumps' radius.
+	void ore_numbers(int p_k, uint32_t &r_chance, int &r_cell, float &r_radius) const {
+		const float amount = p_k == 0 ? coal_amount : (p_k == 1 ? iron_amount : gold_amount);
+		const float size = p_k == 0 ? coal_size : (p_k == 1 ? iron_size : gold_size);
+		const float spacing = p_k == 0 ? coal_spacing : (p_k == 1 ? iron_spacing : gold_spacing);
+		r_chance = (uint32_t)std::lround(std::clamp(amount, 0.0f, 1.0f) * 256.0f);
+		r_radius = size;
+		r_cell = std::max((int)std::lround(spacing), (int)std::ceil(6.0f * size) + 1);
+	}
 	// A floor at the bottom of the world: lumpy (3D bumps, so blobs bulge
 	// and hang over), of its own block.
 	int floor_on = 0;

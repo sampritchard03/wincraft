@@ -37,8 +37,8 @@ const PAINTS := {
 	"wood": Color(0.66, 0.48, 0.28), "cloth": Color(0.95, 0.95, 0.95), "sponge": Color(0.96, 0.86, 0.3),
 	"crystal": Color(0.45, 0.85, 0.98), "sky": Color(0.3, 0.55, 0.98), "star": Color(1.0, 0.94, 0.45),
 	"white_bricks": Color(0.92, 0.9, 0.87), "black_bricks": Color(0.07, 0.07, 0.09),
-	"slime": Color(0.35, 0.85, 0.2), "coal_ore": Color(0.06, 0.06, 0.07), "iron_ore": Color(0.72, 0.42, 0.3),
-	"gold_ore": Color(0.98, 0.78, 0.15),
+	"slime": Color(0.35, 0.85, 0.2), "coal": Color(0.06, 0.06, 0.07), "raw_iron": Color(0.72, 0.42, 0.3),
+	"raw_gold": Color(0.98, 0.78, 0.15),
 }
 const PAINT_COUNT := 2
 ## Of a tool's material, how much taking it apart gives back.

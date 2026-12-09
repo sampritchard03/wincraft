@@ -88,6 +88,7 @@ var inventory_screen: InventoryScreen  # (E in survival: the slots and the craft
 var inventory := Inventory.new()
 var drops: MaterialDrops
 var survival_radius := 2.0
+var survival_unit := 8  # a trowel's bricks', a chisel's blocks' size picked (Ctrl + wheel: brick_unit())
 const SurvivalTools := preload("res://scripts/world/survival_tools.gd")
 const ItemModels := preload("res://scripts/world/item_models.gd")
 var item_models: ItemModels  # (survival's tools as 3D models, and their icons)
@@ -760,9 +761,9 @@ const BLOCK_LOOKS := {
 	"crystal": [0.8, 80.0, 20.0, 0.0],
 	"heated_crystal": [0.6, 40.0, 36.0, 0.3],
 	"superheated_crystal": [0.5, 20.0, 0.0, 0.85],
-	"iron_ore": [0.25, 24.0, 7.0, 0.0],
-	"gold_ore": [0.55, 40.0, 7.0, 0.0],
-	"coal_ore": [0.05, 6.0, 7.0, 0.0],
+	"raw_iron": [0.25, 24.0, 7.0, 0.0],
+	"raw_gold": [0.55, 40.0, 7.0, 0.0],
+	"coal": [0.05, 6.0, 7.0, 0.0],
 	"slime": [0.85, 60.0, 0.0, 0.05],
 }
 
@@ -2072,7 +2073,7 @@ const MODEL_LIGHTING := ["sun_direction", "sun_color", "sky_color", "horizon_col
 		"sun_map_on", "sun_map0", "sun_map1", "sun_map_origin0", "sun_map_origin1", "sun_map_extent0", "sun_map_extent1",
 		"sun_map_depth0", "sun_map_depth1", "sun_map_right", "sun_map_up", "sun_map_size", "sun_map_dir",
 		"glow_light_count", "glow_lights", "glow_light_colors", "flashlight_color", "flashlight", "flashlight_dir",
-		"block_textures", "texture_size"]
+		"block_textures", "texture_size", "water_tint", "water_clarity", "water_light"]
 ## Star light's reach for the player's size, and the flashlight (from the
 ## eye, along the aim) to the terrain's and bodies' materials (the entities'
 ## get it in _sync_model_material()).
@@ -2101,12 +2102,20 @@ func _sync_model_material() -> void:
 	for key in MODEL_LIGHTING:
 		to.set_shader_parameter(key, from.get_shader_parameter(key))
 	to.set_shader_parameter("haze_far", terrain.view_distance)
+	# (the water the camera is in: what's seen is seen through it)
+	var cam_water := -1e9
+	if terrain.is_world_open() and camera != null:
+		var l: float = terrain.get_water_level(camera.global_position)
+		if l != -INF and l > camera.global_position.y:
+			cam_water = l
+	to.set_shader_parameter("camera_water", cam_water)
 	var variants: Dictionary = Entity.model_material_variants()
 	for kind in variants:
 		var variant: ShaderMaterial = variants[kind]
 		for key in MODEL_LIGHTING:
 			variant.set_shader_parameter(key, from.get_shader_parameter(key))
 		variant.set_shader_parameter("haze_far", terrain.view_distance if kind != "icon" else 1e9)
+		variant.set_shader_parameter("camera_water", cam_water if kind != "icon" else -1e9)
 		if kind == "icon":
 			variant.set_shader_parameter("shadows_on", false)
 			variant.set_shader_parameter("flashlight_color", Vector3.ZERO)
@@ -3549,6 +3558,22 @@ func _survival_hit(p_body: DensityBody3D, p_point: Vector3) -> void:
 	if p_body.hurt(float(tool_now.damage), push, player):
 		_survival_kill(p_body, p_point)
 
+## A hit on a little critter (critters.gd ITEMS: aimed()'s): it's killed,
+## and leaves its remains (critters.gd REMAINS) as a blob.
+func _survival_hit_critter(p_aimed: Dictionary) -> void:
+	_hit_wait = float(survival_tool().hit_time)
+	_swing = 1.0
+	var entry: Dictionary = p_aimed.get("entry", {})
+	var at: Vector3 = entry.get("p", camera.global_position)
+	if not critters.take(p_aimed):
+		return
+	var remains: Array = Critters.REMAINS.get(str(p_aimed.kind), [])
+	var material := material_names.find(str(remains[0])) if not remains.is_empty() else -1
+	if material >= 0:
+		drops.drop(at, material, float(remains[1]))
+	Sounds.play_at(self, Sounds.break_sound("slime" if p_aimed.kind == "night_worm" else ""), at, 0.0, 1.3)
+	survival_critter = {}
+
 ## A creature killed: what it leaves (its drops, else its paint where it
 ## was hit: creature.gd) falls out as blobs, and it's gone.
 func _survival_kill(p_body: DensityBody3D, p_point: Vector3) -> void:
@@ -3630,11 +3655,15 @@ func _survival_sculpt(p_hit, p_sculpting: bool, delta: float) -> void:
 	glow_sticks.update(raw_right and glow_sticks.in_hand())
 	if glow_sticks.in_hand():
 		right = false
-	# A trowel: the right button lays a brick where its outline shows (bricks.gd).
-	_update_brick_outline(p_hit if action == "brick" else null)
-	if action == "brick":
+	# A trowel: the right button lays a brick where its outline shows; a
+	# chisel cuts a block out (bricks.gd).
+	_update_brick_outline(p_hit if action == "brick" or action == "chisel" else null)
+	if action == "brick" or action == "chisel":
 		if raw_right and not _brick_right_was and p_hit != null:
-			_lay_brick(p_hit)
+			if action == "brick":
+				_lay_brick(p_hit)
+			else:
+				_chisel(p_hit)
 		_brick_right_was = raw_right
 		right = false
 	var paints := str(survival_tool().get("left", "")) == "paint"
@@ -3650,6 +3679,9 @@ func _survival_sculpt(p_hit, p_sculpting: bool, delta: float) -> void:
 	if right and action == "block":
 		survival_blocking = true
 		_survival_block(delta)
+	elif not survival_critter.is_empty() and left and not paints:
+		if _hit_wait <= 0.0:
+			_survival_hit_critter(survival_critter)
 	elif survival_target != null and left:
 		if paints:
 			_paint_body(survival_target, survival_target_point, delta)
@@ -3659,6 +3691,9 @@ func _survival_sculpt(p_hit, p_sculpting: bool, delta: float) -> void:
 		_digging_now = true
 		if left and paints:
 			_survival_paint(p_hit, delta)
+		elif left and str(survival_tool().get("left", "")) == "smooth_bricks":
+			# (a trowel: the seams between bricks, and holes, filled in)
+			_survival_shape(p_hit, "fill", delta, true)
 		elif left:
 			_survival_dab(p_hit, true, delta)
 		elif action == "build":
@@ -3670,13 +3705,21 @@ func _survival_sculpt(p_hit, p_sculpting: bool, delta: float) -> void:
 	_update_held_view(delta)
 	_digging_now = false
 
-## Where a brick would go now (bricks.gd place(), or {} with nothing aimed
-## at), for the trowel in hand.
+## The size of the trowel in hand's bricks (the chisel's blocks): the one
+## picked (Ctrl + wheel, in steps of 2 voxels), up to its blade's ("unit").
+func brick_unit() -> float:
+	var most := maxi(int(survival_tool().get("unit", 4)), 2)
+	return float(clampi(survival_unit - survival_unit % 2, 2, most))
+
+## Where a brick would go now (bricks.gd place(); a chisel's block, cut();
+## {} with nothing aimed at), for the trowel or chisel in hand.
 func brick_placement(p_hit) -> Dictionary:
 	if p_hit == null:
 		return {}
 	var tool_now := survival_tool()
-	var unit := float(tool_now.get("unit", 4))
+	var unit := brick_unit()
+	if str(tool_now.get("right", "")) == "chisel":
+		return Bricks.cut(p_hit, terrain.get_normal(p_hit, 1.0), unit)
 	return Bricks.place(str(tool_now.get("brick", "brick")), p_hit, terrain.get_normal(p_hit, 1.0), aim_dir(), unit)
 
 ## The outline of where a brick would go (p_hit null: none).
@@ -3692,7 +3735,48 @@ func _update_brick_outline(p_hit) -> void:
 	for p in Bricks.outline(placed):
 		lines.surface_add_vertex(p)
 	lines.surface_end()
-	(brick_outline.material_override as StandardMaterial3D).albedo_color = Color(1, 1, 1, 0.9) if _can_lay(placed) else Color(1, 0.35, 0.3, 0.9)
+	var ok := _can_cut(placed) if placed.get("cut", false) else _can_lay(placed)
+	(brick_outline.material_override as StandardMaterial3D).albedo_color = Color(1, 1, 1, 0.9) if ok else Color(1, 0.35, 0.3, 0.9)
+
+## Whether the chisel in hand can cut the block placed so: what's there
+## isn't too hard for it.
+func _can_cut(p_placed: Dictionary) -> bool:
+	var under := terrain.get_block_material((p_placed.bounds as AABB).get_center())
+	if under < 0:
+		return true
+	return SurvivalTools.dig_rate(survival_tool(), under, material_names) > 0.0
+
+## A chisel's right button: the block its outline shows cut out, what was
+## in it dropped (as digging's), each material as much as it lost. Again
+## once it's had time (the harder what's there, the longer).
+func _chisel(p_hit: Vector3) -> bool:
+	if _hit_wait > 0.0:
+		return false
+	var placed := brick_placement(p_hit)
+	if placed.is_empty():
+		return false
+	var center: Vector3 = (placed.bounds as AABB).get_center()
+	var under := terrain.get_block_material(center)
+	var rate := SurvivalTools.dig_rate(survival_tool(), under, material_names) if under >= 0 else 1.0
+	if rate <= 0.0:
+		_survival_too_hard()
+		return false
+	var reach_out: float = (placed.bounds as AABB).size.length() * 0.5 + 2.0
+	var before: Dictionary = terrain.measure_solid(center, reach_out)
+	Bricks.carve(terrain, placed)
+	var after: Dictionary = terrain.measure_solid(center, reach_out)
+	var out := (camera.global_position - center).normalized()
+	var took := 0.0
+	for id in before:
+		var lost: float = float(before[id]) - float(after.get(id, 0.0))
+		if lost > 0.0:
+			took += lost
+			drops.drop(center + out * (placed.bounds as AABB).size.x, int(id), lost)
+	if took > 0.0:
+		Sounds.dig(self, center, material_names[under] if under >= 0 and under < material_names.size() else "")
+	_hit_wait = float(survival_tool().hit_time) / clampf(rate, 0.25, 4.0)
+	_swing = 1.0
+	return true
 
 ## Whether a brick placed so could be laid: material enough for it, and
 ## nobody in the way.
@@ -3908,11 +3992,13 @@ var _sway := 0.0
 ## hand, at its dig's size, as fast as it digs what's there. What it takes
 ## off is dropped (as digging's), and what it fills in is taken from the
 ## inventory (of the material it filled with, while there's any).
-func _survival_shape(p_at: Vector3, p_action: String, delta: float) -> void:
-	var radius := survival_dig_radius()
+## p_bricks: a trowel's left button: filling the seams between bricks and
+## holes in them, at the bricks' size, whatever they're of.
+func _survival_shape(p_at: Vector3, p_action: String, delta: float, p_bricks := false) -> void:
+	var radius := maxf(brick_unit() * 0.75, SurvivalTools.MIN_RADIUS) if p_bricks else survival_dig_radius()
 	var look := (p_at - camera.global_position).normalized()
 	var under := terrain.get_block_material(p_at + look * 0.5)
-	var rate := SurvivalTools.dig_rate(survival_tool(), under, material_names)
+	var rate := 1.0 if p_bricks else SurvivalTools.dig_rate(survival_tool(), under, material_names)
 	if rate <= 0.0:
 		_survival_too_hard()
 		return
@@ -3921,7 +4007,7 @@ func _survival_shape(p_at: Vector3, p_action: String, delta: float) -> void:
 	if _dig_budget <= 0.0:
 		return
 	var mode: int = {"scrape": SculptTerrain.BRUSH_SCRAPE, "smooth": SculptTerrain.BRUSH_SMOOTH,
-		"flatten": SculptTerrain.BRUSH_FLATTEN}.get(p_action, SculptTerrain.BRUSH_SMOOTH)
+		"flatten": SculptTerrain.BRUSH_FLATTEN, "fill": SculptTerrain.BRUSH_FILL}.get(p_action, SculptTerrain.BRUSH_SMOOTH)
 	if mode == SculptTerrain.BRUSH_FLATTEN:
 		# Onto the face it began on (till the button's let go: _sculpt()).
 		if not flatten_locked:
@@ -4040,7 +4126,12 @@ func _survival_button(event: InputEventMouseButton) -> bool:
 					paint_opacity = clampf(snappedf(paint_opacity + (0.1 if up else -0.1), 0.1), 0.1, 1.0)
 					_notify("Brush opacity %d%%" % roundi(paint_opacity * 100.0))
 				return true
-			if event.ctrl_pressed:
+			if event.ctrl_pressed and survival_tool().has("unit"):
+				# (a trowel's bricks, a chisel's blocks: snapped to the grid's
+				# sizes it can do, 2 voxels to its blade's)
+				survival_unit = clampi(int(brick_unit()) + (2 if up else -2), 2, int(survival_tool().unit))
+				_notify("Size %d voxels (of %d)" % [survival_unit, int(survival_tool().unit)])
+			elif event.ctrl_pressed:
 				var step := maxf(0.5, snappedf(survival_dig_radius() * 0.1, 0.5))
 				survival_radius = clampf(survival_dig_radius() + (step if up else -step), SurvivalTools.MIN_RADIUS, survival_tool().max_radius)
 			else:
@@ -4131,7 +4222,7 @@ func _key_hint() -> String:
 				what += ", asleep"
 			aimed_text = what + (": E picks it up. " if carrying.can_carry(survival_aimed) or GlowSticks.is_stick(survival_aimed) else ". ")
 		if not survival_critter.is_empty():
-			aimed_text = "%s: E picks it up. " % Critters.ITEMS[survival_critter.kind]
+			aimed_text = "%s: E picks it up, the left button kills it. " % Critters.ITEMS[survival_critter.kind]
 		var slot_now := inventory.held()
 		if slot_now.get("item", "") == "thing":
 			return aimed_text + "Holding %s (picked up): right button takes it out to carry, Q throws it" % str(slot_now.get("name", "a thing")).to_lower()
@@ -4148,15 +4239,17 @@ func _key_hint() -> String:
 		if str(tool_kind.get("left", "")) == "paint":
 			var paint_now := survival_build_material()
 			return aimed_text + "Brush: left button paints %s over the ground (a coat: the ground stays what it is) or onto a creature (size %.1f of %.1f: Ctrl+wheel; opacity %d%%: Alt+wheel; scatter %d%%: Ctrl+Alt+wheel), right button picks up the paint it's on. E: inventory (the workbench makes paint)" % [
-				("this paint (%d)" % inventory.count_of(paint_now) if Workbench.is_color(paint_now) else "%s (%d)" % [_material_label(paint_now), inventory.count_of(paint_now)]) if paint_now >= 0 else "(no paint yet)",
+				("this paint (%.2f m³)" % (inventory.count_of(paint_now) / float(Inventory.UNITS_PER_METER)) if Workbench.is_color(paint_now) else "%s (%.2f m³)" % [_material_label(paint_now), inventory.count_of(paint_now) / float(Inventory.UNITS_PER_METER)]) if paint_now >= 0 else "(no paint yet)",
 				survival_dig_radius(), float(tool_kind.max_radius), roundi(paint_opacity * 100.0), roundi(paint_scatter * 100.0)]
 		if tool_kind.has("brick"):
 			var brick_of := survival_build_material()
-			return aimed_text + "%s: right button lays a %s of %s (%d voxels a unit) where the outline shows, turned the way you face; left button digs (by hand). Right click a material in the inventory (E) to lay another" % [
-				str(tool_kind.name), str(tool_kind.brick), ("%s (%d)" % [_material_label(brick_of), inventory.count_of(brick_of)]) if brick_of >= 0 else "material (none yet)", int(tool_kind.get("unit", 4))]
+			return aimed_text + "%s: right button lays a %s of %s (%d voxels a unit, of %d: Ctrl+wheel) where the outline shows, turned the way you face; left button fills the seams and holes in bricks. Right click a material in the inventory (E) to lay another" % [
+				str(tool_kind.name), str(tool_kind.brick), ("%s (%.2f m³)" % [_material_label(brick_of), inventory.count_of(brick_of) / float(Inventory.UNITS_PER_METER)]) if brick_of >= 0 else "material (none yet)", int(brick_unit()), int(tool_kind.get("unit", 4))]
+		if str(tool_kind.get("right", "")) == "chisel":
+			return aimed_text + "Chisel: right button cuts out the block the outline shows (%d voxels across, of %d: Ctrl+wheel; on the bricks' grid), left button digs. Q: throw, E: inventory and crafting" % [int(brick_unit()), int(tool_kind.get("unit", 4))]
 		var held := inventory.held_material()
 		if held >= 0:
-			return aimed_text + "Survival: left button digs (by hand), right builds with %s (%d left). 1-9 / wheel: slot, Ctrl+wheel: size, Q: throw, E: inventory and crafting" % [_material_label(held), inventory.count_of(held)]
+			return aimed_text + "Survival: left button digs (by hand), right builds with %s (%.2f m³ left). 1-9 / wheel: slot, Ctrl+wheel: size, Q: throw, E: inventory and crafting" % [_material_label(held), inventory.count_of(held) / float(Inventory.UNITS_PER_METER)]
 		var action := survival_right_action()
 		var right := "right blocks" if action == "block" else "right %s" % SurvivalTools.RIGHT_NAMES.get(action, action)
 		if action == "build":

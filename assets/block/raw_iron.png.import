@@ -2,16 +2,16 @@
 
 importer="texture"
 type="CompressedTexture2D"
-uid="uid://dfm7868d3imqc"
-path="res://.godot/imported/coal_ore.png-aba09ce5f70eaae871412dbb1319eac6.ctex"
+uid="uid://5k1tnrtcvgyc"
+path="res://.godot/imported/raw_iron.png-fac8013fed36fd28be586efd542bf9b7.ctex"
 metadata={
 "vram_texture": false
 }
 
 [deps]
 
-source_file="res://assets/block/coal_ore.png"
-dest_files=["res://.godot/imported/coal_ore.png-aba09ce5f70eaae871412dbb1319eac6.ctex"]
+source_file="res://assets/block/raw_iron.png"
+dest_files=["res://.godot/imported/raw_iron.png-fac8013fed36fd28be586efd542bf9b7.ctex"]
 
 [params]
 

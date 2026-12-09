@@ -1854,12 +1854,15 @@ float Water::water_level_at(const Vector3 &p_position) {
 	if (!in_world_y(p.y) || solid(density_at(p))) {
 		return none;
 	}
+	// (flowing water can lie in a lake that's full (it takes no more): the
+	// lake's surface over it, not the flowing water's, wins)
 	const float a = flow_get(wrap(p));
-	if (a >= FLOW_DRAWN) {
-		return (float)p.y - 0.5f + a;
-	}
 	const int t = tag_at(p);
-	return wet(t, p.y) ? level_of(t) : none;
+	const float lake = wet(t, p.y) ? level_of(t) : none;
+	if (a >= FLOW_DRAWN) {
+		return std::max((float)p.y - 0.5f + a, lake);
+	}
+	return lake;
 }
 
 void Water::update(double p_delta) {

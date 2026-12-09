@@ -8,7 +8,8 @@ extends "res://scripts/objects/entities/creature.gd"
 ## It passes through the ground without leaving a tunnel.
 ##
 ## Only its head is a body (what's saved); its segments trail behind it
-## (SEGMENTS of them, drawn each as its own mesh). Every segment can be hit
+## (segments of them), all drawn as one mesh bent along them (chain_body.gd:
+## body_model's, or a tube made in code). Every segment can be hit
 ## (hit_spheres(): world.gd aims at them as at bodies), and hurts the worm,
 ## and knocks that part of it. It's moved by its script, not by physics
 ## (frozen: the ground doesn't stop it). In the ground each segment goes
@@ -16,21 +17,21 @@ extends "res://scripts/objects/entities/creature.gd"
 ## segment a weight of its own that falls, swings, lies on the ground and
 ## floats in water, held to its neighbours, bent by its own muscles.
 ##
-## Its look: placeholders made in code (placeholder_mesh.gd). A real one can
-## be a .glb: its scene's model as the head, and a segment mesh (and a tail)
-## repeated (segment_mesh, tail_mesh); or one long rigged mesh whose chain
-## of bones is posed along the segments (as frez.gd poses its legs).
+## Its look: body_model, one rigged mesh for all of it (head to tail: a
+## .glb whose chain of bones, the root at the head, is laid along it each
+## frame: chain_body.gd), else a tube made in code with teeth round its
+## mouth. (Its own model, as a creature's, isn't shown.)
 
 const Placeholder := preload("res://scripts/objects/entities/placeholder_mesh.gd")
+const ChainBody := preload("res://scripts/objects/entities/chain_body.gd")
 
 ## Its segments: how many, how big (radius, player heights), how far apart
 ## (of their size).
 @export var segments := 14
 @export var segment_radius := 0.32
 @export var spacing := 1.3
-## Meshes for its segments and its tail (none: placeholders).
-@export var segment_mesh: Mesh
-@export var tail_mesh: Mesh
+## Its whole body's model (see above; none: a tube).
+@export var body_model: PackedScene
 ## Speed in the ground (player heights a second), how fast it turns, and
 ## gravity out of it (player heights a second, a second).
 @export var dig_speed := 9.0
@@ -70,7 +71,7 @@ enum Move { DIG, AIR, STRUGGLE, BURROW }
 var move := Move.DIG
 var velocity := Vector3.ZERO  # (its head's, in the ground and going in)
 var trail: Array[Vector3] = []  # each segment's middle, nearest the head first
-var _parts: Array[MeshInstance3D] = []
+var _body: Node3D = null  # (chain_body.gd)
 var _wander := Vector3.DOWN
 var _wander_timer := 0.0
 var _bite_wait := 0.0
@@ -105,27 +106,17 @@ func _ready() -> void:
 		load_model(Placeholder.model_root(Placeholder.finish(tool)))
 	super()
 	freeze = true
-	if segment_mesh == null:
-		segment_mesh = _segment_placeholder(segment_radius * h, Color(0.75, 0.45, 0.48))
-	if tail_mesh == null:
-		tail_mesh = _segment_placeholder(segment_radius * h * 0.7, Color(0.7, 0.42, 0.45))
-	for k in segments:
-		var part := MeshInstance3D.new()
-		part.mesh = tail_mesh if k == segments - 1 else segment_mesh
-		part.material_override = model_material()
-		part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		part.top_level = true
-		add_child(part)
-		_parts.append(part)
+	for mesh in model_meshes():
+		(mesh as MeshInstance3D).visible = false  # (its body shows all of it)
+	_body = ChainBody.new()
+	_body.name = "Body"
+	add_child(_body)
+	if body_model == null or not _body.setup_model(body_model):
+		var radii := PackedFloat32Array()
+		for k in segments + 1:
+			radii.append(_radius_of(k, segments + 1, h))
+		_body.setup_tube(segments + 1, segment_radius * h * spacing, radii, Color(0.62, 0.35, 0.38), Color(0.7, 0.42, 0.45), 6)
 	velocity = Vector3.DOWN * dig_speed * h * 0.5
-
-
-static func _segment_placeholder(p_radius: float, p_color: Color) -> Mesh:
-	var tool := Placeholder.begin()
-	Placeholder.ball(tool, Vector3.ZERO, p_radius, p_color, 0.08, 4)
-	# (a band round it: you can see it go)
-	Placeholder.ball(tool, Vector3.ZERO, p_radius * 1.04, p_color.darkened(0.3), 0.0, 0, 3, 12)
-	return Placeholder.finish(tool)
 
 
 func _own_footsteps() -> bool:
@@ -158,10 +149,10 @@ func _physics_process(p_delta: float) -> void:
 		return
 	freeze = true  # (moved by its script: always)
 	var h := _player_height()
-	if trail.size() != _parts.size():
+	if trail.size() != segments:
 		# (laid out behind it, once it's where it's put)
 		trail.clear()
-		for k in _parts.size():
+		for k in segments:
 			trail.append(global_position + Vector3.UP * segment_radius * h * spacing * (k + 1))
 		_lay_out()
 	_bite_wait -= p_delta
@@ -181,23 +172,20 @@ func _physics_process(p_delta: float) -> void:
 				global_position = head + velocity * p_delta
 				_follow_in_ground(h)
 		Move.BURROW:
-			# Its bearings got: head down, into the ground (its body pulled
-			# in after it).
-			var forward := _pts[0] - _pts[1]
-			forward.y = 0.0
-			var down := (forward.normalized() * 0.4 + Vector3.DOWN).normalized()
-			velocity = velocity.lerp(down * dig_speed * h * 0.35, clampf(p_delta * 4.0, 0.0, 1.0))
-			_pts[0] += velocity * p_delta
-			_prev[0] = _pts[0] - velocity * p_delta
-			if inside and _solid(_pts[0] + Vector3.UP * segment_radius * h):
+			# Its bearings got: head down, into the ground, no longer a
+			# ragdoll: its body follows its head down the hole, as in the
+			# ground.
+			global_position = head + velocity * p_delta
+			_follow_in_ground(h)
+			if inside and _solid(global_position + Vector3.UP * segment_radius * h):
 				move = Move.DIG
-	if move != Move.DIG:
+	if move != Move.DIG and move != Move.BURROW:
 		_ragdoll(p_delta, h)
 		global_position = _pts[0]
 		for k in trail.size():
 			trail[k] = _pts[k + 1]
 	# Facing: where it digs in the ground, along its neck out of it.
-	var facing := velocity if move == Move.DIG else _pts[0] - _pts[1]
+	var facing := velocity if move == Move.DIG or move == Move.BURROW else _pts[0] - _pts[1]
 	if facing.length_squared() > 1e-4:
 		var v := facing.normalized()
 		global_basis = Basis.looking_at(v, Vector3.UP if absf(v.y) < 0.98 else Vector3.RIGHT)
@@ -324,6 +312,11 @@ func _ragdoll(p_delta: float, h: float) -> void:
 	push.resize(n)
 	var strength := MUSCLE * h * (MUSCLE_STRUGGLE if move == Move.STRUGGLE else (0.15 if move == Move.AIR else 0.5))
 	for k in range(1, n - 1):
+		# (only a joint out of the ground, and its neighbours: one in the
+		# ground wouldn't take its push back, and the worm would push itself
+		# along, out of its hole and up)
+		if _buried[k - 1] or _buried[k] or _buried[k + 1]:
+			continue
 		var along := _pts[k + 1] - _pts[k - 1]
 		var side := along.cross(Vector3.UP)
 		if side.length_squared() < 1e-6:
@@ -382,16 +375,23 @@ func _ragdoll(p_delta: float, h: float) -> void:
 			var g = _ground_under(_pts[k], h)
 			_ground_y[k] = g.y if g != null else -INF
 		if _ground_y[k] != -INF and _pts[k].y < _ground_y[k] + r:
-			_pts[k].y = _ground_y[k] + r
-			if _prev[k].y < _pts[k].y - gap:
-				_prev[k].y = _pts[k].y  # (no fling out of a step up)
+			# (lifted out of it without the lift becoming speed: no fling
+			# up out of the ground; and it stops going down)
+			var lift := _ground_y[k] + r - _pts[k].y
+			_pts[k].y += lift
+			_prev[k].y = minf(_prev[k].y + lift, _pts[k].y)
 			_touch[k] = true
 	# Its head coming down on the ground: a thump.
 	if move == Move.AIR and _touch[0] and _pts[0].y - _prev[0].y <= 0.0:
 		_land(h)
 	if move == Move.STRUGGLE and _struggle <= 0.0 and _touch[0]:
+		# (head down, the way it faces, steadily: no fling from a thrash)
 		move = Move.BURROW
-		velocity = (_pts[0] - _prev[0]) / p_delta
+		var forward := _pts[0] - _pts[1]
+		forward.y = 0.0
+		if forward.length_squared() < 1e-6:
+			forward = Vector3.FORWARD
+		velocity = (forward.normalized() * 0.4 + Vector3.DOWN).normalized() * dig_speed * h * 0.35
 		_sound(_pts[0], true)
 
 
@@ -422,7 +422,13 @@ func _hold(p_a: int, p_b: int, p_gap: float, p_at_least: bool) -> void:
 
 
 func _radius(p_k: int, h: float) -> float:
-	return segment_radius * h * (1.15 if p_k == 0 else (0.7 if p_k == _pts.size() - 1 else 1.0))
+	return _radius_of(p_k, _pts.size(), h)
+
+
+## Point p_k's radius of p_n (0: the head): the head a little bigger,
+## tapering to the tail.
+func _radius_of(p_k: int, p_n: int, h: float) -> float:
+	return segment_radius * h * (1.15 if p_k == 0 else lerpf(1.0, 0.7, clampf(float(p_k - p_n + 4) / 3.0, 0.0, 1.0)))
 
 
 ## Hit: the part nearest where it was hit is knocked (the rest swings with it).
@@ -447,20 +453,27 @@ func _sound(p_at: Vector3, p_digging: bool) -> void:
 	Sounds.play_at(_world, Sounds.break_sound(block), p_at, 2.0, 0.7 if p_digging else 0.45)
 
 
-## Its segments' meshes where they are, each facing the one before it.
+## Its body bent along it: the head, then each segment. (And the water's
+## surface over its middle, now and then: entity.gdshader.)
+var _water_shown_at := -1e9
 func _pose_parts() -> void:
-	var before := global_position
-	for k in trail.size():
-		var part := _parts[k]
-		var along := before - trail[k]
-		part.global_position = trail[k]
-		if along.length_squared() > 1e-6:
-			part.global_basis = Basis.looking_at(along.normalized(), Vector3.UP if absf(along.normalized().y) < 0.98 else Vector3.RIGHT)
-		before = trail[k]
+	if _body == null:
+		return
+	var points := PackedVector3Array([global_position])
+	points.append_array(PackedVector3Array(trail))
+	_body.pose(points)
+	if Engine.get_physics_frames() % 6 == 0 and _world != null:
+		var l := WaterFloat.level(_world, trail[trail.size() / 2] if not trail.is_empty() else global_position)
+		if l == -INF:
+			l = WaterFloat.level(_world, global_position)
+		var shown := l if l != -INF else -1e9
+		if absf(shown - _water_shown_at) > 0.05:
+			_water_shown_at = shown
+			_body.set_param("water_surface", shown)
 
 
 func _process(p_delta: float) -> void:
 	super(p_delta)
-	# (hurt: the segments flash too)
-	for part in _parts:
-		part.set_instance_shader_parameter("highlight", 1.0 if _flash > 0.0 else 0.0)
+	# (hurt: all of it flashes)
+	if _body != null:
+		_body.set_param("highlight", 1.0 if _flash > 0.0 else 0.0)

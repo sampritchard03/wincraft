@@ -43,6 +43,20 @@ const int MAT_STAR = 8; // VoxelWorld's
 const int MAT_SKY = 9;
 const float STAR_SELF = 1.3; // terrain.gdshader's
 
+// Water (world.gd copies the terrain's): what's under the water's surface
+// is seen through it, as the terrain's ground is (terrain.gdshader's
+// sea_view()): fading into the water's colour the more water's in between.
+uniform vec3 water_tint : source_color = vec3(0.24, 0.42, 0.86);
+uniform float water_clarity = 7.0;
+uniform float water_light = 1.0;
+// The surface of the water the camera is in, or -1e9 (it isn't).
+uniform float camera_water = -1e9;
+// The surface of the water this is in (creature.gd), or -1e9. (A
+// multimesh's instances (critters.gd's fish): INSTANCE_CUSTOM.x, in
+// entity.gd's "multi" variant.)
+instance uniform float water_surface = -1e9;
+varying float surface;
+
 varying vec3 world_position;
 varying vec3 world_normal;
 varying vec3 rest_position; // texture space: world units at rest
@@ -68,6 +82,7 @@ void vertex() {
 	world_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 	rest_position = CUSTOM1.xyz * length(MODEL_MATRIX[0].xyz);
 	face_paint = CUSTOM0;
+	surface = water_surface; // (the instance's)
 }
 
 void fragment() {
@@ -145,5 +160,27 @@ void fragment() {
 		}
 	}
 	float distance = length(world_position - CAMERA_POSITION_WORLD);
-	ALBEDO = kind == MAT_SKY ? color : mix(color - emitted, horizon_color, smoothstep(0.5 * haze_far, haze_far, distance)) + emitted * (1.0 - smoothstep(0.85 * haze_far, haze_far, distance));
+	vec3 seen = kind == MAT_SKY ? color : mix(color - emitted, horizon_color, smoothstep(0.5 * haze_far, haze_far, distance)) + emitted * (1.0 - smoothstep(0.85 * haze_far, haze_far, distance));
+	// Through water: how much of the view's line to here is in it.
+	vec3 cam = CAMERA_POSITION_WORLD;
+	float through = 0.0;
+	bool from_above = false;
+	if (cam.y < camera_water) {
+		// (from underwater: all of it up to the surface)
+		through = world_position.y <= camera_water ? distance : distance * (camera_water - cam.y) / max(world_position.y - cam.y, 1e-3);
+	} else if (world_position.y < surface) {
+		through = distance * (surface - world_position.y) / max(cam.y - world_position.y, 1e-3);
+		from_above = true;
+	}
+	if (through > 0.0) {
+		vec3 scatter = water_tint * (0.22 + 0.3 * max(sun.y, 0.0)) * water_light;
+		seen = mix(scatter, seen, exp(-through * vec3(1.6, 0.75, 0.45) / water_clarity)); // (terrain.gdshader's water_transmission())
+		if (from_above) {
+			// (and the sky on the surface, more of it looking along it)
+			vec3 rd = normalize(world_position - cam);
+			float fresnel = 0.02 + 0.98 * pow(1.0 - abs(rd.y), 5.0);
+			seen = mix(seen, mix(horizon_color, sky_color, sqrt(clamp(-rd.y, 0.0, 1.0))), fresnel);
+		}
+	}
+	ALBEDO = seen;
 }

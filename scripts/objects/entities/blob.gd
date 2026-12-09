@@ -40,6 +40,13 @@ const MAX_MASS := 32
 ## Rolling (player heights a second), how hard it gets going.
 const ROLL_SPEED := 0.9
 const ROLL_PUSH := 10.0
+## A mass doesn't roll (its blobs would grind on each other, flinging them):
+## it crawls, all of it the same way, faster the bigger it is (ROLL_SPEED,
+## and this more for each blob in it, up to MASS_FASTEST times as fast),
+## getting going this fast (of its speed, a second).
+const MASS_SPEED_PER_BLOB := 0.12
+const MASS_FASTEST := 3.0
+const MASS_PUSH := 4.0
 ## Wriggling in a mass (player heights a second, times its activity).
 const WRIGGLE := 1.2
 ## It goes after other masses this near, you this near (player heights).
@@ -196,7 +203,7 @@ func _move(p_delta: float, _on_feet: bool) -> void:
 				var theirs: Array = other.my_mass()
 				if theirs != mass and mass.size() + theirs.size() > MAX_MASS:
 					continue
-				var rest := RADIUS * 2.0 * 0.8
+				var rest := RADIUS * 2.0  # (touching: not pulled into each other, against their collisions)
 				links[other.get_instance_id()] = rest
 				other.links[get_instance_id()] = rest
 				_masses_at = -1000  # (they've changed)
@@ -252,7 +259,14 @@ func _move(p_delta: float, _on_feet: bool) -> void:
 		var a := randf() * TAU
 		_wriggle = Vector3(cos(a), randf_range(-0.2, 0.6), sin(a))
 	if mass.size() > 1:
-		linear_velocity += _wriggle * WRIGGLE * activity * h * p_delta * 3.0
+		# A mass: every blob in it crawls the mass's way (on the ground, on
+		# other blobs or held up by them), wriggling a little its own way.
+		var speed := ROLL_SPEED * h * minf(1.0 + MASS_SPEED_PER_BLOB * (mass.size() - 1), MASS_FASTEST)
+		var want := dir * speed + Vector3(_wriggle.x, 0, _wriggle.z) * WRIGGLE * activity * h * 0.3
+		var flat := Vector3(linear_velocity.x, 0, linear_velocity.z).move_toward(want, speed * MASS_PUSH * p_delta)
+		linear_velocity = Vector3(flat.x, linear_velocity.y + _wriggle.y * WRIGGLE * activity * h * p_delta, flat.z)
+		angular_velocity = angular_velocity.move_toward(Vector3.ZERO, p_delta * 6.0)
+		return
 	if not touching:
 		return
 	var roll := dir + Vector3(_wriggle.x, 0, _wriggle.z) * 0.6 * activity

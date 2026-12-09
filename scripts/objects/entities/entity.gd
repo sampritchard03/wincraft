@@ -47,7 +47,9 @@ static func model_material() -> ShaderMaterial:
 
 ## Variants of model_material() (world.gd keeps their lighting the same):
 ## "on_top" drawn over everything (survival's tool in hand), "icon" without
-## shadows (inventory icons, drawn in a world of their own).
+## shadows (inventory icons, drawn in a world of their own), "multi" for
+## multimeshes with custom data (its x: the water's surface over each
+## instance, or -1e9: critters.gd).
 static var _variants := {}
 
 
@@ -57,6 +59,8 @@ static func model_material_variant(p_kind: String) -> ShaderMaterial:
 		var code: String = model_material().shader.code
 		if p_kind == "on_top":
 			code = code.replace("depth_draw_opaque;", "depth_draw_opaque, depth_test_disabled;")
+		elif p_kind == "multi":
+			code = code.replace("surface = water_surface; // (the instance's)", "surface = INSTANCE_CUSTOM.x;")
 		shader.code = code
 		var variant := ShaderMaterial.new()
 		variant.shader = shader

@@ -640,9 +640,15 @@ var wet := 0.0
 func _float(p_delta: float) -> void:
 	if is_carried():
 		wet = 0.0
+		_show_water(-INF)
 		return
 	var w := get_tree().get_first_node_in_group("world")
-	wet = WaterFloat.submerged(w, global_position, maxf(get_bound_radius(), 0.5))
+	var r := maxf(get_bound_radius(), 0.5)
+	var l := WaterFloat.level(w, global_position)
+	if l == -INF:
+		l = WaterFloat.level(w, global_position - Vector3.UP * r * 0.9)
+	wet = WaterFloat.under(l, global_position, r)
+	_show_water(l)
 	if wet <= 0.0:
 		return
 	sleeping = false
@@ -650,6 +656,19 @@ func _float(p_delta: float) -> void:
 	linear_velocity += Vector3.UP * g * gravity_scale * WaterFloat.LIFT * wet * p_delta
 	linear_velocity *= exp(-WaterFloat.DRAG * wet * p_delta)
 	angular_velocity *= exp(-WaterFloat.DRAG * wet * p_delta)
+
+
+## The water's surface over it, to its meshes (entity.gdshader: what's
+## under it is seen through the water), when it changes.
+var _water_shown := -1e9
+
+func _show_water(p_level: float) -> void:
+	var l := p_level if p_level != -INF else -1e9
+	if absf(l - _water_shown) < 0.05:
+		return
+	_water_shown = l
+	for mesh in model_meshes():
+		(mesh as GeometryInstance3D).set_instance_shader_parameter("water_surface", l)
 
 
 ## Whether it plays its own footsteps (as its feet land: frez.gd).

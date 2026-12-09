@@ -17,7 +17,7 @@ using namespace godot;
 const char *const godot::MATERIAL_NAMES[MATERIAL_COUNT] = {
 	"grass", "dirt", "stone", "sand", "wood", "cobblestone", "cloth", "sponge", "star", "sky", "chiggin", "flesh",
 	"crystal", "heated_crystal", "superheated_crystal", "checkerboard", "white_bricks", "black_bricks", "log", "leaves",
-	"coal_ore", "iron_ore", "gold_ore", "slime"
+	"coal", "raw_iron", "raw_gold", "slime"
 };
 
 namespace {
@@ -206,6 +206,15 @@ void VoxelWorld::configure(const IslandSettings &p_settings) {
 	s.depth_melt = std::clamp(s.depth_melt, 0.0f, 1.0f);
 	s.depth_blocks_on = s.depth_blocks_on != 0 ? 1 : 0;
 	s.ores_on = s.ores_on != 0 ? 1 : 0;
+	for (float *size : { &s.coal_size, &s.iron_size, &s.gold_size }) {
+		*size = std::clamp(*size, 0.5f, 8.0f);
+	}
+	for (float *amount : { &s.coal_amount, &s.iron_amount, &s.gold_amount }) {
+		*amount = std::clamp(*amount, 0.0f, 1.0f);
+	}
+	for (float *spacing : { &s.coal_spacing, &s.iron_spacing, &s.gold_spacing }) {
+		*spacing = std::clamp(*spacing, 4.0f, 256.0f);
+	}
 	s.floor_on = s.floor_on != 0 ? 1 : 0;
 	s.floor_bump_size = std::clamp(s.floor_bump_size, 8.0f, 2000.0f);
 	s.floor_bumps = std::clamp(s.floor_bumps, 0.0f, 400.0f);
@@ -478,18 +487,16 @@ MaterialId VoxelWorld::depth_block(int x, int y, int z, MaterialId p_material) c
 
 // --- Ores ------------------------------------------------------------------------------
 //
-// Veins of coal, iron and gold in the stone: each ore has a grid of cells
-// (ORE_CELL voxels), and a hash of a cell (and the seed) picks whether it
-// has a vein, and where in it its two blobs are (ORE_RADIUS each, kept
-// inside the cell, so a point needs only its own cell's). Integer hashes
-// and the same float steps as the GPU's (clip_generate.cpp add_ores()):
-// both make the same veins.
+// Veins of coal, raw iron and raw gold in the stone: each ore has a grid
+// of cells (its spacing), and a hash of a cell (and the seed) picks whether
+// it has a vein (its amount), and where in it its three little lumps are
+// (its size each; kept inside the cell, so a point needs only its own
+// cell's): chunks of it scattered in the rock. Integer hashes and the same
+// float steps as the GPU's (clip_generate.cpp add_ores()): both make the
+// same veins.
 
 namespace {
 
-const int ORE_CELL[3] = { 12, 16, 22 };
-const uint32_t ORE_CHANCE[3] = { 150u, 120u, 90u }; // of 256
-const float ORE_RADIUS[3] = { 2.4f, 2.4f, 2.0f };
 const int ORE_OFFSET = 1 << 20; // (coordinates made positive for the cells)
 
 inline uint32_t ore_hash(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
@@ -511,26 +518,33 @@ MaterialId VoxelWorld::add_ores(int x, int y, int z, MaterialId p_material) cons
 	const uint32_t seed = (uint32_t)settings.seed;
 	const int ux = x + ORE_OFFSET, uy = y + ORE_OFFSET, uz = z + ORE_OFFSET;
 	for (int k = 0; k < 3; k++) {
-		const int C = ORE_CELL[k];
+		uint32_t chance;
+		int C;
+		float r;
+		settings.ore_numbers(k, chance, C, r);
 		const int cx = ux / C, cy = uy / C, cz = uz / C;
 		const uint32_t h = ore_hash((uint32_t)cx, (uint32_t)cy, (uint32_t)cz, seed * 3u + (uint32_t)k);
-		if ((h & 255u) >= ORE_CHANCE[k]) {
+		if ((h & 255u) >= chance) {
 			continue;
 		}
 		const uint32_t h2 = ore_hash(h, 0x51u, (uint32_t)k, seed);
-		const float r = ORE_RADIUS[k];
-		const float room = (float)C - 4.0f * r;
-		const float ax = 2.0f * r + room * (float)((h >> 8) & 63u) / 63.0f;
-		const float ay = 2.0f * r + room * (float)((h >> 14) & 63u) / 63.0f;
-		const float az = 2.0f * r + room * (float)((h >> 20) & 63u) / 63.0f;
-		const float bx = ax + r * ((float)(h2 & 63u) / 31.5f - 1.0f);
-		const float by = ay + r * ((float)((h2 >> 6) & 63u) / 31.5f - 1.0f);
-		const float bz = az + r * ((float)((h2 >> 12) & 63u) / 31.5f - 1.0f);
+		const float room = (float)C - 6.0f * r;
+		const float spread = 1.8f * r;
+		const float ax = 3.0f * r + room * (float)((h >> 8) & 63u) / 63.0f;
+		const float ay = 3.0f * r + room * (float)((h >> 14) & 63u) / 63.0f;
+		const float az = 3.0f * r + room * (float)((h >> 20) & 63u) / 63.0f;
+		const float bx = ax + spread * ((float)(h2 & 63u) / 31.5f - 1.0f);
+		const float by = ay + spread * ((float)((h2 >> 6) & 63u) / 31.5f - 1.0f);
+		const float bz = az + spread * ((float)((h2 >> 12) & 63u) / 31.5f - 1.0f);
+		const float qx = ax + spread * ((float)((h2 >> 18) & 63u) / 31.5f - 1.0f);
+		const float qy = ay + spread * ((float)((h2 >> 24) & 63u) / 31.5f - 1.0f);
+		const float qz = az + spread * ((float)((h >> 26) & 63u) / 31.5f - 1.0f);
 		const float lx = (float)(ux - cx * C), ly = (float)(uy - cy * C), lz = (float)(uz - cz * C);
 		const float da = (lx - ax) * (lx - ax) + (ly - ay) * (ly - ay) + (lz - az) * (lz - az);
 		const float db = (lx - bx) * (lx - bx) + (ly - by) * (ly - by) + (lz - bz) * (lz - bz);
-		if (da < r * r || db < r * r * 0.7f) {
-			return (MaterialId)(MAT_COAL_ORE + k);
+		const float dq = (lx - qx) * (lx - qx) + (ly - qy) * (ly - qy) + (lz - qz) * (lz - qz);
+		if (da < r * r || db < r * r * 0.7f || dq < r * r * 0.5f) {
+			return (MaterialId)(MAT_COAL + k);
 		}
 	}
 	return p_material;
@@ -3577,6 +3591,15 @@ void for_each_tuning_float(F p_visit) {
 	p_visit("depth_melt", &IslandSettings::depth_melt);
 	p_visit("floor_height", &IslandSettings::floor_height);
 	p_visit("floor_bumps", &IslandSettings::floor_bumps);
+	p_visit("coal_amount", &IslandSettings::coal_amount);
+	p_visit("coal_size", &IslandSettings::coal_size);
+	p_visit("coal_spacing", &IslandSettings::coal_spacing);
+	p_visit("iron_amount", &IslandSettings::iron_amount);
+	p_visit("iron_size", &IslandSettings::iron_size);
+	p_visit("iron_spacing", &IslandSettings::iron_spacing);
+	p_visit("gold_amount", &IslandSettings::gold_amount);
+	p_visit("gold_size", &IslandSettings::gold_size);
+	p_visit("gold_spacing", &IslandSettings::gold_spacing);
 	p_visit("floor_bump_size", &IslandSettings::floor_bump_size);
 	p_visit("monolith_amount", &IslandSettings::monolith_amount);
 	p_visit("monolith_spacing", &IslandSettings::monolith_spacing);

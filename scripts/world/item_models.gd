@@ -32,7 +32,7 @@ const ICON_SIZE := 64
 ## Each kind's [head, handle] thickness, in cells.
 const THICKNESS := {"pickaxe": [1.0, 0.8], "shovel": [0.45, 0.8], "axe": [0.55, 0.8],
 	"hammer": [2.2, 0.8], "sword": [0.35, 0.8], "trowel": [0.3, 0.8], "square_trowel": [0.3, 0.8],
-	"step_trowel": [0.3, 0.8], "brush": [1.2, 0.7]}
+	"chisel": [0.45, 0.8], "brush": [1.2, 0.7]}
 const DEFAULT_THICKNESS := 0.8
 ## How light they are facing the light and facing away (the models are
 ## unshaded: this shades them), and their texture: TEXTURE_CELLS cells
@@ -125,7 +125,7 @@ func mesh(p_item: Dictionary, p_on_top := false) -> ArrayMesh:
 		var glb: String = (SurvivalTools.TOOLS.get(str(p_item.item), {}) as Dictionary).get("model", "")
 		if p_item.item == "glow_stick":
 			_meshes[key] = _glow_stick_mesh(p_on_top)
-		elif p_item.item in ["night_worm", "starchild"]:
+		elif p_item.item in ["night_worm", "starchild", "bird", "fish"]:
 			_meshes[key] = _critter_mesh(str(p_item.item), p_on_top)
 		elif p_on_top and glb == "":
 			_meshes[key] = _drawn_on_top(mesh(p_item, false))  # (the same, drawn over everything)
@@ -497,6 +497,15 @@ func _critter_mesh(p_kind: String, p_on_top: bool) -> ArrayMesh:
 		for k in 6:
 			var a := float(k) * 0.55
 			Placeholder.ball(tool, Vector3(k * 0.9 - 2.2, sin(a) * 0.6, 0.0), 0.65 - k * 0.04, Color(0.85, 0.45, 0.5), 0.0, 0, 5, 8)
+	elif p_kind == "bird":
+		Placeholder.ball(tool, Vector3.ZERO, 1.0, Color(0.35, 0.3, 0.28), 0.0, 0, 6, 8)
+		Placeholder.ball(tool, Vector3(1.0, 0.6, 0.0), 0.6, Color(0.35, 0.3, 0.28), 0.0, 0, 5, 8)
+		Placeholder.spike(tool, Vector3(1.5, 0.6, 0.0), Vector3(2.2, 0.5, 0.0), 0.2, Color(0.95, 0.7, 0.2))
+		Placeholder.spike(tool, Vector3(-0.6, 0.2, 0.0), Vector3(-1.8, 0.5, 0.0), 0.5, Color(0.3, 0.25, 0.22))
+	elif p_kind == "fish":
+		Placeholder.ball(tool, Vector3.ZERO, 1.0, Color(0.55, 0.65, 0.75), 0.0, 0, 6, 8)
+		Placeholder.ball(tool, Vector3(1.2, 0.0, 0.0), 0.75, Color(0.55, 0.65, 0.75), 0.0, 0, 5, 8)
+		Placeholder.spike(tool, Vector3(-0.8, 0.0, 0.0), Vector3(-2.2, 0.0, 0.0), 0.7, Color(0.45, 0.55, 0.68))
 	else:
 		Placeholder.ball(tool, Vector3.ZERO, 1.0, Color(1.0, 0.95, 0.7), 0.0, 0, 6, 8)
 		for k in 5:

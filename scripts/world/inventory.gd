@@ -12,7 +12,11 @@ extends RefCounted
 
 const SIZE := 36
 const HOTBAR := 9
-const STACK := 500
+## Units of material (voxels) in a cubic metre, as the player measures it
+## (its count is shown in these: 1.00 a cubic metre).
+const UNITS_PER_METER := 500
+## A slot holds up to 50 cubic metres of a material.
+const STACK := UNITS_PER_METER * 50
 const CANVAS_SIZE := 16  # (crafting.gd SIZE)
 const SurvivalTools := preload("res://scripts/world/survival_tools.gd")
 const BENCH := 2  # the workbench's slots (workbench.gd)
@@ -171,6 +175,15 @@ func add_item(p_item: String) -> bool:
 			changed.emit()
 			return true
 	return false
+
+## How much a slot holds, as shown on it: a material in cubic metres (two
+## decimals), a stacking item counted; "" for one item.
+static func amount_text(p_slot: Dictionary) -> String:
+	if not p_slot.has("count"):
+		return ""
+	if p_slot.has("material"):
+		return "%.2f" % (float(p_slot.count) / UNITS_PER_METER)
+	return str(p_slot.count)
 
 ## The most of a stacking item a slot holds (1: it doesn't stack).
 static func stack_of(p_item: String) -> int:

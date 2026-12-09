@@ -117,11 +117,11 @@ MaterialPhysics material_physics(MaterialId p_material) {
 			return { 1.3f, 0.5f, 0.25f }; // (hard and slippery)
 		case MAT_SUPERHEATED_CRYSTAL:
 			return { 1.2f, 0.2f, 0.4f };
-		case MAT_COAL_ORE:
+		case MAT_COAL:
 			return { 1.3f, 0.3f, 0.6f };
-		case MAT_IRON_ORE:
+		case MAT_RAW_IRON:
 			return { 2.4f, 0.3f, 0.6f };
-		case MAT_GOLD_ORE:
+		case MAT_RAW_GOLD:
 			return { 3.0f, 0.25f, 0.6f };
 		case MAT_SLIME:
 			return { 0.8f, 0.9f, 0.95f }; // (bouncy, sticky)

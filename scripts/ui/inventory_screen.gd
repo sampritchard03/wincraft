@@ -371,7 +371,7 @@ func refresh() -> void:
 		(view.panel as Control).self_modulate = Color(0.7, 1.0, 0.75) if chosen else Color.WHITE
 	var drawing_with := int(held.get("material", -1))
 	if drawing_with >= 0:
-		brush_label.text = "Drawing with %s (%d on the pointer), brush %d across (wheel)%s" % [world._material_label(drawing_with), int(held.count), brush_size,
+		brush_label.text = "Drawing with %s (%s m³ on the pointer), brush %d across (wheel)%s" % [world._material_label(drawing_with), Inventory.amount_text(held), brush_size,
 			": paint coats what's drawn" if Workbench.is_color(drawing_with) else ""]
 	else:
 		brush_label.text = "Click a material's slot to pick it up and draw with it"
@@ -436,7 +436,7 @@ func current_brush() -> int:
 ## A slot's tooltip: what it holds, and a tool's numbers.
 func describe(p_slot: Dictionary) -> String:
 	if p_slot.has("material"):
-		return "%s x%d" % [world._material_label(int(p_slot.material)), int(p_slot.count)]
+		return "%s, %s m³" % [world._material_label(int(p_slot.material)), Inventory.amount_text(p_slot)]
 	if not p_slot.has("item"):
 		return ""
 	if p_slot.item == "thing":
@@ -472,7 +472,7 @@ func _show(p_icon: TextureRect, p_count: Label, p_slot: Dictionary) -> void:
 		p_icon.texture = world.item_models.icon(p_slot)
 	else:
 		p_icon.texture = null
-	p_count.text = str(p_slot.count) if p_slot.has("count") else ""
+	p_count.text = Inventory.amount_text(p_slot)
 
 # --- Slots ---------------------------------------------------------------------------
 
